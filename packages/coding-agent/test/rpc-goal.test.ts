@@ -417,6 +417,30 @@ describe("RPC goal command", () => {
 		expect(entries.flatMap(entry => (entry.type === "mode_change" ? [entry.mode] : []))).toEqual(["goal"]);
 	}, 30_000);
 
+	test("interrupting a run to edit a prior message discards queued input and branches the settled transcript", async () => {
+		const rpc = await start({ continuation: false, script: "slow", persist: true });
+		const started = Promise.withResolvers<void>();
+		const unsubscribe = rpc.onSessionEvent(event => {
+			if (event.type === "turn_start") started.resolve();
+		});
+		try {
+			await rpc.prompt("edit this prompt");
+			await withTimeout(started.promise, 10_000, "The editable turn never started");
+			const previous = await rpc.getState();
+			const entry = (await rpc.getBranchMessages()).find(message => message.text === "edit this prompt");
+			if (!entry) throw new Error("The running prompt was not recorded");
+			await rpc.followUp("do not deliver me");
+			expect(await rpc.branch(entry.entryId, true)).toMatchObject({ text: "edit this prompt", cancelled: false });
+			const state = await rpc.getState();
+			expect(state.sessionId).not.toBe(previous.sessionId);
+			expect(state.isStreaming).toBe(false);
+			expect(await rpc.getBranchMessages()).toEqual([]);
+			expect(state.queuedMessageCount).toBe(0);
+		} finally {
+			unsubscribe();
+		}
+	}, 30_000);
+
 	test("with rpc continuation opted in, the goal continues in the branch", async () => {
 		const rpc = await start({ continuation: true, script: "idle", persist: true });
 		await untilSettled(rpc, "First prompt", () => rpc.promptAndWait("first"));

@@ -185,6 +185,7 @@ import { extensionEventFromSessionEvent } from "../extensibility/extensions/life
 import { ManagedTimers } from "../extensibility/extensions/managed-timers";
 import { createExtensionModelQuery } from "../extensibility/extensions/model-api";
 import type { CompactOptions, ContextUsage } from "../extensibility/extensions/types";
+import { applyAgentUrlModelChange } from "../internal-urls/agent-protocol";
 import { SkillDescriptionCatalog } from "../extensibility/skill-descriptions";
 import type { MCPEvalNamespaceCatalog } from "../mcp/eval-namespaces";
 import {
@@ -13819,6 +13820,15 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		await this.#models.setModelTemporary(model, thinkingLevel, options);
 	}
 
+	async updateChildAgentSelection(
+		id: string,
+		field: "model" | "effort",
+		value: string,
+	): Promise<AgentModelSelectionState> {
+		if (!this.#evalToolSession) throw new Error("Agent model controls are unavailable in this session.");
+		return applyAgentUrlModelChange(this.#evalToolSession, id, field, value);
+	}
+
 	/** Apply an agent URL change using the same session-only controls as the model and effort pickers. */
 	async applyAgentModelChange(change: AgentModelChange): Promise<AgentModelSelectionState> {
 		if (this.#isDisposed) throw new Error("Agent session is closed.");
@@ -15743,7 +15753,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	 */
 	async branch(
 		entryId: string,
-		options?: { requireIdle?: boolean },
+		options?: { requireIdle?: boolean; interrupt?: boolean },
 	): Promise<{
 		selectedText: string;
 		selectedImages: ImageContent[];
@@ -15765,6 +15775,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				: [];
 		const completed = await this.#branchIntoNewSession("branch", entryId, selectedEntry.parentId, {
 			copyArtifacts: true,
+			interrupt: options?.interrupt,
 			requireIdleFor: options?.requireIdle ? "branch the session" : undefined,
 		});
 		return { selectedText, selectedImages, cancelled: !completed };
@@ -15782,7 +15793,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		reason: "branch" | "fork",
 		entryId: string,
 		leafId: string | null,
-		options?: { copyArtifacts?: boolean; requireIdleFor?: string },
+		options?: { copyArtifacts?: boolean; requireIdleFor?: string; interrupt?: boolean },
 	): Promise<boolean> {
 		const previousSessionFile = this.sessionFile;
 		const requireIdleFor = options?.requireIdleFor;
@@ -15805,6 +15816,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			if (requireIdleFor) this.#assertIdleForSnapshot(requireIdleFor);
 		}
 
+		if (options?.interrupt) await this.abortForRewind();
 		await this.#bash.flushPending();
 		this.#flushExcludedRows();
 		// Flush pending writes before branching

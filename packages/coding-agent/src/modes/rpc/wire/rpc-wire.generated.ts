@@ -704,6 +704,13 @@ export interface BranchMessage {
 	text: string;
 }
 
+export interface JobOutputStream {
+	id: string;
+	kind: "pipe" | "file";
+	producer: string;
+	consumer: string;
+}
+
 export interface BranchResult {
 	text: string;
 	cancelled: boolean;
@@ -785,6 +792,7 @@ export interface SessionStats {
 	tokens: TokenUsage;
 	premiumRequests: number;
 	cost: number;
+	localDirectory?: string;
 	sessionFile?: string;
 	credits?: SessionCredits;
 	routedModels?: Record<string, number>;
@@ -1593,11 +1601,49 @@ export interface SetTitleUiRequest {
 	title: string;
 }
 
+export interface SetWorkingMessageUiRequest {
+	type: "extension_ui_request";
+	id: string;
+	method: "setWorkingMessage";
+	message?: string;
+}
+
+export interface SetPanelUiRequest {
+	type: "extension_ui_request";
+	id: string;
+	method: "setPanel";
+	position: "header" | "footer";
+	lines?: string[];
+}
+
+export interface CustomTextRow {
+	kind: "text";
+	text: string;
+}
+
+export interface CustomButtonRow {
+	kind: "button";
+	id: string;
+	text: string;
+	disabled: boolean;
+}
+
+export type CustomViewRow = CustomTextRow | CustomButtonRow;
+
+export interface CustomViewUiRequest {
+	type: "extension_ui_request";
+	id: string;
+	method: "customView";
+	rows: CustomViewRow[];
+}
+
 export interface SetEditorTextUiRequest {
 	type: "extension_ui_request";
 	id: string;
 	method: "set_editor_text";
 	text: string;
+	operation?: "insert" | "replace";
+	sessionId?: string;
 }
 
 export interface OpenUrlUiRequest {
@@ -1611,7 +1657,7 @@ export interface OpenUrlUiRequest {
 }
 
 /** Extension UI request, discriminated by `method`. */
-export type ExtensionUiRequest = SelectUiRequest | ConfirmUiRequest | InputUiRequest | EditorUiRequest | AskUiRequest | FormUiRequest | CancelUiRequest | NotifyUiRequest | SetStatusUiRequest | SetWidgetUiRequest | SetTitleUiRequest | SetEditorTextUiRequest | OpenUrlUiRequest;
+export type ExtensionUiRequest = SelectUiRequest | ConfirmUiRequest | InputUiRequest | EditorUiRequest | AskUiRequest | FormUiRequest | CancelUiRequest | NotifyUiRequest | SetStatusUiRequest | SetWidgetUiRequest | SetTitleUiRequest | SetWorkingMessageUiRequest | SetPanelUiRequest | CustomViewUiRequest | SetEditorTextUiRequest | OpenUrlUiRequest;
 
 /** Answer to one `ui.askDialog` question: exact option labels, plus optional free text. */
 export interface AskAnswer {
@@ -1625,6 +1671,12 @@ export interface ValueUiResponse {
 	type: "extension_ui_response";
 	id: string;
 	value: string;
+}
+
+export interface ActionUiResponse {
+	type: "extension_ui_response";
+	id: string;
+	actionId: string;
 }
 
 /** Answers a `confirm` request. */
@@ -1665,7 +1717,7 @@ export interface DataUiResponse {
 }
 
 /** Host reply to an extension UI request; variants share `type` and differ by their payload key. */
-export type ExtensionUiResponse = ValueUiResponse | ConfirmUiResponse | CancelUiResponse | AnswersUiResponse | DataUiResponse | FormUiResponse;
+export type ExtensionUiResponse = ValueUiResponse | ActionUiResponse | ConfirmUiResponse | CancelUiResponse | AnswersUiResponse | DataUiResponse | FormUiResponse;
 
 export interface HostToolCallRequest {
 	type: "host_tool_call";
@@ -1934,6 +1986,28 @@ export interface CancelSubagentResult {
 	cancelled: boolean;
 }
 
+export interface InspectJobOutputParams {
+	jobId: string;
+	streamId?: string;
+}
+
+export interface InspectJobOutputResult {
+	streams: JobOutputStream[];
+	truncated: boolean;
+	text?: string;
+}
+
+export interface SetSubagentSelectionParams {
+	subagentId: string;
+	field: "model" | "effort";
+	value: string;
+}
+
+export interface SetSubagentSelectionResult {
+	model: string;
+	effort?: ConfiguredThinkingLevel;
+}
+
 export interface SteerSubagentParams {
 	subagentId: string;
 	message: string;
@@ -1997,7 +2071,7 @@ export interface DiscoverProviderModelsParams {
 	authHeader?: boolean;
 	headers?: Record<string, string>;
 	/** The server's model-list protocol; `openai-models-list` by default. */
-	discoveryType?: "ollama" | "llama.cpp" | "lm-studio" | "openai-models-list" | "proxy" | "litellm";
+	discoveryType?: "ollama" | "llama.cpp" | "lm-studio" | "openai-models-list" | "proxy" | "litellm" | "openrouter";
 	timeoutMs?: number;
 }
 
@@ -2058,6 +2132,15 @@ export interface BashParams {
 	excludeFromContext?: boolean;
 }
 
+export interface EnsureLocalDirectoryResult {
+	directory: string;
+}
+
+export interface SyncEditorDraftParams {
+	sessionId: string;
+	text: string;
+}
+
 export interface GetSessionLeaseParams {
 	sessionIds: string[];
 }
@@ -2083,6 +2166,8 @@ export interface SwitchSessionParams {
 
 export interface BranchParams {
 	entryId: string;
+	/** Stop the active turn and discard queued input before branching. */
+	interrupt?: boolean;
 }
 
 export interface ForkParams {
@@ -2242,6 +2327,8 @@ export interface RpcWireCommands {
 	get_subagents: { params: undefined; result: GetSubagentsResult };
 	get_subagent_messages: { params: GetSubagentMessagesParams; result: SubagentMessages };
 	cancel_subagent: { params: CancelSubagentParams; result: CancelSubagentResult };
+	inspect_job_output: { params: InspectJobOutputParams; result: InspectJobOutputResult };
+	set_subagent_selection: { params: SetSubagentSelectionParams; result: SetSubagentSelectionResult };
 	steer_subagent: { params: SteerSubagentParams; result: undefined };
 	live_start: { params: LiveStartParams; result: LiveStartResult };
 	live_connect: { params: LiveConnectParams; result: LiveConnectResult };
@@ -2268,6 +2355,8 @@ export interface RpcWireCommands {
 	bash: { params: BashParams; result: BashResult };
 	abort_bash: { params: undefined; result: undefined };
 	get_session_stats: { params: undefined; result: SessionStats };
+	ensure_local_directory: { params: undefined; result: EnsureLocalDirectoryResult };
+	sync_editor_draft: { params: SyncEditorDraftParams; result: undefined };
 	get_session_lease: { params: GetSessionLeaseParams; result: GetSessionLeaseResult };
 	export_html: { params: ExportHtmlParams; result: ExportHtmlResult };
 	switch_session: { params: SwitchSessionParams; result: CancellationResult };

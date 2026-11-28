@@ -196,8 +196,8 @@ _WIDGET_PLACEMENT_VALUES: Final[frozenset[str]] = frozenset({"aboveEditor", "bel
 _decode_widget_placement = cast("Decoder[WidgetPlacement]", literal(_WIDGET_PLACEMENT_VALUES))
 
 
-ExtensionUiMethod: TypeAlias = Literal["select", "confirm", "input", "editor", "ask", "form", "cancel", "notify", "setStatus", "setWidget", "setTitle", "set_editor_text", "open_url"]
-_EXTENSION_UI_METHOD_VALUES: Final[frozenset[str]] = frozenset({"select", "confirm", "input", "editor", "ask", "form", "cancel", "notify", "setStatus", "setWidget", "setTitle", "set_editor_text", "open_url"})
+ExtensionUiMethod: TypeAlias = Literal["select", "confirm", "input", "editor", "ask", "form", "cancel", "notify", "setStatus", "setWidget", "setTitle", "setWorkingMessage", "setPanel", "customView", "set_editor_text", "open_url"]
+_EXTENSION_UI_METHOD_VALUES: Final[frozenset[str]] = frozenset({"select", "confirm", "input", "editor", "ask", "form", "cancel", "notify", "setStatus", "setWidget", "setTitle", "setWorkingMessage", "setPanel", "customView", "set_editor_text", "open_url"})
 _decode_extension_ui_method = cast("Decoder[ExtensionUiMethod]", literal(_EXTENSION_UI_METHOD_VALUES))
 
 
@@ -881,6 +881,14 @@ class BranchMessage:
 
 
 @dataclass(slots=True, frozen=True, kw_only=True)
+class JobOutputStream:
+    id: str
+    kind: Literal["pipe", "file"]
+    producer: str
+    consumer: str
+
+
+@dataclass(slots=True, frozen=True, kw_only=True)
 class BranchResult:
     text: str
     cancelled: bool
@@ -969,6 +977,7 @@ class SessionStats:
     tokens: TokenUsage
     premium_requests: float
     cost: float
+    local_directory: str | None = None
     session_file: str | None = None
     credits: SessionCredits | None = None
     routed_models: dict[str, float] | None = None
@@ -1836,11 +1845,52 @@ class SetTitleUiRequest:
 
 
 @dataclass(slots=True, frozen=True, kw_only=True)
+class SetWorkingMessageUiRequest:
+    type: Literal["extension_ui_request"] = "extension_ui_request"
+    id: str
+    method: Literal["setWorkingMessage"] = "setWorkingMessage"
+    message: str | None = None
+
+
+@dataclass(slots=True, frozen=True, kw_only=True)
+class SetPanelUiRequest:
+    type: Literal["extension_ui_request"] = "extension_ui_request"
+    id: str
+    method: Literal["setPanel"] = "setPanel"
+    position: Literal["header", "footer"]
+    lines: tuple[str, ...] | None = None
+
+
+@dataclass(slots=True, frozen=True, kw_only=True)
+class CustomTextRow:
+    kind: Literal["text"] = "text"
+    text: str
+
+
+@dataclass(slots=True, frozen=True, kw_only=True)
+class CustomButtonRow:
+    kind: Literal["button"] = "button"
+    id: str
+    text: str
+    disabled: bool
+
+
+@dataclass(slots=True, frozen=True, kw_only=True)
+class CustomViewUiRequest:
+    type: Literal["extension_ui_request"] = "extension_ui_request"
+    id: str
+    method: Literal["customView"] = "customView"
+    rows: tuple[CustomViewRow, ...]
+
+
+@dataclass(slots=True, frozen=True, kw_only=True)
 class SetEditorTextUiRequest:
     type: Literal["extension_ui_request"] = "extension_ui_request"
     id: str
     method: Literal["set_editor_text"] = "set_editor_text"
     text: str
+    operation: Literal["insert", "replace"] | None = None
+    session_id: str | None = None
 
 
 @dataclass(slots=True, frozen=True, kw_only=True)
@@ -1893,7 +1943,12 @@ class ExtensionUiRequest(ExtensionUiRequestMixin):
     widget_key: str | None = None
     widget_lines: tuple[str, ...] | None = None
     widget_placement: WidgetPlacement | None = None
+    position: Literal["header", "footer"] | None = None
+    lines: tuple[str, ...] | None = None
+    rows: tuple[CustomViewRow, ...] | None = None
     text: str | None = None
+    operation: Literal["insert", "replace"] | None = None
+    session_id: str | None = None
     url: str | None = None
     launch_url: str | None = None
     """Short loopback redirect to `url`; the truncation-safe copy target."""
@@ -1938,9 +1993,27 @@ class AbortAndDeliverQueueResult:
 
 
 @dataclass(slots=True, frozen=True, kw_only=True)
+class InspectJobOutputResult:
+    streams: tuple[JobOutputStream, ...]
+    truncated: bool
+    text: str | None = None
+
+
+@dataclass(slots=True, frozen=True, kw_only=True)
+class SetSubagentSelectionResult:
+    model: str
+    effort: ConfiguredThinkingLevel | None = None
+
+
+@dataclass(slots=True, frozen=True, kw_only=True)
 class LiveConnectResult:
     voice: str
     sdp_answer: str
+
+
+@dataclass(slots=True, frozen=True, kw_only=True)
+class EnsureLocalDirectoryResult:
+    directory: str
 
 
 @dataclass(slots=True, frozen=True, kw_only=True)
@@ -1980,6 +2053,9 @@ FormField: TypeAlias = FormChoiceField | FormTextField
 
 
 FormBlock: TypeAlias = FormTextBlock | FormListBlock | FormPreBlock | FormTableBlock | FormFieldBlock
+
+
+CustomViewRow: TypeAlias = CustomTextRow | CustomButtonRow
 
 
 RpcNotification: TypeAlias = ReadyEvent | PromptResultEvent | SessionSettledEvent | ExtensionError | ExtensionUiRequest | AvailableCommandsUpdateEvent | SubagentLifecycleEvent | SubagentProgressEvent | SubagentEvent | LivePhaseEvent | LiveLevelsEvent | LiveTranscriptEvent | LiveEndEvent | DictationStateEvent | DictationTranscriptEvent | DictationEndEvent | BtwDeltaEvent | BtwRecordEvent | CommandOutputEvent | SessionInfoUpdateEvent | ConfigUpdateEvent | RpcFrameErrorEvent | RpcAgentEvent | UnknownNotification
@@ -2522,6 +2598,16 @@ def parse_branch_message(value: object, path: str = "BranchMessage") -> BranchMe
     )
 
 
+def parse_job_output_stream(value: object, path: str = "JobOutputStream") -> JobOutputStream:
+    payload = expect_object(value, path)
+    return JobOutputStream(
+        id=required(payload, "id", decode_str, path),
+        kind=required(payload, "kind", cast('Decoder[Literal["pipe", "file"]]', literal(frozenset({"pipe", "file"}))), path),
+        producer=required(payload, "producer", decode_str, path),
+        consumer=required(payload, "consumer", decode_str, path),
+    )
+
+
 def parse_branch_result(value: object, path: str = "BranchResult") -> BranchResult:
     payload = expect_object(value, path)
     return BranchResult(
@@ -2607,6 +2693,7 @@ def parse_session_stats(value: object, path: str = "SessionStats") -> SessionSta
         tokens=required(payload, "tokens", parse_token_usage, path),
         premium_requests=required(payload, "premiumRequests", decode_float, path),
         cost=required(payload, "cost", decode_float, path),
+        local_directory=optional(payload, "localDirectory", decode_str, path),
         session_file=optional(payload, "sessionFile", decode_str, path),
         credits=optional(payload, "credits", parse_session_credits, path),
         routed_models=optional(payload, "routedModels", record(decode_float), path),
@@ -3579,6 +3666,55 @@ def parse_set_title_ui_request(value: object, path: str = "SetTitleUiRequest") -
     )
 
 
+def parse_set_working_message_ui_request(value: object, path: str = "SetWorkingMessageUiRequest") -> SetWorkingMessageUiRequest:
+    payload = expect_object(value, path)
+    required(payload, "type", cast('Decoder[Literal["extension_ui_request"]]', literal(frozenset({"extension_ui_request"}))), path)
+    required(payload, "method", cast('Decoder[Literal["setWorkingMessage"]]', literal(frozenset({"setWorkingMessage"}))), path)
+    return SetWorkingMessageUiRequest(
+        id=required(payload, "id", decode_str, path),
+        message=optional(payload, "message", decode_str, path),
+    )
+
+
+def parse_set_panel_ui_request(value: object, path: str = "SetPanelUiRequest") -> SetPanelUiRequest:
+    payload = expect_object(value, path)
+    required(payload, "type", cast('Decoder[Literal["extension_ui_request"]]', literal(frozenset({"extension_ui_request"}))), path)
+    required(payload, "method", cast('Decoder[Literal["setPanel"]]', literal(frozenset({"setPanel"}))), path)
+    return SetPanelUiRequest(
+        id=required(payload, "id", decode_str, path),
+        position=required(payload, "position", cast('Decoder[Literal["header", "footer"]]', literal(frozenset({"header", "footer"}))), path),
+        lines=optional(payload, "lines", array(decode_str), path),
+    )
+
+
+def parse_custom_text_row(value: object, path: str = "CustomTextRow") -> CustomTextRow:
+    payload = expect_object(value, path)
+    required(payload, "kind", cast('Decoder[Literal["text"]]', literal(frozenset({"text"}))), path)
+    return CustomTextRow(
+        text=required(payload, "text", decode_str, path),
+    )
+
+
+def parse_custom_button_row(value: object, path: str = "CustomButtonRow") -> CustomButtonRow:
+    payload = expect_object(value, path)
+    required(payload, "kind", cast('Decoder[Literal["button"]]', literal(frozenset({"button"}))), path)
+    return CustomButtonRow(
+        id=required(payload, "id", decode_str, path),
+        text=required(payload, "text", decode_str, path),
+        disabled=required(payload, "disabled", decode_bool, path),
+    )
+
+
+def parse_custom_view_ui_request(value: object, path: str = "CustomViewUiRequest") -> CustomViewUiRequest:
+    payload = expect_object(value, path)
+    required(payload, "type", cast('Decoder[Literal["extension_ui_request"]]', literal(frozenset({"extension_ui_request"}))), path)
+    required(payload, "method", cast('Decoder[Literal["customView"]]', literal(frozenset({"customView"}))), path)
+    return CustomViewUiRequest(
+        id=required(payload, "id", decode_str, path),
+        rows=required(payload, "rows", array(parse_custom_view_row), path),
+    )
+
+
 def parse_set_editor_text_ui_request(value: object, path: str = "SetEditorTextUiRequest") -> SetEditorTextUiRequest:
     payload = expect_object(value, path)
     required(payload, "type", cast('Decoder[Literal["extension_ui_request"]]', literal(frozenset({"extension_ui_request"}))), path)
@@ -3586,6 +3722,8 @@ def parse_set_editor_text_ui_request(value: object, path: str = "SetEditorTextUi
     return SetEditorTextUiRequest(
         id=required(payload, "id", decode_str, path),
         text=required(payload, "text", decode_str, path),
+        operation=optional(payload, "operation", cast('Decoder[Literal["insert", "replace"]]', literal(frozenset({"insert", "replace"}))), path),
+        session_id=optional(payload, "sessionId", decode_str, path),
     )
 
 
@@ -3633,7 +3771,12 @@ def parse_extension_ui_request(value: object, path: str = "ExtensionUiRequest") 
         widget_key=optional(payload, "widgetKey", decode_str, path),
         widget_lines=optional(payload, "widgetLines", array(decode_str), path),
         widget_placement=optional(payload, "widgetPlacement", _decode_widget_placement, path),
+        position=optional(payload, "position", cast('Decoder[Literal["header", "footer"]]', literal(frozenset({"header", "footer"}))), path),
+        lines=optional(payload, "lines", array(decode_str), path),
+        rows=optional(payload, "rows", array(parse_custom_view_row), path),
         text=optional(payload, "text", decode_str, path),
+        operation=optional(payload, "operation", cast('Decoder[Literal["insert", "replace"]]', literal(frozenset({"insert", "replace"}))), path),
+        session_id=optional(payload, "sessionId", decode_str, path),
         url=optional(payload, "url", decode_str, path),
         launch_url=optional(payload, "launchUrl", decode_str, path),
         instructions=optional(payload, "instructions", decode_str, path),
@@ -3686,11 +3829,35 @@ def parse_abort_and_deliver_queue_result(value: object, path: str = "AbortAndDel
     )
 
 
+def parse_inspect_job_output_result(value: object, path: str = "InspectJobOutputResult") -> InspectJobOutputResult:
+    payload = expect_object(value, path)
+    return InspectJobOutputResult(
+        streams=required(payload, "streams", array(parse_job_output_stream), path),
+        truncated=required(payload, "truncated", decode_bool, path),
+        text=optional(payload, "text", decode_str, path),
+    )
+
+
+def parse_set_subagent_selection_result(value: object, path: str = "SetSubagentSelectionResult") -> SetSubagentSelectionResult:
+    payload = expect_object(value, path)
+    return SetSubagentSelectionResult(
+        model=required(payload, "model", decode_str, path),
+        effort=optional(payload, "effort", _decode_configured_thinking_level, path),
+    )
+
+
 def parse_live_connect_result(value: object, path: str = "LiveConnectResult") -> LiveConnectResult:
     payload = expect_object(value, path)
     return LiveConnectResult(
         voice=required(payload, "voice", decode_str, path),
         sdp_answer=required(payload, "sdpAnswer", decode_str, path),
+    )
+
+
+def parse_ensure_local_directory_result(value: object, path: str = "EnsureLocalDirectoryResult") -> EnsureLocalDirectoryResult:
+    payload = expect_object(value, path)
+    return EnsureLocalDirectoryResult(
+        directory=required(payload, "directory", decode_str, path),
     )
 
 
@@ -3723,6 +3890,10 @@ def parse_form_field(value: object, path: str = "FormField") -> FormField:
 
 def parse_form_block(value: object, path: str = "FormBlock") -> FormBlock:
     return dispatch("kind", _FORM_BLOCK_CASES)(value, path)
+
+
+def parse_custom_view_row(value: object, path: str = "CustomViewRow") -> CustomViewRow:
+    return dispatch("kind", _CUSTOM_VIEW_ROW_CASES)(value, path)
 
 
 def parse_notification(value: object, path: str = "notification") -> RpcNotification:
@@ -3789,6 +3960,12 @@ _FORM_BLOCK_CASES: Final[dict[str, Decoder[FormBlock]]] = {
         "pre": parse_form_pre_block,
         "table": parse_form_table_block,
         "field": parse_form_field_block,
+}
+
+
+_CUSTOM_VIEW_ROW_CASES: Final[dict[str, Decoder[CustomViewRow]]] = {
+        "text": parse_custom_text_row,
+        "button": parse_custom_button_row,
 }
 
 
@@ -4016,6 +4193,22 @@ class WireClient:
         params["subagentId"] = subagent_id
         return required(expect_object(self._command("cancel_subagent", params), "cancel_subagent"), "cancelled", decode_bool, "cancel_subagent")
 
+    def inspect_job_output(self, job_id: str, *, stream_id: str | None = None) -> InspectJobOutputResult:
+        """Read a bounded tail for a background job and list its available output streams."""
+        params: dict[str, object] = {}
+        params["jobId"] = job_id
+        if stream_id is not None:
+            params["streamId"] = stream_id
+        return parse_inspect_job_output_result(self._command("inspect_job_output", params), "inspect_job_output")
+
+    def set_subagent_selection(self, subagent_id: str, field: Literal["model", "effort"], value: str) -> SetSubagentSelectionResult:
+        """Change a live child agent's model via a permitted agent kind, or set its effort."""
+        params: dict[str, object] = {}
+        params["subagentId"] = subagent_id
+        params["field"] = field
+        params["value"] = value
+        return parse_set_subagent_selection_result(self._command("set_subagent_selection", params), "set_subagent_selection")
+
     def steer_subagent(self, subagent_id: str, message: str) -> None:
         """Send a message to a running subagent as its user."""
         params: dict[str, object] = {}
@@ -4087,7 +4280,7 @@ class WireClient:
         params: dict[str, object] = {}
         return required(expect_object(self._command("get_available_models", params), "get_available_models"), "models", array(parse_model_info), "get_available_models")
 
-    def discover_provider_models(self, api: str, base_url: str, *, provider: str | None = None, api_key: str | None = None, auth_header: bool | None = None, headers: dict[str, str] | None = None, discovery_type: Literal["ollama", "llama.cpp", "lm-studio", "openai-models-list", "proxy", "litellm"] | None = None, timeout_ms: int | None = None) -> tuple[DiscoveredModel, ...]:
+    def discover_provider_models(self, api: str, base_url: str, *, provider: str | None = None, api_key: str | None = None, auth_header: bool | None = None, headers: dict[str, str] | None = None, discovery_type: Literal["ollama", "llama.cpp", "lm-studio", "openai-models-list", "proxy", "litellm", "openrouter"] | None = None, timeout_ms: int | None = None) -> tuple[DiscoveredModel, ...]:
         """List the models an endpoint offers, for a provider being configured. Saves nothing."""
         params: dict[str, object] = {}
         params["api"] = api
@@ -4198,6 +4391,18 @@ class WireClient:
         params: dict[str, object] = {}
         return parse_session_stats(self._command("get_session_stats", params), "get_session_stats")
 
+    def ensure_local_directory(self) -> EnsureLocalDirectoryResult:
+        """Create the host session's local artifact directory if needed."""
+        params: dict[str, object] = {}
+        return parse_ensure_local_directory_result(self._command("ensure_local_directory", params), "ensure_local_directory")
+
+    def sync_editor_draft(self, session_id: str, text: str) -> None:
+        """Set the current session's in-memory host editor snapshot for extensions."""
+        params: dict[str, object] = {}
+        params["sessionId"] = session_id
+        params["text"] = text
+        self._command("sync_editor_draft", params)
+
     def get_session_lease(self, session_ids: Sequence[str]) -> GetSessionLeaseResult:
         """Which of these sessions a running process (this one included) owns, probed without taking ownership. Ids in neither list are free; `unknown` could not be probed."""
         params: dict[str, object] = {}
@@ -4221,10 +4426,12 @@ class WireClient:
             params["modelId"] = model_id
         return parse_cancellation_result(self._command("switch_session", params), "switch_session")
 
-    def branch(self, entry_id: str) -> BranchResult:
+    def branch(self, entry_id: str, *, interrupt: bool | None = None) -> BranchResult:
         """Branch the session at an entry."""
         params: dict[str, object] = {}
         params["entryId"] = entry_id
+        if interrupt is not None:
+            params["interrupt"] = interrupt
         return parse_branch_result(self._command("branch", params), "branch")
 
     def fork(self, entry_id: str | None = None) -> CancellationResult:
@@ -4661,7 +4868,11 @@ __all__ = [
     "ConfiguredThinkingLevel",
     "ConfirmUiRequest",
     "ContextUsage",
+    "CustomButtonRow",
     "CustomMessage",
+    "CustomTextRow",
+    "CustomViewRow",
+    "CustomViewUiRequest",
     "DeveloperMessage",
     "DictationEndEvent",
     "DictationStateEvent",
@@ -4669,6 +4880,7 @@ __all__ = [
     "DiscoveredModel",
     "EditorUiRequest",
     "Effort",
+    "EnsureLocalDirectoryResult",
     "ExtensionError",
     "ExtensionUiMethod",
     "ExtensionUiRequest",
@@ -4702,8 +4914,10 @@ __all__ = [
     "HostUriSchemeDefinition",
     "ImageContent",
     "InputUiRequest",
+    "InspectJobOutputResult",
     "InterruptMode",
     "IrcMessageEvent",
+    "JobOutputStream",
     "LineRange",
     "LiveConnectResult",
     "LiveEndEvent",
@@ -4770,9 +4984,12 @@ __all__ = [
     "SessionStats",
     "SessionTree",
     "SetEditorTextUiRequest",
+    "SetPanelUiRequest",
     "SetStatusUiRequest",
+    "SetSubagentSelectionResult",
     "SetTitleUiRequest",
     "SetWidgetUiRequest",
+    "SetWorkingMessageUiRequest",
     "ShellForkOutcome",
     "SlashCommandInput",
     "SlashCommandSource",
@@ -4876,13 +5093,18 @@ __all__ = [
     "parse_config_warnings_changed_event",
     "parse_confirm_ui_request",
     "parse_context_usage",
+    "parse_custom_button_row",
     "parse_custom_message",
+    "parse_custom_text_row",
+    "parse_custom_view_row",
+    "parse_custom_view_ui_request",
     "parse_developer_message",
     "parse_dictation_end_event",
     "parse_dictation_state_event",
     "parse_dictation_transcript_event",
     "parse_discovered_model",
     "parse_editor_ui_request",
+    "parse_ensure_local_directory_result",
     "parse_extension_error",
     "parse_extension_ui_request",
     "parse_fallback_content",
@@ -4913,7 +5135,9 @@ __all__ = [
     "parse_host_uri_scheme_definition",
     "parse_image_content",
     "parse_input_ui_request",
+    "parse_inspect_job_output_result",
     "parse_irc_message_event",
+    "parse_job_output_stream",
     "parse_line_range",
     "parse_live_connect_result",
     "parse_live_end_event",
@@ -4972,9 +5196,12 @@ __all__ = [
     "parse_session_stats",
     "parse_session_tree",
     "parse_set_editor_text_ui_request",
+    "parse_set_panel_ui_request",
     "parse_set_status_ui_request",
+    "parse_set_subagent_selection_result",
     "parse_set_title_ui_request",
     "parse_set_widget_ui_request",
+    "parse_set_working_message_ui_request",
     "parse_shell_fork_outcome",
     "parse_slash_command_input",
     "parse_slash_subcommand",

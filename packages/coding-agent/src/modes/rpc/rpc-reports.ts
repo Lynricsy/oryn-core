@@ -19,6 +19,7 @@ import type {
 	RpcActiveTool,
 	RpcActiveToolsResult,
 	RpcContextReportResult,
+	RpcJobOutput,
 	RpcJobsResult,
 	RpcJobTreeRow,
 	RpcShareSessionResult,
@@ -128,4 +129,27 @@ export function buildRpcJobs(session: AgentSession): RpcJobsResult {
 			: { depth: row.depth, job: row.job, ...(row.agent ? { agentId: row.agent.id } : {}) },
 	);
 	return { jobs, tree: rows };
+}
+
+export function readRpcJobOutput(
+	session: Pick<AgentSession, "inspectAsyncJob">,
+	jobId: string,
+	streamId?: string,
+): RpcJobOutput | undefined {
+	const job = session.inspectAsyncJob(jobId);
+	if (!job) return undefined;
+	const streams = job.streams?.slice(-50) ?? [];
+	const stream = streams.find(candidate => candidate.id === streamId);
+	const text = streamId === undefined ? (job.output ?? "") : stream?.tail();
+	const limit = 16_384;
+	return {
+		streams: streams.map(({ id, kind, producer, consumer }) => ({
+			id,
+			kind,
+			producer: producer.slice(0, 512),
+			consumer: consumer.slice(0, 512),
+		})),
+		text: text?.slice(-limit),
+		truncated: (text?.length ?? 0) > limit,
+	};
 }

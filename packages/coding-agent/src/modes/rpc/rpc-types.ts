@@ -128,6 +128,8 @@ export type RpcCommand =
 
 	// State
 	| { id?: string; type: "get_state" }
+	| { id?: string; type: "sync_editor_draft"; sessionId: string; text: string }
+	| { id?: string; type: "ensure_local_directory" }
 	| { id?: string; type: "set_fast_mode"; enabled: boolean; ultrafast?: boolean }
 	| { id?: string; type: "set_slow_mode"; enabled: boolean }
 	| {
@@ -169,6 +171,7 @@ export type RpcCommand =
 	  }
 	| { id?: string; type: "cancel_subagent"; subagentId: string }
 	| { id?: string; type: "steer_subagent"; subagentId: string; message: string }
+	| { id?: string; type: "set_subagent_selection"; subagentId: string; field: "model" | "effort"; value: string }
 	// Live voice (GPT live bound to this session)
 	| { id?: string; type: "live_start"; voice?: string; instructions?: string }
 	| { id?: string; type: "live_connect"; sdpOffer: string; voice?: string; instructions?: string }
@@ -196,7 +199,13 @@ export type RpcCommand =
 	 * with `reveal`) and, with `agentTools`, to the agent's `terminal` tool, which
 	 * reads the host's terminals and runs long-lived commands in new ones.
 	 */
-	| { id?: string; type: "terminal_configure"; interactiveCommands: boolean; agentTools?: boolean }
+	| {
+			id?: string;
+			type: "terminal_configure";
+			interactiveCommands: boolean;
+			agentTools?: boolean;
+			nativeCustom?: boolean;
+	  }
 	// Browser panel (host-served relay; see rpc-browser-host.ts)
 	/** Serve a private browser relay the host dials as its extension; browser opens go to the host's panel. */
 	| { id?: string; type: "browser_host_start" }
@@ -229,7 +238,14 @@ export type RpcCommand =
 			authHeader?: boolean;
 			headers?: Record<string, string>;
 			/** The server's model-list protocol; `openai-models-list` by default. */
-			discoveryType?: "ollama" | "llama.cpp" | "lm-studio" | "openai-models-list" | "proxy" | "litellm";
+			discoveryType?:
+				| "ollama"
+				| "llama.cpp"
+				| "lm-studio"
+				| "openai-models-list"
+				| "proxy"
+				| "litellm"
+				| "openrouter";
 			timeoutMs?: number;
 	  }
 
@@ -311,7 +327,7 @@ export type RpcCommand =
 			provider?: string;
 			modelId?: string;
 	  }
-	| { id?: string; type: "branch"; entryId: string }
+	| { id?: string; type: "branch"; entryId: string; interrupt?: boolean }
 	| { id?: string; type: "fork"; entryId?: string }
 	| { id?: string; type: "navigate_tree"; entryId: string; summarize?: boolean; customInstructions?: string }
 	| { id?: string; type: "abort_branch_summary" }
@@ -437,6 +453,7 @@ export type RpcCommand =
 	| { id?: string; type: "preview_share_session" }
 	| { id?: string; type: "share_session"; snapshotId?: string }
 	| { id?: string; type: "get_jobs" }
+	| { id?: string; type: "inspect_job_output"; jobId: string; streamId?: string }
 
 	// One-shot session actions (TUI /prewalk /fresh /shake /reload-plugins
 	// /force parity). set_force_tool takes exactly one of `tool` (force the
@@ -2344,6 +2361,12 @@ export interface RpcJobTreeRow {
  * items as-is from the session's async-job snapshot. Empty when the session
  * has no job registry.
  */
+export interface RpcJobOutput {
+	streams: { id: string; kind: "pipe" | "file"; producer: string; consumer: string }[];
+	text?: string;
+	truncated: boolean;
+}
+
 export interface RpcJobsResult {
 	jobs: AsyncJobSnapshotItem[];
 	/** This agent's and its subagents' jobs nested as the TUI /jobs tree shows them, in display order. */
@@ -2419,6 +2442,8 @@ export type RpcResponse =
 			data: { promoted: boolean };
 	  }
 	| { id?: string; type: "response"; command: "abort"; success: true }
+	| { id?: string; type: "response"; command: "sync_editor_draft"; success: true }
+	| { id?: string; type: "response"; command: "ensure_local_directory"; success: true; data: { directory: string } }
 	| {
 			id?: string;
 			type: "response";
@@ -2570,6 +2595,13 @@ export type RpcResponse =
 			data: { cancelled: boolean };
 	  }
 	| { id?: string; type: "response"; command: "steer_subagent"; success: true }
+	| {
+			id?: string;
+			type: "response";
+			command: "set_subagent_selection";
+			success: true;
+			data: { model: string; effort?: ConfiguredThinkingLevel };
+	  }
 
 	// Model
 	| {
@@ -2793,7 +2825,7 @@ export type RpcResponse =
 			type: "response";
 			command: "get_session_stats";
 			success: true;
-			data: SessionStats;
+			data: SessionStats & { localDirectory?: string };
 	  }
 	| { id?: string; type: "response"; command: "get_session_lease"; success: true; data: SessionLeaseReport }
 	| {
@@ -3383,6 +3415,7 @@ export type RpcResponse =
 			success: true;
 			data: RpcJobsResult;
 	  }
+	| { id?: string; type: "response"; command: "inspect_job_output"; success: true; data: RpcJobOutput }
 
 	// One-shot session actions
 	| {
@@ -3983,8 +4016,13 @@ export interface RpcFormSection {
 	blocks: RpcFormBlock[];
 }
 
+export type RpcNativeCustomRow =
+	| { kind: "text"; text: string }
+	| { kind: "button"; id: string; text: string; disabled: boolean };
+
 /** Emitted when an extension needs user input */
 export type RpcExtensionUIRequest =
+	| { type: "extension_ui_request"; id: string; method: "customView"; rows: RpcNativeCustomRow[] }
 	| {
 			type: "extension_ui_request";
 			id: string;
@@ -4068,6 +4106,8 @@ export type RpcExtensionUIRequest =
 	/** The whole HTML form of one `ui.formDialog` call (the `ask` tool or an extension); no opt-in is required. */
 	| { type: "extension_ui_request"; id: string; method: "form"; html: string; timeout?: number }
 	| { type: "extension_ui_request"; id: string; method: "cancel"; targetId: string }
+	| { type: "extension_ui_request"; id: string; method: "setWorkingMessage"; message?: string }
+	| { type: "extension_ui_request"; id: string; method: "setPanel"; position: "header" | "footer"; lines?: string[] }
 	| {
 			type: "extension_ui_request";
 			id: string;
@@ -4100,6 +4140,8 @@ export type RpcExtensionUIRequest =
 			type: "extension_ui_request";
 			id: string;
 			method: "set_editor_text";
+			operation?: "insert" | "replace";
+			sessionId?: string;
 			text: string;
 			images?: ImageContent[];
 			prepend?: boolean;
@@ -4231,6 +4273,7 @@ export interface RpcHostUriResult {
 
 /** Response to an extension UI request */
 export type RpcExtensionUIResponse =
+	| { type: "extension_ui_response"; id: string; actionId: string }
 	| { type: "extension_ui_response"; id: string; value: string }
 	| { type: "extension_ui_response"; id: string; confirmed: boolean }
 	| {

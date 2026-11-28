@@ -3412,6 +3412,14 @@ pub struct BranchMessage {
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct JobOutputStream {
+	pub id: String,
+	pub kind: JobOutputStreamKind,
+	pub producer: String,
+	pub consumer: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct BranchResult {
 	pub text: String,
 	pub cancelled: bool,
@@ -3526,6 +3534,8 @@ pub struct SessionStats {
 	#[serde(rename = "premiumRequests")]
 	pub premium_requests: f64,
 	pub cost: f64,
+	#[serde(rename = "localDirectory", default, skip_serializing_if = "Option::is_none")]
+	pub local_directory: Option<String>,
 	#[serde(rename = "sessionFile", default, skip_serializing_if = "Option::is_none")]
 	pub session_file: Option<String>,
 	#[serde(default, skip_serializing_if = "Option::is_none")]
@@ -4996,9 +5006,81 @@ pub struct SetTitleUiRequest {
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct SetWorkingMessageUiRequest {
+	pub id: String,
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	pub message: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct SetPanelUiRequest {
+	pub id: String,
+	pub position: SetPanelUiRequestPosition,
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	pub lines: Option<Vec<String>>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct CustomTextRow {
+	pub text: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct CustomButtonRow {
+	pub id: String,
+	pub text: String,
+	pub disabled: bool,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum CustomViewRow {
+	Text(CustomTextRow),
+	Button(CustomButtonRow),
+}
+
+impl CustomViewRow {
+	/// Decodes from JSON, dispatching on `kind`.
+	pub fn from_value(value: Value) -> Result<Self, serde_json::Error> {
+		let decode: fn(Value) -> Result<Self, serde_json::Error> = match value.get("kind").and_then(Value::as_str) {
+			Some("text") => |value| serde_json::from_value(value).map(Self::Text),
+			Some("button") => |value| serde_json::from_value(value).map(Self::Button),
+			other => {
+				return Err(serde_json::Error::custom(format!("unknown CustomViewRow kind {other:?}")));
+			}
+		};
+		decode(value)
+	}
+}
+
+impl Serialize for CustomViewRow {
+	fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+		match self {
+			Self::Text(member) => serialize_tagged(member, &[("kind", "text")], serializer),
+			Self::Button(member) => serialize_tagged(member, &[("kind", "button")], serializer),
+		}
+	}
+}
+
+impl<'de> Deserialize<'de> for CustomViewRow {
+	fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+		Self::from_value(Value::deserialize(deserializer)?).map_err(D::Error::custom)
+	}
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct CustomViewUiRequest {
+	pub id: String,
+	pub rows: Vec<CustomViewRow>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct SetEditorTextUiRequest {
 	pub id: String,
 	pub text: String,
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	pub operation: Option<SetEditorTextUiRequestOperation>,
+	#[serde(rename = "sessionId", default, skip_serializing_if = "Option::is_none")]
+	pub session_id: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -5029,6 +5111,9 @@ pub enum ExtensionUiRequest {
 	SetStatus(SetStatusUiRequest),
 	SetWidget(SetWidgetUiRequest),
 	SetTitle(SetTitleUiRequest),
+	SetWorkingMessage(SetWorkingMessageUiRequest),
+	SetPanel(SetPanelUiRequest),
+	CustomView(CustomViewUiRequest),
 	SetEditorText(SetEditorTextUiRequest),
 	OpenUrl(OpenUrlUiRequest),
 }
@@ -5048,6 +5133,9 @@ impl ExtensionUiRequest {
 			Some("setStatus") => |value| serde_json::from_value(value).map(Self::SetStatus),
 			Some("setWidget") => |value| serde_json::from_value(value).map(Self::SetWidget),
 			Some("setTitle") => |value| serde_json::from_value(value).map(Self::SetTitle),
+			Some("setWorkingMessage") => |value| serde_json::from_value(value).map(Self::SetWorkingMessage),
+			Some("setPanel") => |value| serde_json::from_value(value).map(Self::SetPanel),
+			Some("customView") => |value| serde_json::from_value(value).map(Self::CustomView),
 			Some("set_editor_text") => |value| serde_json::from_value(value).map(Self::SetEditorText),
 			Some("open_url") => |value| serde_json::from_value(value).map(Self::OpenUrl),
 			other => {
@@ -5072,6 +5160,9 @@ impl Serialize for ExtensionUiRequest {
 			Self::SetStatus(member) => serialize_tagged(member, &[("type", "extension_ui_request"), ("method", "setStatus")], serializer),
 			Self::SetWidget(member) => serialize_tagged(member, &[("type", "extension_ui_request"), ("method", "setWidget")], serializer),
 			Self::SetTitle(member) => serialize_tagged(member, &[("type", "extension_ui_request"), ("method", "setTitle")], serializer),
+			Self::SetWorkingMessage(member) => serialize_tagged(member, &[("type", "extension_ui_request"), ("method", "setWorkingMessage")], serializer),
+			Self::SetPanel(member) => serialize_tagged(member, &[("type", "extension_ui_request"), ("method", "setPanel")], serializer),
+			Self::CustomView(member) => serialize_tagged(member, &[("type", "extension_ui_request"), ("method", "customView")], serializer),
 			Self::SetEditorText(member) => serialize_tagged(member, &[("type", "extension_ui_request"), ("method", "set_editor_text")], serializer),
 			Self::OpenUrl(member) => serialize_tagged(member, &[("type", "extension_ui_request"), ("method", "open_url")], serializer),
 		}
@@ -5099,6 +5190,13 @@ pub struct AskAnswer {
 pub struct ValueUiResponse {
 	pub id: String,
 	pub value: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ActionUiResponse {
+	pub id: String,
+	#[serde(rename = "actionId")]
+	pub action_id: String,
 }
 
 /// Answers a `confirm` request.
@@ -5145,6 +5243,7 @@ pub struct DataUiResponse {
 pub enum ExtensionUiResponse {
 	/// Answers a `select`, `input`, or `editor` request.
 	ValueUiResponse(ValueUiResponse),
+	ActionUiResponse(ActionUiResponse),
 	/// Answers a `confirm` request.
 	ConfirmUiResponse(ConfirmUiResponse),
 	/// Dismisses a dialog; `timedOut` reports the host's own deadline (an `ask` dialog then takes its recommended answers, a `form` its defaults).
@@ -5162,6 +5261,9 @@ impl ExtensionUiResponse {
 	pub fn from_value(value: Value) -> Result<Self, serde_json::Error> {
 		if let Ok(member) = ValueUiResponse::deserialize(&value) {
 			return Ok(Self::ValueUiResponse(member));
+		}
+		if let Ok(member) = ActionUiResponse::deserialize(&value) {
+			return Ok(Self::ActionUiResponse(member));
 		}
 		if let Ok(member) = ConfirmUiResponse::deserialize(&value) {
 			return Ok(Self::ConfirmUiResponse(member));
@@ -5186,6 +5288,7 @@ impl Serialize for ExtensionUiResponse {
 	fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
 		match self {
 			Self::ValueUiResponse(member) => serialize_tagged(member, &[("type", "extension_ui_response")], serializer),
+			Self::ActionUiResponse(member) => serialize_tagged(member, &[("type", "extension_ui_response")], serializer),
 			Self::ConfirmUiResponse(member) => serialize_tagged(member, &[("type", "extension_ui_response")], serializer),
 			Self::CancelUiResponse(member) => serialize_tagged(member, &[("type", "extension_ui_response")], serializer),
 			Self::AnswersUiResponse(member) => serialize_tagged(member, &[("type", "extension_ui_response")], serializer),
@@ -5831,6 +5934,37 @@ pub struct CancelSubagentResult {
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct InspectJobOutputParams {
+	#[serde(rename = "jobId")]
+	pub job_id: String,
+	#[serde(rename = "streamId", default, skip_serializing_if = "Option::is_none")]
+	pub stream_id: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct InspectJobOutputResult {
+	pub streams: Vec<JobOutputStream>,
+	pub truncated: bool,
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	pub text: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct SetSubagentSelectionParams {
+	#[serde(rename = "subagentId")]
+	pub subagent_id: String,
+	pub field: SetSubagentSelectionParamsField,
+	pub value: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct SetSubagentSelectionResult {
+	pub model: String,
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	pub effort: Option<ConfiguredThinkingLevel>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct SteerSubagentParams {
 	#[serde(rename = "subagentId")]
 	pub subagent_id: String,
@@ -6003,6 +6137,18 @@ pub struct BashParams {
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct EnsureLocalDirectoryResult {
+	pub directory: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct SyncEditorDraftParams {
+	#[serde(rename = "sessionId")]
+	pub session_id: String,
+	pub text: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct GetSessionLeaseParams {
 	#[serde(rename = "sessionIds")]
 	pub session_ids: Vec<String>,
@@ -6039,6 +6185,9 @@ pub struct SwitchSessionParams {
 pub struct BranchParams {
 	#[serde(rename = "entryId")]
 	pub entry_id: String,
+	/// Stop the active turn and discard queued input before branching.
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	pub interrupt: Option<bool>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -6444,6 +6593,24 @@ impl<'de> Deserialize<'de> for LitCompleted {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum JobOutputStreamKind {
+	#[serde(rename = "pipe")]
+	Pipe,
+	#[serde(rename = "file")]
+	File,
+}
+
+impl JobOutputStreamKind {
+	/// Wire value.
+	pub fn as_str(self) -> &'static str {
+		match self {
+			Self::Pipe => "pipe",
+			Self::File => "file",
+		}
+	}
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum PromptCacheColdReasonKind {
 	#[serde(rename = "expired")]
 	Expired,
@@ -6638,6 +6805,42 @@ impl FormSpanStyle {
 	}
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum SetPanelUiRequestPosition {
+	#[serde(rename = "header")]
+	Header,
+	#[serde(rename = "footer")]
+	Footer,
+}
+
+impl SetPanelUiRequestPosition {
+	/// Wire value.
+	pub fn as_str(self) -> &'static str {
+		match self {
+			Self::Header => "header",
+			Self::Footer => "footer",
+		}
+	}
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum SetEditorTextUiRequestOperation {
+	#[serde(rename = "insert")]
+	Insert,
+	#[serde(rename = "replace")]
+	Replace,
+}
+
+impl SetEditorTextUiRequestOperation {
+	/// Wire value.
+	pub fn as_str(self) -> &'static str {
+		match self {
+			Self::Insert => "insert",
+			Self::Replace => "replace",
+		}
+	}
+}
+
 /// The constant `true`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
 pub struct LitTrue;
@@ -6681,6 +6884,24 @@ impl HostUriResultContentType {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum SetSubagentSelectionParamsField {
+	#[serde(rename = "model")]
+	Model,
+	#[serde(rename = "effort")]
+	Effort,
+}
+
+impl SetSubagentSelectionParamsField {
+	/// Wire value.
+	pub fn as_str(self) -> &'static str {
+		match self {
+			Self::Model => "model",
+			Self::Effort => "effort",
+		}
+	}
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum DiscoverProviderModelsParamsDiscoveryType {
 	#[serde(rename = "ollama")]
 	Ollama,
@@ -6694,6 +6915,8 @@ pub enum DiscoverProviderModelsParamsDiscoveryType {
 	Proxy,
 	#[serde(rename = "litellm")]
 	Litellm,
+	#[serde(rename = "openrouter")]
+	Openrouter,
 }
 
 impl DiscoverProviderModelsParamsDiscoveryType {
@@ -6706,6 +6929,7 @@ impl DiscoverProviderModelsParamsDiscoveryType {
 			Self::OpenaiModelsList => "openai-models-list",
 			Self::Proxy => "proxy",
 			Self::Litellm => "litellm",
+			Self::Openrouter => "openrouter",
 		}
 	}
 }
@@ -7337,6 +7561,44 @@ impl Command for CancelSubagentCommand {
 	}
 }
 
+/// Read a bounded tail for a background job and list its available output streams.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct InspectJobOutputCommand {
+	#[serde(rename = "jobId")]
+	pub job_id: String,
+	#[serde(rename = "streamId", default, skip_serializing_if = "Option::is_none")]
+	pub stream_id: Option<String>,
+}
+
+impl Command for InspectJobOutputCommand {
+	const NAME: &'static str = "inspect_job_output";
+	const TIMEOUT_MS: Option<u64> = None;
+	type Output = InspectJobOutputResult;
+
+	fn decode(data: Option<Value>) -> Result<Self::Output, serde_json::Error> {
+		serde_json::from_value::<InspectJobOutputResult>(data.unwrap_or_else(|| Value::Object(Map::new())))
+	}
+}
+
+/// Change a live child agent's model via a permitted agent kind, or set its effort.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct SetSubagentSelectionCommand {
+	#[serde(rename = "subagentId")]
+	pub subagent_id: String,
+	pub field: SetSubagentSelectionParamsField,
+	pub value: String,
+}
+
+impl Command for SetSubagentSelectionCommand {
+	const NAME: &'static str = "set_subagent_selection";
+	const TIMEOUT_MS: Option<u64> = None;
+	type Output = SetSubagentSelectionResult;
+
+	fn decode(data: Option<Value>) -> Result<Self::Output, serde_json::Error> {
+		serde_json::from_value::<SetSubagentSelectionResult>(data.unwrap_or_else(|| Value::Object(Map::new())))
+	}
+}
+
 /// Send a message to a running subagent as its user.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct SteerSubagentCommand {
@@ -7797,6 +8059,39 @@ impl Command for GetSessionStatsCommand {
 	}
 }
 
+/// Create the host session's local artifact directory if needed.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
+pub struct EnsureLocalDirectoryCommand {}
+
+impl Command for EnsureLocalDirectoryCommand {
+	const NAME: &'static str = "ensure_local_directory";
+	const TIMEOUT_MS: Option<u64> = None;
+	type Output = EnsureLocalDirectoryResult;
+
+	fn decode(data: Option<Value>) -> Result<Self::Output, serde_json::Error> {
+		serde_json::from_value::<EnsureLocalDirectoryResult>(data.unwrap_or_else(|| Value::Object(Map::new())))
+	}
+}
+
+/// Set the current session's in-memory host editor snapshot for extensions.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct SyncEditorDraftCommand {
+	#[serde(rename = "sessionId")]
+	pub session_id: String,
+	pub text: String,
+}
+
+impl Command for SyncEditorDraftCommand {
+	const NAME: &'static str = "sync_editor_draft";
+	const TIMEOUT_MS: Option<u64> = None;
+	type Output = ();
+
+	fn decode(data: Option<Value>) -> Result<Self::Output, serde_json::Error> {
+		let _ = data;
+		Ok(())
+	}
+}
+
 /// Which of these sessions a running process (this one included) owns, probed without taking ownership. Ids in neither list are free; `unknown` could not be probed.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct GetSessionLeaseCommand {
@@ -7857,6 +8152,9 @@ impl Command for SwitchSessionCommand {
 pub struct BranchCommand {
 	#[serde(rename = "entryId")]
 	pub entry_id: String,
+	/// Stop the active turn and discard queued input before branching.
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	pub interrupt: Option<bool>,
 }
 
 impl Command for BranchCommand {

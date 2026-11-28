@@ -2,7 +2,14 @@
 
 ## [Unreleased]
 
+### Added
+
+- RPC hosts can inspect background-job output streams, change a child agent's model or effort, render extension panels, and relay model controls to a writable collaboration host.
+
 ### Fixed
+
+- Editing a previous message over RPC can stop the current turn and discard queued input before branching.
+- Desktop RPC hosts can preserve draft text during extension pastes, expose the session's local directory, and discover custom OpenRouter-backed catalogs.
 
 - The desktop app can host and join collaboration rooms over RPC again ([#91](https://github.com/nornzach/oh-my-pi-gui/issues/91)).
 - A collaboration room closed by the relay clears its invitation and can be reopened from the desktop app.

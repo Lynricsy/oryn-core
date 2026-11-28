@@ -220,6 +220,7 @@ import {
 	buildRpcContextReport,
 	buildRpcJobs,
 	previewRpcShareSession,
+	readRpcJobOutput,
 	shareRpcSession,
 } from "./rpc-reports";
 import {
@@ -269,8 +270,14 @@ import type {
 } from "./rpc-types";
 import type { Theme } from "@oh-my-pi/pi-tui/theme/contract";
 import { currentTheme } from "@oh-my-pi/pi-tui/theme/runtime";
-import type { ExtensionTheme } from "../../extensibility/extensions/render-types";
+import type {
+	ExtensionTheme,
+	ExtensionUiFactory,
+	ExtensionWidgetContent,
+} from "../../extensibility/extensions/render-types";
 import { extensionTheme } from "../../ui/extensions/render-output";
+import { renderRpcExtensionPanel } from "./rpc-extension-panels";
+import { presentRpcNativeCustom } from "./rpc-native-custom";
 import {
 	applyRpcAddDirectory,
 	applyRpcMoveSession,
@@ -635,6 +642,7 @@ export function dispatchRpcControlFrame(parsed: unknown, deps: RpcInputFrameDeps
 const TERMINAL_CLI_SUBCOMMANDS: ReadonlySet<string> = new Set<RpcTerminalCliSubcommand>(["git", "cleanse"]);
 
 const BACKGROUND_COMMANDS: ReadonlySet<string> = new Set<RpcCommand["type"]>([
+	"sync_editor_draft",
 	"bash",
 	"collab_join",
 	"collab_start",
@@ -1215,7 +1223,7 @@ export async function handleRpcSessionChange(
 		}
 
 		case "branch": {
-			const result = await session.branch(command.entryId);
+			const result = await session.branch(command.entryId, command.interrupt ? { interrupt: true } : undefined);
 			if (!result.cancelled) subagentRegistry?.clear();
 			return {
 				type: "branch",
@@ -1613,7 +1621,8 @@ function parseFormDialogResponse(
 		if (response.timedOut) dialogOptions.onTimeout?.();
 		return undefined;
 	}
-	const submitted: unknown = "data" in response ? response.data : "formData" in response ? response.formData : undefined;
+	const submitted: unknown =
+		"data" in response ? response.data : "formData" in response ? response.formData : undefined;
 	if (!isRecord(submitted)) throw new Error("Form dialog response must carry a data object");
 
 	// Reject names the form does not have; hidden inputs may be echoed but keep the form's own values.
@@ -2005,6 +2014,7 @@ export async function runRpcMode(session: AgentSession, options: RpcModeOptions 
 			frameEncoder.setProtocolVersion(2);
 	};
 	const emitRpcTitles = shouldEmitRpcTitles();
+	let editorSnapshot: { sessionId: string; text: string } | undefined;
 
 	const success = <T extends RpcCommand["type"]>(
 		id: string | undefined,
@@ -2182,6 +2192,7 @@ export async function runRpcMode(session: AgentSession, options: RpcModeOptions 
 	 * Extension UI context that uses the RPC protocol.
 	 */
 	class RpcExtensionUIContext implements ExtensionUIContext {
+		readonly #panels = new Map<string, () => void>();
 		readonly supportsEditor = true;
 		/** Set by `set_ask_dialog`; extension ask dialogs use select/editor until the host opts in. */
 		askDialogEnabled = false;
@@ -2189,6 +2200,7 @@ export async function runRpcMode(session: AgentSession, options: RpcModeOptions 
 		formDialogEnabled = false;
 		/** Set by `terminal_configure`; `pty: true` bash runs here instead of without a terminal. */
 		interactiveTerminal: InteractiveTerminalHost | undefined;
+		nativeCustom = false;
 
 		constructor(
 			private pendingRequests: Map<string, PendingExtensionRequest>,
@@ -2286,31 +2298,70 @@ export async function runRpcMode(session: AgentSession, options: RpcModeOptions 
 			} as RpcExtensionUIRequest);
 		}
 
-		setWorkingMessage(_message?: string): void {
-			// Not supported in RPC mode
+		setWorkingMessage(message?: string): void {
+			this.output({
+				type: "extension_ui_request",
+				id: Snowflake.next(),
+				method: "setWorkingMessage",
+				message: message?.slice(0, 1024),
+			} satisfies RpcExtensionUIRequest);
 		}
 
-		setWidget(key: string, content: unknown, options?: ExtensionWidgetOptions): void {
-			// Only support string arrays in RPC mode - factory functions are ignored
-			if (content === undefined || Array.isArray(content)) {
+		#replacePanel(key: string, factory: ExtensionUiFactory | undefined, publish: (lines?: string[]) => void): void {
+			this.#panels.get(key)?.();
+			this.#panels.delete(key);
+			publish();
+			if (!factory) return;
+			try {
+				this.#panels.set(key, renderRpcExtensionPanel(factory, publish));
+			} catch (cause) {
+				logger.warn("Extension panel could not be mounted", { error: String(cause) });
+			}
+		}
+
+		disposePanels(): void {
+			for (const dispose of this.#panels.values()) dispose();
+			this.#panels.clear();
+		}
+
+		setWidget(key: string, content: ExtensionWidgetContent, options?: ExtensionWidgetOptions): void {
+			const publish = (lines?: string[]) => {
 				this.output({
 					type: "extension_ui_request",
 					id: Snowflake.next() as string,
 					method: "setWidget",
 					widgetKey: key,
-					widgetLines: content as string[] | undefined,
+					widgetLines: lines,
 					widgetPlacement: options?.placement,
 				} as RpcExtensionUIRequest);
+			};
+			if (typeof content === "function") this.#replacePanel(`widget:${key}`, content, publish);
+			else {
+				const widgetKey = `widget:${key}`;
+				this.#panels.get(widgetKey)?.();
+				this.#panels.delete(widgetKey);
+				publish(content === undefined ? undefined : [...content]);
 			}
-			// Component factories are not supported in RPC mode - would need TUI access
 		}
 
-		setFooter(_factory: unknown): void {
-			// Custom footer not supported in RPC mode - requires TUI access
+		setFooter(factory: ExtensionUiFactory | undefined): void {
+			this.#setPanel("footer", factory);
 		}
 
-		setHeader(_factory: unknown): void {
-			// Custom header not supported in RPC mode - requires TUI access
+		setHeader(factory: ExtensionUiFactory | undefined): void {
+			this.#setPanel("header", factory);
+		}
+
+		#setPanel(position: "header" | "footer", factory: ExtensionUiFactory | undefined): void {
+			this.#replacePanel(position, factory, lines =>
+				this.output({
+					type: "extension_ui_request",
+					id: Snowflake.next(),
+					method: "setPanel",
+					position,
+					lines,
+				} satisfies RpcExtensionUIRequest),
+			);
 		}
 
 		setTitle(title: string): void {
@@ -2328,28 +2379,52 @@ export async function runRpcMode(session: AgentSession, options: RpcModeOptions 
 			// A host that renders terminals (the GUI) shows the component in one;
 			// any other host still resolves without running the factory.
 			if (!this.interactiveTerminal) return Promise.resolve(undefined as T);
-			return showHostedComponent(terminalHost, "Extension", factory, options);
+			return showHostedComponent(
+				terminalHost,
+				"Extension",
+				factory,
+				options,
+				this.nativeCustom && !options?.fullscreen
+					? (surface, close, fail, fallback) =>
+							presentRpcNativeCustom(
+								Snowflake.next(),
+								surface,
+								this.pendingRequests,
+								this.output,
+								close,
+								fail,
+								fallback,
+							)
+					: undefined,
+			);
 		}
 
 		pasteToEditor(text: string): void {
-			// Paste handling not supported in RPC mode - falls back to setEditorText
-			this.setEditorText(text);
+			this.output({
+				type: "extension_ui_request",
+				id: Snowflake.next() as string,
+				method: "set_editor_text",
+				operation: "insert",
+				sessionId: session.sessionId,
+				text,
+			} satisfies RpcExtensionUIRequest);
 		}
 
 		setEditorText(text: string): void {
+			editorSnapshot = { sessionId: session.sessionId, text };
 			// Fire and forget - host can implement editor control
 			this.output({
 				type: "extension_ui_request",
 				id: Snowflake.next() as string,
 				method: "set_editor_text",
+				operation: "replace",
+				sessionId: session.sessionId,
 				text,
 			} as RpcExtensionUIRequest);
 		}
 
 		getEditorText(): string {
-			// Synchronous method can't wait for RPC response
-			// Host should track editor state locally if needed
-			return "";
+			return editorSnapshot?.sessionId === session.sessionId ? editorSnapshot.text : "";
 		}
 
 		async editor(
@@ -2668,6 +2743,7 @@ export async function runRpcMode(session: AgentSession, options: RpcModeOptions 
 	});
 	let lastCatalogEventGeneration = -1;
 	const emitModelCatalogUpdate = (): void => {
+		if (collabController.isGuest) return;
 		const frame = modelCatalogUpdateFrame();
 		if (frame.generation <= lastCatalogEventGeneration) return;
 		lastCatalogEventGeneration = frame.generation;
@@ -2962,6 +3038,14 @@ export async function runRpcMode(session: AgentSession, options: RpcModeOptions 
 			}
 
 			case "abort_and_deliver_queue": {
+				if (collabController.isGuest) {
+					const remote = collabController.guestState;
+					const aborted =
+						!!remote?.isStreaming &&
+						remote.queuedMessageCount > 0 &&
+						collabController.sendRunControl("deliver-queue");
+					return success(id, command.type, { aborted });
+				}
 				// The TUI's empty Enter. Ordered behind earlier input, so a message sent just
 				// before is queued by the time this runs and is the one the continuation takes.
 				const aborted = await inputGate.enqueue(async () => {
@@ -2975,6 +3059,7 @@ export async function runRpcMode(session: AgentSession, options: RpcModeOptions 
 			}
 
 			case "resume": {
+				if (collabController.sendRunControl("resume")) return success(id, command.type);
 				// The TUI's `.`/`c`, ordered behind earlier input like abort_and_deliver_queue.
 				// Answer once the continuation is under way; a failure after that is a late error.
 				await inputGate.enqueue(async () => {
@@ -3048,6 +3133,7 @@ export async function runRpcMode(session: AgentSession, options: RpcModeOptions 
 				await stopDictationForSessionChange();
 				await btw.close();
 				await goalController.beginSessionChange();
+				if (command.type === "branch" && command.interrupt) loopModeController.pause();
 				let result: RpcSessionChangeResult | undefined;
 				try {
 					result = await handleRpcSessionChange(session, command, subagentRegistry, requestedModel);
@@ -3173,19 +3259,36 @@ export async function runRpcMode(session: AgentSession, options: RpcModeOptions 
 			// State
 			// =================================================================
 
+			case "sync_editor_draft": {
+				if (command.sessionId !== session.sessionId || typeof command.text !== "string" || collabController.isGuest)
+					return error(id, command.type, "Invalid editor snapshot");
+				editorSnapshot = { sessionId: command.sessionId, text: command.text };
+				return success(id, command.type);
+			}
+			case "ensure_local_directory": {
+				if (collabController.isGuest)
+					return error(id, command.type, "Session artifacts are only available to the host");
+				const directory = session.localRoot;
+				await fs.promises.mkdir(directory, { recursive: true });
+				return success(id, command.type, { directory });
+			}
 			case "get_state": {
 				// A goal exit triggered by the last turn restores tools asynchronously; report after it.
 				await goalController.settled();
 				const queuedMessages = session.getQueuedMessages();
+				const remote = collabController.guestState;
+				const configuredThinking = remote
+					? (remote.thinkingConfigured ?? remote.thinkingLevel)
+					: session.configuredThinkingLevel();
 				const state: RpcSessionState = {
 					collab: collabController.state,
 					model: session.model,
-					thinkingLevel: session.thinkingLevel,
-					thinkingConfigured: session.configuredThinkingLevel(),
+					thinkingLevel: remote ? remote.thinkingLevel : session.thinkingLevel,
+					thinkingConfigured: configuredThinking,
 					availableThinkingLevels: [...session.getAvailableThinkingLevels()],
-					configuredThinkingLevel: session.configuredThinkingLevel(),
+					configuredThinkingLevel: configuredThinking,
 					thinkingLevels: session.getAvailableEffortSelectors(),
-					isStreaming: session.isStreaming,
+					isStreaming: remote?.isStreaming ?? session.isStreaming,
 					isCompacting: session.isCompacting,
 					isBackgroundCompacting: session.isBackgroundCompacting,
 					steeringMode: session.steeringMode,
@@ -3494,6 +3597,7 @@ export async function runRpcMode(session: AgentSession, options: RpcModeOptions 
 				return success(id, "browser_host_stop");
 
 			case "terminal_configure": {
+				rpcUiContext.nativeCustom = command.nativeCustom === true;
 				rpcUiContext.interactiveTerminal = command.interactiveCommands
 					? terminalHost.asInteractiveTerminal()
 					: undefined;
@@ -3650,6 +3754,28 @@ export async function runRpcMode(session: AgentSession, options: RpcModeOptions 
 				}
 			}
 
+			case "set_subagent_selection": {
+				if (
+					collabController.isGuest ||
+					!subagentRegistry ||
+					!resolveOwnedLiveSubagent(subagentRegistry, command.subagentId)
+				) {
+					return error(id, command.type, "This subagent is not running in the local session");
+				}
+				if (
+					(command.field !== "model" && command.field !== "effort") ||
+					typeof command.value !== "string" ||
+					!command.value.trim()
+				) {
+					return error(id, command.type, "A model kind or effort is required");
+				}
+				return success(
+					id,
+					command.type,
+					await session.updateChildAgentSelection(command.subagentId, command.field, command.value.trim()),
+				);
+			}
+
 			case "steer_subagent": {
 				if (!subagentRegistry) {
 					return error(id, "steer_subagent", "Subagent event bus is unavailable");
@@ -3669,6 +3795,18 @@ export async function runRpcMode(session: AgentSession, options: RpcModeOptions 
 			// =================================================================
 
 			case "set_model": {
+				if (collabController.isGuest) {
+					const result = await collabController.modelControl({
+						action: "model",
+						provider: command.provider,
+						modelId: command.modelId,
+						thinkingLevel: command.thinkingLevel,
+						role: command.role,
+					});
+					if (result?.action !== "model")
+						return error(id, command.type, "The collaboration host did not confirm the model");
+					return success(id, command.type, result.model);
+				}
 				const model = await findRpcModel(session, command.provider, command.modelId);
 				if (!model) {
 					return error(id, "set_model", `Model not found: ${command.provider}/${command.modelId}`);
@@ -3700,6 +3838,25 @@ export async function runRpcMode(session: AgentSession, options: RpcModeOptions 
 			}
 
 			case "get_available_models": {
+				if (collabController.isGuest) {
+					if (collabController.state.readOnly) {
+						return success(id, command.type, {
+							models: [],
+							discoveryStates: [],
+							refreshPending: false,
+							generation: modelCatalogSnapshot(false).generation,
+						});
+					}
+					const result = await collabController.modelControl({ action: "list" });
+					if (result?.action !== "list")
+						return error(id, command.type, "The collaboration host did not return models");
+					return success(id, command.type, {
+						models: result.models,
+						discoveryStates: [],
+						refreshPending: false,
+						generation: modelCatalogSnapshot(false).generation,
+					});
+				}
 				const result = await refreshModelCatalog(command.forceRefresh === true);
 				return success(id, "get_available_models", result);
 			}
@@ -3741,6 +3898,15 @@ export async function runRpcMode(session: AgentSession, options: RpcModeOptions 
 			// =================================================================
 
 			case "set_thinking_level": {
+				if (collabController.isGuest) {
+					const result = await collabController.modelControl({ action: "effort", level: command.level });
+					if (result?.action !== "effort")
+						return error(id, command.type, "The collaboration host did not confirm the thinking level");
+					return success(id, command.type, {
+						thinkingLevel: result.thinkingLevel,
+						thinkingConfigured: result.thinkingConfigured,
+					});
+				}
 				session.setThinkingLevel(command.level);
 				return success(id, "set_thinking_level", {
 					thinkingLevel: session.thinkingLevel,
@@ -4026,7 +4192,11 @@ export async function runRpcMode(session: AgentSession, options: RpcModeOptions 
 				const stats = session.getSessionStats();
 				// `/session`'s Prompt Cache section; the TUI reads it off the session directly.
 				const promptCache = session.getPromptCacheStatus();
-				return success(id, "get_session_stats", promptCache ? { ...stats, promptCache } : stats);
+				return success(id, "get_session_stats", {
+					...stats,
+					promptCache,
+					localDirectory: collabController.isGuest ? undefined : session.localRoot,
+				});
 			}
 
 			case "set_session_pinned": {
@@ -5306,6 +5476,11 @@ export async function runRpcMode(session: AgentSession, options: RpcModeOptions 
 			case "get_jobs": {
 				return success(id, "get_jobs", buildRpcJobs(session));
 			}
+			case "inspect_job_output": {
+				const output = readRpcJobOutput(session, command.jobId, command.streamId);
+				if (!output) return error(id, command.type, "Background job no longer available");
+				return success(id, command.type, output);
+			}
 
 			// =================================================================
 			// Domain Actions (mutating)
@@ -5674,6 +5849,7 @@ export async function runRpcMode(session: AgentSession, options: RpcModeOptions 
 	}
 
 	await inputTask;
+	rpcUiContext.disposePanels();
 	hostDictation.cancel();
 	dictationBridge.dispose();
 	await liveBridge.stop();

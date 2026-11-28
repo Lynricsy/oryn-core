@@ -1,6 +1,7 @@
 import type { ImageContent } from "@oh-my-pi/pi-ai";
 import { CollabGuestLink } from "../../collab/guest";
 import { CollabHost } from "../../collab/host";
+import type { CollabModelControl } from "../../collab/protocol";
 import type { ExtensionUIDialogOptions, ExtensionUISelectItem } from "../../extensibility/extensions";
 import type { AgentSession, AgentSessionEvent } from "../../session/agent-session";
 import type { EventBus } from "../../utils/event-bus";
@@ -148,6 +149,20 @@ export class RpcCollabController {
 	sendAbort(): boolean {
 		if (!this.isGuest || !this.#guest) return false;
 		this.#guest.sendAbort();
+		return true;
+	}
+
+	get guestState() {
+		return this.isGuest ? this.#guest?.state : undefined;
+	}
+
+	modelControl(control: CollabModelControl) {
+		return this.isGuest ? this.#guest?.modelControl(control) : undefined;
+	}
+
+	sendRunControl(action: "resume" | "deliver-queue"): boolean {
+		if (!this.isGuest || !this.#guest) return false;
+		this.#guest.sendRunControl(action);
 		return true;
 	}
 

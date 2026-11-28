@@ -3127,6 +3127,51 @@ func (v *BranchMessage) decodeFrom(raw map[string]json.RawMessage) error {
 	return nil
 }
 
+type JobOutputStream struct {
+	ID       string              `json:"id"`
+	Kind     JobOutputStreamKind `json:"kind"`
+	Producer string              `json:"producer"`
+	Consumer string              `json:"consumer"`
+}
+
+func (v *JobOutputStream) UnmarshalJSON(data []byte) error {
+	return decodeWith(data, "JobOutputStream", v.decodeFrom)
+}
+
+func (v *JobOutputStream) decodeFrom(raw map[string]json.RawMessage) error {
+	var out JobOutputStream
+	d := fieldDecoder{raw: raw, owner: "JobOutputStream"}
+	d.required("id", &out.ID)
+	d.required("kind", &out.Kind)
+	d.required("producer", &out.Producer)
+	d.required("consumer", &out.Consumer)
+	if d.err != nil {
+		return d.err
+	}
+	*v = out
+	return nil
+}
+
+type JobOutputStreamKind string
+
+const (
+	JobOutputStreamKindPipe JobOutputStreamKind = "pipe"
+	JobOutputStreamKindFile JobOutputStreamKind = "file"
+)
+
+func (v *JobOutputStreamKind) UnmarshalJSON(data []byte) error {
+	s, err := decodeString(data, "JobOutputStreamKind")
+	if err != nil {
+		return err
+	}
+	switch value := JobOutputStreamKind(s); value {
+	case JobOutputStreamKindPipe, JobOutputStreamKindFile:
+		*v = value
+		return nil
+	}
+	return unknownValue("JobOutputStreamKind", s)
+}
+
 type BranchResult struct {
 	Text      string `json:"text"`
 	Cancelled bool   `json:"cancelled"`
@@ -3424,6 +3469,7 @@ type SessionStats struct {
 	Tokens            TokenUsage         `json:"tokens"`
 	PremiumRequests   float64            `json:"premiumRequests"`
 	Cost              float64            `json:"cost"`
+	LocalDirectory    *string            `json:"localDirectory,omitempty"`
 	SessionFile       *string            `json:"sessionFile,omitempty"`
 	Credits           *SessionCredits    `json:"credits,omitempty"`
 	RoutedModels      map[string]float64 `json:"routedModels,omitempty"`
@@ -3450,6 +3496,7 @@ func (v *SessionStats) decodeFrom(raw map[string]json.RawMessage) error {
 	d.required("tokens", &out.Tokens)
 	d.required("premiumRequests", &out.PremiumRequests)
 	d.required("cost", &out.Cost)
+	d.optional("localDirectory", &out.LocalDirectory)
 	d.optional("sessionFile", &out.SessionFile)
 	d.optional("credits", &out.Credits)
 	d.optional("routedModels", &out.RoutedModels)
@@ -6842,9 +6889,213 @@ func (v SetTitleUiRequest) MarshalJSON() ([]byte, error) {
 	return encodeObject(plain(v), `"type":"extension_ui_request","method":"setTitle"`, nil)
 }
 
-type SetEditorTextUiRequest struct {
-	ID   string `json:"id"`
+type SetWorkingMessageUiRequest struct {
+	ID      string  `json:"id"`
+	Message *string `json:"message,omitempty"`
+}
+
+func (v *SetWorkingMessageUiRequest) UnmarshalJSON(data []byte) error {
+	return decodeWith(data, "SetWorkingMessageUiRequest", v.decodeFrom)
+}
+
+func (v *SetWorkingMessageUiRequest) decodeFrom(raw map[string]json.RawMessage) error {
+	var out SetWorkingMessageUiRequest
+	d := fieldDecoder{raw: raw, owner: "SetWorkingMessageUiRequest"}
+	d.constant("type", "extension_ui_request")
+	d.required("id", &out.ID)
+	d.constant("method", "setWorkingMessage")
+	d.optional("message", &out.Message)
+	if d.err != nil {
+		return d.err
+	}
+	*v = out
+	return nil
+}
+
+func (v SetWorkingMessageUiRequest) MarshalJSON() ([]byte, error) {
+	type plain SetWorkingMessageUiRequest
+	return encodeObject(plain(v), `"type":"extension_ui_request","method":"setWorkingMessage"`, nil)
+}
+
+type SetPanelUiRequest struct {
+	ID       string                    `json:"id"`
+	Position SetPanelUiRequestPosition `json:"position"`
+	Lines    []string                  `json:"lines,omitempty"`
+}
+
+func (v *SetPanelUiRequest) UnmarshalJSON(data []byte) error {
+	return decodeWith(data, "SetPanelUiRequest", v.decodeFrom)
+}
+
+func (v *SetPanelUiRequest) decodeFrom(raw map[string]json.RawMessage) error {
+	var out SetPanelUiRequest
+	d := fieldDecoder{raw: raw, owner: "SetPanelUiRequest"}
+	d.constant("type", "extension_ui_request")
+	d.required("id", &out.ID)
+	d.constant("method", "setPanel")
+	d.required("position", &out.Position)
+	d.optional("lines", &out.Lines)
+	if d.err != nil {
+		return d.err
+	}
+	*v = out
+	return nil
+}
+
+func (v SetPanelUiRequest) MarshalJSON() ([]byte, error) {
+	type plain SetPanelUiRequest
+	return encodeObject(plain(v), `"type":"extension_ui_request","method":"setPanel"`, nil)
+}
+
+type SetPanelUiRequestPosition string
+
+const (
+	SetPanelUiRequestPositionHeader SetPanelUiRequestPosition = "header"
+	SetPanelUiRequestPositionFooter SetPanelUiRequestPosition = "footer"
+)
+
+func (v *SetPanelUiRequestPosition) UnmarshalJSON(data []byte) error {
+	s, err := decodeString(data, "SetPanelUiRequestPosition")
+	if err != nil {
+		return err
+	}
+	switch value := SetPanelUiRequestPosition(s); value {
+	case SetPanelUiRequestPositionHeader, SetPanelUiRequestPositionFooter:
+		*v = value
+		return nil
+	}
+	return unknownValue("SetPanelUiRequestPosition", s)
+}
+
+type CustomTextRow struct {
 	Text string `json:"text"`
+}
+
+func (v *CustomTextRow) UnmarshalJSON(data []byte) error {
+	return decodeWith(data, "CustomTextRow", v.decodeFrom)
+}
+
+func (v *CustomTextRow) decodeFrom(raw map[string]json.RawMessage) error {
+	var out CustomTextRow
+	d := fieldDecoder{raw: raw, owner: "CustomTextRow"}
+	d.constant("kind", "text")
+	d.required("text", &out.Text)
+	if d.err != nil {
+		return d.err
+	}
+	*v = out
+	return nil
+}
+
+func (v CustomTextRow) MarshalJSON() ([]byte, error) {
+	type plain CustomTextRow
+	return encodeObject(plain(v), `"kind":"text"`, nil)
+}
+
+type CustomButtonRow struct {
+	ID       string `json:"id"`
+	Text     string `json:"text"`
+	Disabled bool   `json:"disabled"`
+}
+
+func (v *CustomButtonRow) UnmarshalJSON(data []byte) error {
+	return decodeWith(data, "CustomButtonRow", v.decodeFrom)
+}
+
+func (v *CustomButtonRow) decodeFrom(raw map[string]json.RawMessage) error {
+	var out CustomButtonRow
+	d := fieldDecoder{raw: raw, owner: "CustomButtonRow"}
+	d.constant("kind", "button")
+	d.required("id", &out.ID)
+	d.required("text", &out.Text)
+	d.required("disabled", &out.Disabled)
+	if d.err != nil {
+		return d.err
+	}
+	*v = out
+	return nil
+}
+
+func (v CustomButtonRow) MarshalJSON() ([]byte, error) {
+	type plain CustomButtonRow
+	return encodeObject(plain(v), `"kind":"button"`, nil)
+}
+
+type CustomViewRow struct {
+	// Value holds one variant, chosen by "kind" on decode.
+	Value CustomViewRowVariant
+}
+
+// CustomViewRowVariant is implemented by the types CustomViewRow can hold.
+type CustomViewRowVariant interface {
+	isCustomViewRow()
+}
+
+func (CustomTextRow) isCustomViewRow()   {}
+func (CustomButtonRow) isCustomViewRow() {}
+
+func (v CustomViewRow) MarshalJSON() ([]byte, error) {
+	return encodeVariant("CustomViewRow", v.Value)
+}
+
+func (v *CustomViewRow) UnmarshalJSON(data []byte) error {
+	return decodeWith(data, "CustomViewRow", v.decodeFrom)
+}
+
+func (v *CustomViewRow) decodeFrom(raw map[string]json.RawMessage) error {
+	tag, err := unionTag(raw, "CustomViewRow", "kind")
+	if err != nil {
+		return err
+	}
+	var value CustomViewRowVariant
+	switch tag {
+	case "text":
+		value, err = decodeVariant[CustomTextRow](raw)
+	case "button":
+		value, err = decodeVariant[CustomButtonRow](raw)
+	default:
+		return unknownValue("CustomViewRow.kind", tag)
+	}
+	if err != nil {
+		return err
+	}
+	v.Value = value
+	return nil
+}
+
+type CustomViewUiRequest struct {
+	ID   string          `json:"id"`
+	Rows []CustomViewRow `json:"rows"`
+}
+
+func (v *CustomViewUiRequest) UnmarshalJSON(data []byte) error {
+	return decodeWith(data, "CustomViewUiRequest", v.decodeFrom)
+}
+
+func (v *CustomViewUiRequest) decodeFrom(raw map[string]json.RawMessage) error {
+	var out CustomViewUiRequest
+	d := fieldDecoder{raw: raw, owner: "CustomViewUiRequest"}
+	d.constant("type", "extension_ui_request")
+	d.required("id", &out.ID)
+	d.constant("method", "customView")
+	d.required("rows", &out.Rows)
+	if d.err != nil {
+		return d.err
+	}
+	*v = out
+	return nil
+}
+
+func (v CustomViewUiRequest) MarshalJSON() ([]byte, error) {
+	type plain CustomViewUiRequest
+	return encodeObject(plain(v), `"type":"extension_ui_request","method":"customView"`, nil)
+}
+
+type SetEditorTextUiRequest struct {
+	ID        string                           `json:"id"`
+	Text      string                           `json:"text"`
+	Operation *SetEditorTextUiRequestOperation `json:"operation,omitempty"`
+	SessionID *string                          `json:"sessionId,omitempty"`
 }
 
 func (v *SetEditorTextUiRequest) UnmarshalJSON(data []byte) error {
@@ -6858,6 +7109,8 @@ func (v *SetEditorTextUiRequest) decodeFrom(raw map[string]json.RawMessage) erro
 	d.required("id", &out.ID)
 	d.constant("method", "set_editor_text")
 	d.required("text", &out.Text)
+	d.optional("operation", &out.Operation)
+	d.optional("sessionId", &out.SessionID)
 	if d.err != nil {
 		return d.err
 	}
@@ -6868,6 +7121,26 @@ func (v *SetEditorTextUiRequest) decodeFrom(raw map[string]json.RawMessage) erro
 func (v SetEditorTextUiRequest) MarshalJSON() ([]byte, error) {
 	type plain SetEditorTextUiRequest
 	return encodeObject(plain(v), `"type":"extension_ui_request","method":"set_editor_text"`, nil)
+}
+
+type SetEditorTextUiRequestOperation string
+
+const (
+	SetEditorTextUiRequestOperationInsert  SetEditorTextUiRequestOperation = "insert"
+	SetEditorTextUiRequestOperationReplace SetEditorTextUiRequestOperation = "replace"
+)
+
+func (v *SetEditorTextUiRequestOperation) UnmarshalJSON(data []byte) error {
+	s, err := decodeString(data, "SetEditorTextUiRequestOperation")
+	if err != nil {
+		return err
+	}
+	switch value := SetEditorTextUiRequestOperation(s); value {
+	case SetEditorTextUiRequestOperationInsert, SetEditorTextUiRequestOperationReplace:
+		*v = value
+		return nil
+	}
+	return unknownValue("SetEditorTextUiRequestOperation", s)
 }
 
 type OpenUrlUiRequest struct {
@@ -6914,19 +7187,22 @@ type ExtensionUiRequestVariant interface {
 	isExtensionUiRequest()
 }
 
-func (SelectUiRequest) isExtensionUiRequest()        {}
-func (ConfirmUiRequest) isExtensionUiRequest()       {}
-func (InputUiRequest) isExtensionUiRequest()         {}
-func (EditorUiRequest) isExtensionUiRequest()        {}
-func (AskUiRequest) isExtensionUiRequest()           {}
-func (FormUiRequest) isExtensionUiRequest()          {}
-func (CancelUiRequest) isExtensionUiRequest()        {}
-func (NotifyUiRequest) isExtensionUiRequest()        {}
-func (SetStatusUiRequest) isExtensionUiRequest()     {}
-func (SetWidgetUiRequest) isExtensionUiRequest()     {}
-func (SetTitleUiRequest) isExtensionUiRequest()      {}
-func (SetEditorTextUiRequest) isExtensionUiRequest() {}
-func (OpenUrlUiRequest) isExtensionUiRequest()       {}
+func (SelectUiRequest) isExtensionUiRequest()            {}
+func (ConfirmUiRequest) isExtensionUiRequest()           {}
+func (InputUiRequest) isExtensionUiRequest()             {}
+func (EditorUiRequest) isExtensionUiRequest()            {}
+func (AskUiRequest) isExtensionUiRequest()               {}
+func (FormUiRequest) isExtensionUiRequest()              {}
+func (CancelUiRequest) isExtensionUiRequest()            {}
+func (NotifyUiRequest) isExtensionUiRequest()            {}
+func (SetStatusUiRequest) isExtensionUiRequest()         {}
+func (SetWidgetUiRequest) isExtensionUiRequest()         {}
+func (SetTitleUiRequest) isExtensionUiRequest()          {}
+func (SetWorkingMessageUiRequest) isExtensionUiRequest() {}
+func (SetPanelUiRequest) isExtensionUiRequest()          {}
+func (CustomViewUiRequest) isExtensionUiRequest()        {}
+func (SetEditorTextUiRequest) isExtensionUiRequest()     {}
+func (OpenUrlUiRequest) isExtensionUiRequest()           {}
 
 func (v ExtensionUiRequest) MarshalJSON() ([]byte, error) {
 	return encodeVariant("ExtensionUiRequest", v.Value)
@@ -6965,6 +7241,12 @@ func (v *ExtensionUiRequest) decodeFrom(raw map[string]json.RawMessage) error {
 		value, err = decodeVariant[SetWidgetUiRequest](raw)
 	case "setTitle":
 		value, err = decodeVariant[SetTitleUiRequest](raw)
+	case "setWorkingMessage":
+		value, err = decodeVariant[SetWorkingMessageUiRequest](raw)
+	case "setPanel":
+		value, err = decodeVariant[SetPanelUiRequest](raw)
+	case "customView":
+		value, err = decodeVariant[CustomViewUiRequest](raw)
 	case "set_editor_text":
 		value, err = decodeVariant[SetEditorTextUiRequest](raw)
 	case "open_url":
@@ -7028,6 +7310,33 @@ func (v *ValueUiResponse) decodeFrom(raw map[string]json.RawMessage) error {
 
 func (v ValueUiResponse) MarshalJSON() ([]byte, error) {
 	type plain ValueUiResponse
+	return encodeObject(plain(v), `"type":"extension_ui_response"`, nil)
+}
+
+type ActionUiResponse struct {
+	ID       string `json:"id"`
+	ActionID string `json:"actionId"`
+}
+
+func (v *ActionUiResponse) UnmarshalJSON(data []byte) error {
+	return decodeWith(data, "ActionUiResponse", v.decodeFrom)
+}
+
+func (v *ActionUiResponse) decodeFrom(raw map[string]json.RawMessage) error {
+	var out ActionUiResponse
+	d := fieldDecoder{raw: raw, owner: "ActionUiResponse"}
+	d.constant("type", "extension_ui_response")
+	d.required("id", &out.ID)
+	d.required("actionId", &out.ActionID)
+	if d.err != nil {
+		return d.err
+	}
+	*v = out
+	return nil
+}
+
+func (v ActionUiResponse) MarshalJSON() ([]byte, error) {
+	type plain ActionUiResponse
 	return encodeObject(plain(v), `"type":"extension_ui_response"`, nil)
 }
 
@@ -7185,6 +7494,7 @@ type ExtensionUiResponseVariant interface {
 }
 
 func (ValueUiResponse) isExtensionUiResponse()   {}
+func (ActionUiResponse) isExtensionUiResponse()  {}
 func (ConfirmUiResponse) isExtensionUiResponse() {}
 func (CancelUiResponse) isExtensionUiResponse()  {}
 func (AnswersUiResponse) isExtensionUiResponse() {}
@@ -7539,6 +7849,7 @@ type RpcInboundVariant interface {
 }
 
 func (ValueUiResponse) isRpcInbound()   {}
+func (ActionUiResponse) isRpcInbound()  {}
 func (ConfirmUiResponse) isRpcInbound() {}
 func (CancelUiResponse) isRpcInbound()  {}
 func (AnswersUiResponse) isRpcInbound() {}
@@ -8313,6 +8624,50 @@ func (v *CancelSubagentResult) decodeFrom(raw map[string]json.RawMessage) error 
 	return nil
 }
 
+type InspectJobOutputResult struct {
+	Streams   []JobOutputStream `json:"streams"`
+	Truncated bool              `json:"truncated"`
+	Text      *string           `json:"text,omitempty"`
+}
+
+func (v *InspectJobOutputResult) UnmarshalJSON(data []byte) error {
+	return decodeWith(data, "InspectJobOutputResult", v.decodeFrom)
+}
+
+func (v *InspectJobOutputResult) decodeFrom(raw map[string]json.RawMessage) error {
+	var out InspectJobOutputResult
+	d := fieldDecoder{raw: raw, owner: "InspectJobOutputResult"}
+	d.required("streams", &out.Streams)
+	d.required("truncated", &out.Truncated)
+	d.optional("text", &out.Text)
+	if d.err != nil {
+		return d.err
+	}
+	*v = out
+	return nil
+}
+
+type SetSubagentSelectionResult struct {
+	Model  string                   `json:"model"`
+	Effort *ConfiguredThinkingLevel `json:"effort,omitempty"`
+}
+
+func (v *SetSubagentSelectionResult) UnmarshalJSON(data []byte) error {
+	return decodeWith(data, "SetSubagentSelectionResult", v.decodeFrom)
+}
+
+func (v *SetSubagentSelectionResult) decodeFrom(raw map[string]json.RawMessage) error {
+	var out SetSubagentSelectionResult
+	d := fieldDecoder{raw: raw, owner: "SetSubagentSelectionResult"}
+	d.required("model", &out.Model)
+	d.optional("effort", &out.Effort)
+	if d.err != nil {
+		return d.err
+	}
+	*v = out
+	return nil
+}
+
 type LiveStartResult struct {
 	Voice string `json:"voice"`
 }
@@ -8460,6 +8815,25 @@ func (v *SetCacheWarmingResult) decodeFrom(raw map[string]json.RawMessage) error
 	var out SetCacheWarmingResult
 	d := fieldDecoder{raw: raw, owner: "SetCacheWarmingResult"}
 	d.required("mode", &out.Mode)
+	if d.err != nil {
+		return d.err
+	}
+	*v = out
+	return nil
+}
+
+type EnsureLocalDirectoryResult struct {
+	Directory string `json:"directory"`
+}
+
+func (v *EnsureLocalDirectoryResult) UnmarshalJSON(data []byte) error {
+	return decodeWith(data, "EnsureLocalDirectoryResult", v.decodeFrom)
+}
+
+func (v *EnsureLocalDirectoryResult) decodeFrom(raw map[string]json.RawMessage) error {
+	var out EnsureLocalDirectoryResult
+	d := fieldDecoder{raw: raw, owner: "EnsureLocalDirectoryResult"}
+	d.required("directory", &out.Directory)
 	if d.err != nil {
 		return d.err
 	}
@@ -9073,6 +9447,53 @@ func (c Commands) CancelSubagent(ctx context.Context, p CancelSubagentCommand) (
 	return out.Cancelled, err
 }
 
+// InspectJobOutputCommand holds the parameters of "inspect_job_output".
+type InspectJobOutputCommand struct {
+	JobID    string  `json:"jobId"`
+	StreamID *string `json:"streamId,omitempty"`
+}
+
+// InspectJobOutput sends "inspect_job_output": Read a bounded tail for a background job and list its available output streams.
+func (c Commands) InspectJobOutput(ctx context.Context, p InspectJobOutputCommand) (InspectJobOutputResult, error) {
+	var out InspectJobOutputResult
+	err := c.call(ctx, "inspect_job_output", p, 0, &out)
+	return out, err
+}
+
+// SetSubagentSelectionCommand holds the parameters of "set_subagent_selection".
+type SetSubagentSelectionCommand struct {
+	SubagentID string                           `json:"subagentId"`
+	Field      SetSubagentSelectionCommandField `json:"field"`
+	Value      string                           `json:"value"`
+}
+
+// SetSubagentSelection sends "set_subagent_selection": Change a live child agent's model via a permitted agent kind, or set its effort.
+func (c Commands) SetSubagentSelection(ctx context.Context, p SetSubagentSelectionCommand) (SetSubagentSelectionResult, error) {
+	var out SetSubagentSelectionResult
+	err := c.call(ctx, "set_subagent_selection", p, 0, &out)
+	return out, err
+}
+
+type SetSubagentSelectionCommandField string
+
+const (
+	SetSubagentSelectionCommandFieldModel  SetSubagentSelectionCommandField = "model"
+	SetSubagentSelectionCommandFieldEffort SetSubagentSelectionCommandField = "effort"
+)
+
+func (v *SetSubagentSelectionCommandField) UnmarshalJSON(data []byte) error {
+	s, err := decodeString(data, "SetSubagentSelectionCommandField")
+	if err != nil {
+		return err
+	}
+	switch value := SetSubagentSelectionCommandField(s); value {
+	case SetSubagentSelectionCommandFieldModel, SetSubagentSelectionCommandFieldEffort:
+		*v = value
+		return nil
+	}
+	return unknownValue("SetSubagentSelectionCommandField", s)
+}
+
 // SteerSubagentCommand holds the parameters of "steer_subagent".
 type SteerSubagentCommand struct {
 	SubagentID string `json:"subagentId"`
@@ -9206,6 +9627,7 @@ const (
 	DiscoverProviderModelsCommandDiscoveryTypeOpenaiModelsList DiscoverProviderModelsCommandDiscoveryType = "openai-models-list"
 	DiscoverProviderModelsCommandDiscoveryTypeProxy            DiscoverProviderModelsCommandDiscoveryType = "proxy"
 	DiscoverProviderModelsCommandDiscoveryTypeLitellm          DiscoverProviderModelsCommandDiscoveryType = "litellm"
+	DiscoverProviderModelsCommandDiscoveryTypeOpenrouter       DiscoverProviderModelsCommandDiscoveryType = "openrouter"
 )
 
 func (v *DiscoverProviderModelsCommandDiscoveryType) UnmarshalJSON(data []byte) error {
@@ -9214,7 +9636,7 @@ func (v *DiscoverProviderModelsCommandDiscoveryType) UnmarshalJSON(data []byte) 
 		return err
 	}
 	switch value := DiscoverProviderModelsCommandDiscoveryType(s); value {
-	case DiscoverProviderModelsCommandDiscoveryTypeOllama, DiscoverProviderModelsCommandDiscoveryTypeLlamaCpp, DiscoverProviderModelsCommandDiscoveryTypeLmStudio, DiscoverProviderModelsCommandDiscoveryTypeOpenaiModelsList, DiscoverProviderModelsCommandDiscoveryTypeProxy, DiscoverProviderModelsCommandDiscoveryTypeLitellm:
+	case DiscoverProviderModelsCommandDiscoveryTypeOllama, DiscoverProviderModelsCommandDiscoveryTypeLlamaCpp, DiscoverProviderModelsCommandDiscoveryTypeLmStudio, DiscoverProviderModelsCommandDiscoveryTypeOpenaiModelsList, DiscoverProviderModelsCommandDiscoveryTypeProxy, DiscoverProviderModelsCommandDiscoveryTypeLitellm, DiscoverProviderModelsCommandDiscoveryTypeOpenrouter:
 		*v = value
 		return nil
 	}
@@ -9365,6 +9787,24 @@ func (c Commands) GetSessionStats(ctx context.Context) (SessionStats, error) {
 	return out, err
 }
 
+// EnsureLocalDirectory sends "ensure_local_directory": Create the host session's local artifact directory if needed.
+func (c Commands) EnsureLocalDirectory(ctx context.Context) (EnsureLocalDirectoryResult, error) {
+	var out EnsureLocalDirectoryResult
+	err := c.call(ctx, "ensure_local_directory", nil, 0, &out)
+	return out, err
+}
+
+// SyncEditorDraftCommand holds the parameters of "sync_editor_draft".
+type SyncEditorDraftCommand struct {
+	SessionID string `json:"sessionId"`
+	Text      string `json:"text"`
+}
+
+// SyncEditorDraft sends "sync_editor_draft": Set the current session's in-memory host editor snapshot for extensions.
+func (c Commands) SyncEditorDraft(ctx context.Context, p SyncEditorDraftCommand) error {
+	return c.call(ctx, "sync_editor_draft", p, 0, nil)
+}
+
 // GetSessionLeaseCommand holds the parameters of "get_session_lease".
 type GetSessionLeaseCommand struct {
 	SessionIds []string `json:"sessionIds"`
@@ -9406,6 +9846,8 @@ func (c Commands) SwitchSession(ctx context.Context, p SwitchSessionCommand) (Ca
 // BranchCommand holds the parameters of "branch".
 type BranchCommand struct {
 	EntryID string `json:"entryId"`
+	// Stop the active turn and discard queued input before branching.
+	Interrupt *bool `json:"interrupt,omitempty"`
 }
 
 // Branch sends "branch": Branch the session at an entry.

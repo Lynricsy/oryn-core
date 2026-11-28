@@ -7,7 +7,7 @@
  * control messages that carry no session data.
  */
 
-import type { ImageContent } from "@oh-my-pi/pi-ai";
+import type { ImageContent, Model } from "@oh-my-pi/pi-ai";
 import type {
 	BusChannel,
 	CollabUiRequest,
@@ -26,6 +26,7 @@ import {
 import type { CollabSessionState } from "../modes/view-model/status-line/types";
 import type { AgentSessionEvent } from "../session/agent-session";
 import type { SessionEntry, SessionHeader } from "../session/session-entries";
+import type { ConfiguredThinkingLevel } from "../utils/render-utils";
 
 export type {
 	CollabPromptDetails,
@@ -60,10 +61,25 @@ export type { CollabSessionState };
  * JSON skeleton (`WireFrame`); host-side frames carry the rich session types
  * that serialize into those shapes.
  */
+export type CollabModelControl =
+	| { action: "list" }
+	| { action: "model"; provider: string; modelId: string; thinkingLevel?: ConfiguredThinkingLevel; role?: string }
+	| { action: "effort"; level: ConfiguredThinkingLevel };
+
+export type CollabModelControlResult =
+	| { action: "list"; models: Model[] }
+	| { action: "model"; model: Model }
+	| {
+			action: "effort";
+			thinkingLevel?: CollabSessionState["thinkingLevel"];
+			thinkingConfigured?: ConfiguredThinkingLevel;
+	  };
+
 export type CollabFrame =
 	// guest -> host (every guest frame but prompt is taken verbatim from the wire grammar)
 	| Exclude<GuestFrame, { t: "prompt" }>
 	| { t: "prompt"; text: string; images?: ImageContent[]; followUp?: true }
+	| { t: "model-control"; reqId: number; control: CollabModelControl }
 	// host -> guest
 	| {
 			t: "welcome";
@@ -99,6 +115,7 @@ export type CollabFrame =
 	| { t: "agents"; agents: AgentSnapshot[] }
 	| { t: "ui-request"; request: CollabUiRequest }
 	| { t: "ui-request-end"; reqId: number }
+	| { t: "model-control-result"; reqId: number; result?: CollabModelControlResult; error?: string }
 	/** Targeted reply to fetch-transcript; `error` marks a terminal read failure that guests must surface without hot retrying. */
 	| { t: "transcript"; reqId: number; text: string; newSize: number; error?: string }
 	| { t: "bye"; reason: string }

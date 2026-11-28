@@ -331,6 +331,28 @@
 				"clientOmit": []
 			},
 			{
+				"name": "inspect_job_output",
+				"doc": "Read a bounded tail for a background job and list its available output streams.",
+				"params": "InspectJobOutputParams",
+				"result": "InspectJobOutputResult",
+				"nullable": false,
+				"unwrap": null,
+				"timeoutMs": null,
+				"completion": null,
+				"clientOmit": []
+			},
+			{
+				"name": "set_subagent_selection",
+				"doc": "Change a live child agent's model via a permitted agent kind, or set its effort.",
+				"params": "SetSubagentSelectionParams",
+				"result": "SetSubagentSelectionResult",
+				"nullable": false,
+				"unwrap": null,
+				"timeoutMs": null,
+				"completion": null,
+				"clientOmit": []
+			},
+			{
 				"name": "steer_subagent",
 				"doc": "Send a message to a running subagent as its user.",
 				"params": "SteerSubagentParams",
@@ -610,6 +632,28 @@
 				"doc": "Session statistics.",
 				"params": null,
 				"result": "SessionStats",
+				"nullable": false,
+				"unwrap": null,
+				"timeoutMs": null,
+				"completion": null,
+				"clientOmit": []
+			},
+			{
+				"name": "ensure_local_directory",
+				"doc": "Create the host session's local artifact directory if needed.",
+				"params": null,
+				"result": "EnsureLocalDirectoryResult",
+				"nullable": false,
+				"unwrap": null,
+				"timeoutMs": null,
+				"completion": null,
+				"clientOmit": []
+			},
+			{
+				"name": "sync_editor_draft",
+				"doc": "Set the current session's in-memory host editor snapshot for extensions.",
+				"params": "SyncEditorDraftParams",
+				"result": null,
 				"nullable": false,
 				"unwrap": null,
 				"timeoutMs": null,
@@ -3376,6 +3420,33 @@
 				"text"
 			]
 		},
+		"JobOutputStream": {
+			"type": "object",
+			"properties": {
+				"id": {
+					"type": "string"
+				},
+				"kind": {
+					"enum": [
+						"pipe",
+						"file"
+					],
+					"type": "string"
+				},
+				"producer": {
+					"type": "string"
+				},
+				"consumer": {
+					"type": "string"
+				}
+			},
+			"required": [
+				"id",
+				"kind",
+				"producer",
+				"consumer"
+			]
+		},
 		"BranchResult": {
 			"type": "object",
 			"properties": {
@@ -3609,6 +3680,9 @@
 				},
 				"cost": {
 					"type": "number"
+				},
+				"localDirectory": {
+					"type": "string"
 				},
 				"sessionFile": {
 					"type": "string"
@@ -6271,6 +6345,135 @@
 				"title"
 			]
 		},
+		"SetWorkingMessageUiRequest": {
+			"type": "object",
+			"properties": {
+				"type": {
+					"const": "extension_ui_request"
+				},
+				"id": {
+					"type": "string"
+				},
+				"method": {
+					"const": "setWorkingMessage"
+				},
+				"message": {
+					"type": "string"
+				}
+			},
+			"required": [
+				"type",
+				"id",
+				"method"
+			]
+		},
+		"SetPanelUiRequest": {
+			"type": "object",
+			"properties": {
+				"type": {
+					"const": "extension_ui_request"
+				},
+				"id": {
+					"type": "string"
+				},
+				"method": {
+					"const": "setPanel"
+				},
+				"position": {
+					"enum": [
+						"header",
+						"footer"
+					],
+					"type": "string"
+				},
+				"lines": {
+					"type": "array",
+					"items": {
+						"type": "string"
+					}
+				}
+			},
+			"required": [
+				"type",
+				"id",
+				"method",
+				"position"
+			]
+		},
+		"CustomTextRow": {
+			"type": "object",
+			"properties": {
+				"kind": {
+					"const": "text"
+				},
+				"text": {
+					"type": "string"
+				}
+			},
+			"required": [
+				"kind",
+				"text"
+			]
+		},
+		"CustomButtonRow": {
+			"type": "object",
+			"properties": {
+				"kind": {
+					"const": "button"
+				},
+				"id": {
+					"type": "string"
+				},
+				"text": {
+					"type": "string"
+				},
+				"disabled": {
+					"type": "boolean"
+				}
+			},
+			"required": [
+				"kind",
+				"id",
+				"text",
+				"disabled"
+			]
+		},
+		"CustomViewRow": {
+			"anyOf": [
+				{
+					"$ref": "#/$defs/CustomTextRow"
+				},
+				{
+					"$ref": "#/$defs/CustomButtonRow"
+				}
+			]
+		},
+		"CustomViewUiRequest": {
+			"type": "object",
+			"properties": {
+				"type": {
+					"const": "extension_ui_request"
+				},
+				"id": {
+					"type": "string"
+				},
+				"method": {
+					"const": "customView"
+				},
+				"rows": {
+					"type": "array",
+					"items": {
+						"$ref": "#/$defs/CustomViewRow"
+					}
+				}
+			},
+			"required": [
+				"type",
+				"id",
+				"method",
+				"rows"
+			]
+		},
 		"SetEditorTextUiRequest": {
 			"type": "object",
 			"properties": {
@@ -6284,6 +6487,16 @@
 					"const": "set_editor_text"
 				},
 				"text": {
+					"type": "string"
+				},
+				"operation": {
+					"enum": [
+						"insert",
+						"replace"
+					],
+					"type": "string"
+				},
+				"sessionId": {
 					"type": "string"
 				}
 			},
@@ -6360,6 +6573,15 @@
 					"$ref": "#/$defs/SetTitleUiRequest"
 				},
 				{
+					"$ref": "#/$defs/SetWorkingMessageUiRequest"
+				},
+				{
+					"$ref": "#/$defs/SetPanelUiRequest"
+				},
+				{
+					"$ref": "#/$defs/CustomViewUiRequest"
+				},
+				{
 					"$ref": "#/$defs/SetEditorTextUiRequest"
 				},
 				{
@@ -6409,6 +6631,25 @@
 				"value"
 			],
 			"description": "Answers a `select`, `input`, or `editor` request."
+		},
+		"ActionUiResponse": {
+			"type": "object",
+			"properties": {
+				"type": {
+					"const": "extension_ui_response"
+				},
+				"id": {
+					"type": "string"
+				},
+				"actionId": {
+					"type": "string"
+				}
+			},
+			"required": [
+				"type",
+				"id",
+				"actionId"
+			]
 		},
 		"ConfirmUiResponse": {
 			"type": "object",
@@ -6525,6 +6766,9 @@
 			"anyOf": [
 				{
 					"$ref": "#/$defs/ValueUiResponse"
+				},
+				{
+					"$ref": "#/$defs/ActionUiResponse"
 				},
 				{
 					"$ref": "#/$defs/ConfirmUiResponse"
@@ -7439,6 +7683,78 @@
 				"cancelled"
 			]
 		},
+		"InspectJobOutputParams": {
+			"type": "object",
+			"properties": {
+				"jobId": {
+					"type": "string"
+				},
+				"streamId": {
+					"type": "string"
+				}
+			},
+			"required": [
+				"jobId"
+			]
+		},
+		"InspectJobOutputResult": {
+			"type": "object",
+			"properties": {
+				"streams": {
+					"type": "array",
+					"items": {
+						"$ref": "#/$defs/JobOutputStream"
+					}
+				},
+				"truncated": {
+					"type": "boolean"
+				},
+				"text": {
+					"type": "string"
+				}
+			},
+			"required": [
+				"streams",
+				"truncated"
+			]
+		},
+		"SetSubagentSelectionParams": {
+			"type": "object",
+			"properties": {
+				"subagentId": {
+					"type": "string"
+				},
+				"field": {
+					"enum": [
+						"model",
+						"effort"
+					],
+					"type": "string"
+				},
+				"value": {
+					"type": "string"
+				}
+			},
+			"required": [
+				"subagentId",
+				"field",
+				"value"
+			]
+		},
+		"SetSubagentSelectionResult": {
+			"type": "object",
+			"properties": {
+				"model": {
+					"type": "string"
+				},
+				"effort": {
+					"$ref": "#/$defs/ConfiguredThinkingLevel"
+				}
+			},
+			"required": [
+				"model"
+			]
+		},
 		"SteerSubagentParams": {
 			"type": "object",
 			"properties": {
@@ -7619,7 +7935,8 @@
 						"lm-studio",
 						"openai-models-list",
 						"proxy",
-						"litellm"
+						"litellm",
+						"openrouter"
 					],
 					"type": "string",
 					"description": "The server's model-list protocol; `openai-models-list` by default."
@@ -7785,6 +8102,32 @@
 				"command"
 			]
 		},
+		"EnsureLocalDirectoryResult": {
+			"type": "object",
+			"properties": {
+				"directory": {
+					"type": "string"
+				}
+			},
+			"required": [
+				"directory"
+			]
+		},
+		"SyncEditorDraftParams": {
+			"type": "object",
+			"properties": {
+				"sessionId": {
+					"type": "string"
+				},
+				"text": {
+					"type": "string"
+				}
+			},
+			"required": [
+				"sessionId",
+				"text"
+			]
+		},
 		"GetSessionLeaseParams": {
 			"type": "object",
 			"properties": {
@@ -7861,6 +8204,10 @@
 			"properties": {
 				"entryId": {
 					"type": "string"
+				},
+				"interrupt": {
+					"type": "boolean",
+					"description": "Stop the active turn and discard queued input before branching."
 				}
 			},
 			"required": [

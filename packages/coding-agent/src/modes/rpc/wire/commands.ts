@@ -195,6 +195,22 @@ export const rpcCommands: readonly RpcCommandSpec[] = [
 		unwrap: "cancelled",
 	},
 	{
+		name: "inspect_job_output",
+		doc: "Read a bounded tail for a background job and list its available output streams.",
+		params: { jobId: "string", "streamId?": "string" },
+		result: {
+			streams: "JobOutputStream[]",
+			"text?": "string",
+			truncated: "boolean",
+		},
+	},
+	{
+		name: "set_subagent_selection",
+		doc: "Change a live child agent's model via a permitted agent kind, or set its effort.",
+		params: { subagentId: "string", field: "'model' | 'effort'", value: "string" },
+		result: { model: "string", "effort?": "ConfiguredThinkingLevel" },
+	},
+	{
 		name: "steer_subagent",
 		doc: "Send a message to a running subagent as its user.",
 		params: { subagentId: "string", message: "string" },
@@ -272,7 +288,7 @@ export const rpcCommands: readonly RpcCommandSpec[] = [
 			"authHeader?": "boolean",
 			"headers?": "Record<string, string>",
 			"discoveryType?": doc(
-				"'ollama' | 'llama.cpp' | 'lm-studio' | 'openai-models-list' | 'proxy' | 'litellm'",
+				"'ollama' | 'llama.cpp' | 'lm-studio' | 'openai-models-list' | 'proxy' | 'litellm' | 'openrouter'",
 				"The server's model-list protocol; `openai-models-list` by default.",
 			),
 			"timeoutMs?": "number.integer",
@@ -336,6 +352,16 @@ export const rpcCommands: readonly RpcCommandSpec[] = [
 
 	{ name: "get_session_stats", doc: "Session statistics.", result: "SessionStats" },
 	{
+		name: "ensure_local_directory",
+		doc: "Create the host session's local artifact directory if needed.",
+		result: { directory: "string" },
+	},
+	{
+		name: "sync_editor_draft",
+		doc: "Set the current session's in-memory host editor snapshot for extensions.",
+		params: { sessionId: "string", text: "string" },
+	},
+	{
 		name: "get_session_lease",
 		doc: "Which of these sessions a running process (this one included) owns, probed without taking ownership. Ids in neither list are free; `unknown` could not be probed.",
 		params: { sessionIds: "string[]" },
@@ -357,7 +383,10 @@ export const rpcCommands: readonly RpcCommandSpec[] = [
 	{
 		name: "branch",
 		doc: "Branch the session at an entry.",
-		params: { entryId: "string" },
+		params: {
+			entryId: "string",
+			"interrupt?": doc("boolean", "Stop the active turn and discard queued input before branching."),
+		},
 		result: "BranchResult",
 	},
 	{

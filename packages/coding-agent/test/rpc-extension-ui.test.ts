@@ -6,10 +6,14 @@ import type {
 	ExtensionUIDialogOptions,
 } from "@oh-my-pi/pi-coding-agent/extensibility/extensions";
 import { MAX_RPC_FRAME_BYTES } from "@oh-my-pi/pi-coding-agent/modes/rpc/rpc-frame";
+import { renderRpcExtensionPanel } from "@oh-my-pi/pi-coding-agent/modes/rpc/rpc-extension-panels";
+import { presentRpcNativeCustom } from "@oh-my-pi/pi-coding-agent/modes/rpc/rpc-native-custom";
+import { createSurface, signal, UiNode } from "@oh-my-pi/pi-tui";
 import {
 	type PendingExtensionRequest,
 	reportDroppedPrompt,
 	type RpcExtensionUIResponse,
+	type RpcExtensionUIRequest,
 	requestRpcAskDialog,
 	requestRpcDialog,
 	requestRpcFormDialog,
@@ -25,6 +29,60 @@ function requireRequest(frame: object | undefined): { id: string } {
 	if (typeof id !== "string") throw new Error("Expected the RPC dialog request id to be a string");
 	return { id };
 }
+
+describe("desktop extension views", () => {
+	it("publishes changed panel text and stops sending updates after disposal", () => {
+		const value = signal("Pending approval");
+		const updates: string[][] = [];
+		const dispose = renderRpcExtensionPanel(
+			() => new UiNode("text", { text: value }),
+			lines => updates.push(lines),
+		);
+		try {
+			value.set("Approved");
+			expect(updates).toEqual([["Pending approval"], ["Approved"]]);
+		} finally {
+			dispose();
+		}
+		value.set("Too late");
+		expect(updates.at(-1)).toEqual(["Approved"]);
+	});
+
+	it("routes actions to a live view and closes it when it needs terminal controls", async () => {
+		const next = signal(false);
+		const output: RpcExtensionUIRequest[] = [];
+		const pending = new Map<string, PendingExtensionRequest>();
+		const surface = createSurface(() => ({
+			dock: () =>
+				next()
+					? new UiNode("editor", {})
+					: new UiNode("button", { text: "Continue", onAction: () => next.set(true) }),
+		}));
+		const fallback = vi.fn();
+		const dispose = presentRpcNativeCustom(
+			"view",
+			surface,
+			pending,
+			frame => output.push(frame),
+			vi.fn(),
+			vi.fn(),
+			fallback,
+		);
+		try {
+			const view = output.at(-1);
+			const button = view?.method === "customView" ? view.rows[0] : undefined;
+			if (button?.kind !== "button") throw new Error("Expected a native button to reach the host");
+			respond(pending, "view", { actionId: button.id });
+			await Promise.resolve();
+			expect(fallback).toHaveBeenCalledTimes(1);
+		} finally {
+			dispose?.();
+			surface.dispose();
+		}
+		expect(output.at(-1)).toMatchObject({ method: "cancel", targetId: "view" });
+		expect(pending.has("view")).toBe(false);
+	});
+});
 
 function respond(pendingRequests: Map<string, PendingExtensionRequest>, id: string, payload: object): void {
 	const request = pendingRequests.get(id);
@@ -348,6 +406,9 @@ const { session } = await createAgentSession({
   disableExtensionDiscovery: true,
   settings: Settings.isolated({ "compaction.enabled": false }),
   extensions: [pi => {
+    pi.registerCommand("probe-draft", {
+      handler: async (_args, ctx) => { ctx.ui.pasteToEditor(ctx.ui.getEditorText()); ctx.ui.setEditorText(""); },
+    });
     pi.registerCommand("probe", {
       // A command's context is built per call, so it sees whether set_ask_dialog took effect.
       handler: async (_args, ctx) => ctx.ui.notify("askDialog:" + typeof ctx.ui.askDialog),
@@ -378,6 +439,47 @@ await runRpcMode(session);
 			timeout: 20_000,
 		});
 	}
+
+	it("an extension reads only its session's draft and emits distinct paste and clear requests", async () => {
+		await using temp = await TempDir.create("@rpc-draft-");
+		const child = await spawnStartupDialogRuntime(temp);
+		const stderr = new Response(child.stderr).text();
+		const mutations: object[] = [];
+		let owner: unknown;
+		let wrongSessionRejected = false;
+		const send = (command: object) => child.stdin.write(`${JSON.stringify(command)}\n`);
+		try {
+			for await (const frame of readJsonl<unknown>(child.stdout)) {
+				if (!isRecord(frame)) continue;
+				if (frame.method === "form") {
+					send({ type: "extension_ui_response", id: frame.id, data: { trust: "yes" } });
+					send({ type: "get_state", id: "owner" });
+				}
+				if (frame.id === "owner" && isRecord(frame.data)) {
+					owner = frame.data.sessionId;
+					send({ type: "sync_editor_draft", id: "sync", sessionId: owner, text: "existing text" });
+				}
+				if (frame.id === "sync")
+					send({ type: "sync_editor_draft", id: "wrong", sessionId: "different", text: "wrong text" });
+				if (frame.id === "wrong") {
+					wrongSessionRejected = frame.success === false;
+					send({ type: "prompt", id: "probe", message: "/probe-draft" });
+				}
+				if (frame.method === "set_editor_text") {
+					mutations.push(frame);
+					if (mutations.length === 2) child.stdin.end();
+				}
+			}
+			expect(wrongSessionRejected).toBe(true);
+			expect(mutations, await stderr).toMatchObject([
+				{ operation: "insert", sessionId: owner, text: "existing text" },
+				{ operation: "replace", sessionId: owner, text: "" },
+			]);
+		} finally {
+			child.kill();
+			await child.exited;
+		}
+	}, 30_000);
 
 	it("answers a dialog session_start awaits, running commands sent meanwhile only after startup, in order", async () => {
 		await using temp = await TempDir.create("@rpc-startup-dialog-");
@@ -1568,7 +1670,11 @@ describe("RPC ask dialog", () => {
 					await send({ type: "extension_ui_response", id: frame.id, cancelled: true });
 				} else if (frame.type === "extension_ui_request" && frame.method === "form") {
 					formRequests.push(frame);
-					await send({ type: "extension_ui_response", id: frame.id, ...(Array.isArray(frame.sections) ? { formData: { db: "sqlite" } } : { data: { db: "pg" } }) });
+					await send({
+						type: "extension_ui_response",
+						id: frame.id,
+						...(Array.isArray(frame.sections) ? { formData: { db: "sqlite" } } : { data: { db: "pg" } }),
+					});
 				} else if (frame.type === "tool_execution_end" && frame.toolName === "ask") {
 					toolResults.push(frame.result);
 				} else if (frame.type === "prompt_result" && frame.id === "default-form") {

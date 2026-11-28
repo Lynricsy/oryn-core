@@ -125,6 +125,13 @@ class HostedTerminalDriver implements TerminalDriver {
 
 export type HostedComponentFactory<T> = ExtensionCustomFactory<T>;
 
+export type NativeCustomPresenter = (
+	surface: Surface,
+	close: () => void,
+	fail: (error: Error) => void,
+	fallback: () => void,
+) => (() => void) | undefined;
+
 /**
  * Show `factory`'s view in a new host terminal until it calls `done`.
  * Closing the terminal resolves `undefined`, the cancel every TUI picker reports.
@@ -134,6 +141,7 @@ export function showHostedComponent<T>(
 	title: string,
 	factory: HostedComponentFactory<T>,
 	options?: ExtensionCustomOptions,
+	presentNative?: NativeCustomPresenter,
 ): Promise<T> {
 	const { promise, resolve, reject } = Promise.withResolvers<T>();
 	if (options?.signal?.aborted) {
@@ -144,6 +152,8 @@ export function showHostedComponent<T>(
 	const revision = signal(0);
 	let backend: TermBackend | undefined;
 	let surface: Surface | undefined;
+	let closeNative: (() => void) | undefined;
+	let handle: VirtualTerminalHandle | undefined;
 	let closed = false;
 
 	const finish = (settle: () => void) => {
@@ -151,11 +161,12 @@ export function showHostedComponent<T>(
 		closed = true;
 		options?.signal?.removeEventListener("abort", onAbort);
 		try {
+			closeNative?.();
 			backend?.stop();
 			surface?.dispose();
 			void driver.stop();
 		} finally {
-			handle.finish();
+			handle?.finish();
 			settle();
 		}
 	};
@@ -163,13 +174,6 @@ export function showHostedComponent<T>(
 	const onAbort = () =>
 		finish(() => reject(options?.signal?.reason ?? new DOMException("Dialog aborted", "AbortError")));
 
-	const handle = host.openVirtual(title, {
-		onInput: data => driver.input(data),
-		onResize: () => driver.resized(),
-		onClose: () => finish(() => resolve(undefined as T)),
-	});
-	driver.attach(handle);
-	void driver.start();
 	options?.signal?.addEventListener("abort", onAbort, { once: true });
 
 	const uiHost: ExtensionUiHost = {
@@ -189,7 +193,8 @@ export function showHostedComponent<T>(
 				return;
 			}
 			let contentNode: UiNode | undefined;
-			surface = createSurface(() => {
+			const close = () => finish(() => resolve(undefined as T));
+			const mounted = createSurface(() => {
 				const node = singleNode(extensionOutput(output, { revision, input: true }) ?? []);
 				contentNode = node;
 				if (options?.overlay) {
@@ -197,20 +202,40 @@ export function showHostedComponent<T>(
 				}
 				return { dock: node };
 			});
-			const focusTarget = contentNode ?? surface.layer()[0] ?? surface.dock()[0] ?? null;
-			surface.focus(focusTarget);
-			backend = new TermBackend({
-				surface,
-				driver,
-				theme: currentTheme,
-				frameInterval: 1,
-			});
-			backend.start();
+			surface = mounted;
+			const openTerminal = () => {
+				if (closed || handle) return;
+				closeNative?.();
+				closeNative = undefined;
+				handle = host.openVirtual(title, {
+					onInput: data => driver.input(data),
+					onResize: () => driver.resized(),
+					onClose: close,
+				});
+				driver.attach(handle);
+				void driver.start();
+				mounted.focus(contentNode ?? null);
+				backend = new TermBackend({ surface: mounted, driver, theme: currentTheme, frameInterval: 1 });
+				backend.start();
+			};
+			if (presentNative && contentNode) {
+				const view = createSurface(() => ({ dock: contentNode }));
+				const dispose = presentNative(view, close, error => finish(() => reject(error)), openTerminal);
+				if (dispose) {
+					const cleanup = () => {
+						dispose();
+						view.dispose();
+					};
+					if (closed) cleanup();
+					else closeNative = cleanup;
+				} else view.dispose();
+			}
+			if (!closeNative) openTerminal();
 			options?.onHandle?.({
 				get closed() {
 					return closed;
 				},
-				close: () => finish(() => resolve(undefined as T)),
+				close,
 			});
 		})
 		.catch((error: unknown) => finish(() => reject(error)));

@@ -42,6 +42,8 @@ import {
 	type AgentSnapshot,
 	COLLAB_PROTO,
 	type CollabFrame,
+	type CollabModelControl,
+	type CollabModelControlResult,
 	type CollabSessionState,
 	type CollabUiRequest,
 	parseCollabLink,
@@ -239,6 +241,7 @@ export class CollabGuestLink {
 	/** Per-agent `hasSessionFile` from the last snapshot; gates remote transcript fetches. */
 	#agentHasTranscript = new Map<string, boolean>();
 	#pendingTranscripts = new Map<number, (r: AgentHubRemoteTranscript | null) => void>();
+	#pendingModelControls = new Map<number, (frame?: Extract<CollabFrame, { t: "model-control-result" }>) => void>();
 	/** Host `ui-request`s presented (or queued) locally, keyed by reqId; aborting dismisses. */
 	#pendingUiRequests = new Map<number, AbortController>();
 	#nextReqId = 1;
@@ -468,6 +471,34 @@ export class CollabGuestLink {
 		this.#socket?.send({ t: "abort" });
 	}
 
+	sendRunControl(action: "resume" | "deliver-queue"): void {
+		if (this.#rejectReadOnly()) return;
+		this.#socket?.send({ t: action });
+	}
+
+	async modelControl(control: CollabModelControl): Promise<CollabModelControlResult> {
+		const socket = this.#socket;
+		if (!socket || this.readOnly) throw new Error("Model controls require a writable collaboration link");
+		const reqId = this.#nextReqId++;
+		const pending = Promise.withResolvers<CollabModelControlResult>();
+		const timeout = setTimeout(() => {
+			this.#pendingModelControls.delete(reqId);
+			pending.reject(new Error("The collaboration host did not answer the model request"));
+		}, 8_000);
+		this.#pendingModelControls.set(reqId, frame => {
+			clearTimeout(timeout);
+			if (frame?.result?.action === control.action) pending.resolve(frame.result);
+			else pending.reject(new Error(frame?.error ?? "The collaboration model request ended"));
+		});
+		try {
+			socket.send({ t: "model-control", reqId, control });
+			return await pending.promise;
+		} finally {
+			clearTimeout(timeout);
+			this.#pendingModelControls.delete(reqId);
+		}
+	}
+
 	/**
 	 * Latch the welcome metadata and prime the snapshot accumulator. The
 	 * heavy resume work (file write, `switchSession`, render) only happens in
@@ -688,6 +719,9 @@ export class CollabGuestLink {
 			case "ui-request-end":
 				this.#endUiRequest(frame.reqId);
 				break;
+			case "model-control-result":
+				this.#pendingModelControls.get(frame.reqId)?.(frame);
+				break;
 			case "transcript": {
 				const resolve = this.#pendingTranscripts.get(frame.reqId);
 				if (resolve) {
@@ -859,6 +893,8 @@ export class CollabGuestLink {
 			resolve(null);
 		}
 		this.#pendingTranscripts.clear();
+		for (const resolve of this.#pendingModelControls.values()) resolve();
+		this.#pendingModelControls.clear();
 	}
 
 	/**

@@ -263,6 +263,33 @@ async function resolveModelChange(session: ToolSession, selector: string): Promi
 	return { patterns, kind, thinkingLevel: level, defaultThinkingLevel: agent.thinkingLevel };
 }
 
+export async function applyAgentUrlModelChange(
+	session: ToolSession,
+	targetId: string,
+	field: "model" | "effort",
+	value: string,
+	signal?: AbortSignal,
+) {
+	const registry = session.agentRegistry;
+	const senderId = session.getAgentId?.();
+	if (!registry || !senderId) throw new Error("Agent model controls require a registered session.");
+	if (session.getPlanModeState?.()?.enabled) throw new Error("Agent model controls are unavailable in plan mode.");
+	const target = controlTarget(session, registry, senderId, targetId);
+	let change: AgentModelChange;
+	if (field === "model") {
+		change = await resolveModelChange(session, value);
+		if (controlTarget(session, registry, senderId, targetId) !== target) {
+			throw new Error(`Agent ${targetId} changed sessions before the write could be applied.`);
+		}
+	} else {
+		const effort = parseCliThinkingLevel(value);
+		if (!effort) throw new Error(`Unknown effort "${value}". Use ${CLI_THINKING_LEVELS.join(", ")}.`);
+		change = { effort };
+	}
+	signal?.throwIfAborted();
+	return target.applyAgentModelChange(change);
+}
+
 /** Largest output still read whole to tell a whitespace-only one from content. */
 const BLANK_PROBE_BYTES = 4096;
 
@@ -345,26 +372,10 @@ export class AgentProtocolHandler implements ProtocolHandler {
 			if (remote || named === "all" || named === "peers" || url.search) {
 				throw new Error("Agent model controls require a local agent id and no query parameters.");
 			}
-			if (session.getPlanModeState?.()?.enabled) {
-				throw new Error("Agent model controls are unavailable in plan mode.");
-			}
 			const to = resolveRecipient(registry, senderId, named);
-			const target = controlTarget(session, registry, senderId, to);
 			const value = content.trim();
 			if (!value) throw new Error(`agent:// writes to /${field} require a non-empty value.`);
-			let change: AgentModelChange;
-			if (field === "model") {
-				change = await resolveModelChange(session, value);
-				if (controlTarget(session, registry, senderId, to) !== target) {
-					throw new Error(`Agent ${to} changed sessions before the write could be applied.`);
-				}
-			} else {
-				const effort = parseCliThinkingLevel(value);
-				if (!effort) throw new Error(`Unknown effort "${value}". Use ${CLI_THINKING_LEVELS.join(", ")}.`);
-				change = { effort };
-			}
-			context?.signal?.throwIfAborted();
-			const { model, effort } = await target.applyAgentModelChange(change);
+			const { model, effort } = await applyAgentUrlModelChange(session, to, field, value, context?.signal);
 			return { content: [{ type: "text", text: `${to}: ${model} (effort: ${effort ?? "default"}).` }] };
 		}
 		if (!isIrcEnabled(session.settings, session.taskDepth ?? 0)) {

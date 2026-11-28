@@ -901,7 +901,10 @@ export class RpcClient {
 	/**
 	 * Enable or disable fast mode for the active model family.
 	 */
-	async setFastMode(enabled: boolean, ultrafast?: boolean): Promise<{ enabled: boolean; active: boolean; ultrafast: boolean }> {
+	async setFastMode(
+		enabled: boolean,
+		ultrafast?: boolean,
+	): Promise<{ enabled: boolean; active: boolean; ultrafast: boolean }> {
 		const response = await this.#send({ type: "set_fast_mode", enabled, ultrafast });
 		return this.#getData(response);
 	}
@@ -1305,8 +1308,8 @@ export class RpcClient {
 	 * Branch from a specific message.
 	 * @returns Object with `text` (the message text) and `cancelled` (if extension cancelled)
 	 */
-	async branch(entryId: string): Promise<{ text: string; cancelled: boolean }> {
-		const response = await this.#send({ type: "branch", entryId });
+	async branch(entryId: string, interrupt?: boolean): Promise<{ text: string; cancelled: boolean }> {
+		const response = await this.#send({ type: "branch", entryId, interrupt });
 		return this.#getData(response);
 	}
 

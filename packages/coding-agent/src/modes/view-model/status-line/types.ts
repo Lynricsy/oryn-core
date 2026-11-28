@@ -1,4 +1,5 @@
 import type { Model } from "@oh-my-pi/pi-ai";
+import type { ThinkingLevel } from "@oh-my-pi/pi-agent-core/thinking";
 import type { SessionState } from "@oh-my-pi/pi-wire";
 import type {
 	ContextLineMode,
@@ -8,6 +9,7 @@ import type {
 } from "../../../config/status-line-schema";
 import type { ActiveRepoContext, PromptCacheStatus, SessionTreePosition, StatusLineSession } from "./host";
 import type { LoopConditionConfig, LoopLimitRuntime } from "./loop";
+import type { ConfiguredThinkingLevel } from "../../../utils/render-utils";
 
 /** Context-window occupancy shown by the status line and exposed to extensions. */
 export interface ContextUsage {
@@ -25,6 +27,8 @@ export type CollabSessionState = SessionState & {
 	 * agent state so model display and context-window math are native.
 	 */
 	model?: Model;
+	thinkingLevel?: ThinkingLevel;
+	thinkingConfigured?: ConfiguredThinkingLevel;
 	/** Host status-line context numbers (guest system prompt/tools differ, so local estimates drift). */
 	contextUsage?: ContextUsage;
 };

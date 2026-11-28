@@ -9,6 +9,8 @@
  * in-memory transport, so the suite stays fast and time-independent.
  */
 import { afterAll, afterEach, beforeAll, describe, expect, it } from "bun:test";
+import { Effort } from "@oh-my-pi/pi-catalog/effort";
+import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
 import { importRoomKey } from "@oh-my-pi/pi-coding-agent/collab/crypto";
 import { CollabHost } from "@oh-my-pi/pi-coding-agent/collab/host";
 import { COLLAB_PROTO, type CollabFrame, parseCollabLink } from "@oh-my-pi/pi-coding-agent/collab/protocol";
@@ -177,6 +179,68 @@ afterAll(async () => {
 });
 
 describe("collab read-only links", () => {
+	it("applies model and effort on the host only for writable guests and omits connection secrets", async () => {
+		const session = harness.ctx.session;
+		const model = {
+			...getBundledModel("anthropic", "claude-sonnet-4-5"),
+			headers: { Authorization: "fixture-secret" },
+		};
+		const previous = {
+			getAvailableModels: session.getAvailableModels,
+			setModel: session.setModel,
+			setThinkingLevel: session.setThinkingLevel,
+			configuredThinkingLevel: session.configuredThinkingLevel,
+			model: session.model,
+		};
+		const changes: string[] = [];
+		Object.assign(session, {
+			getAvailableModels: () => [model],
+			setModel: async () => {
+				changes.push("model");
+				Object.assign(session, { model });
+				return { switched: true };
+			},
+			setThinkingLevel: () => changes.push("effort"),
+			configuredThinkingLevel: () => "high",
+		});
+		try {
+			const viewer = await joinAsGuest(host.viewLink, "viewer-model");
+			guestCleanups.push(() => viewer.socket.close());
+			await viewer.nextFrame();
+			viewer.socket.send({ t: "model-control", reqId: 1, control: { action: "effort", level: Effort.High } });
+			expect(await viewer.nextFrame()).toMatchObject({
+				t: "model-control-result",
+				reqId: 1,
+				error: expect.any(String),
+			});
+			expect(changes).toEqual([]);
+
+			const writer = await joinAsGuest(host.link, "writer-model");
+			guestCleanups.push(() => writer.socket.close());
+			await writer.nextFrame();
+			writer.socket.send({ t: "model-control", reqId: 2, control: { action: "list" } });
+			const reply = await writer.nextFrame();
+			expect(reply).toMatchObject({ t: "model-control-result", reqId: 2, result: { models: [{ id: model.id }] } });
+			expect(JSON.stringify(reply)).not.toContain("fixture-secret");
+			writer.socket.send({
+				t: "model-control",
+				reqId: 3,
+				control: { action: "model", provider: model.provider, modelId: model.id },
+			});
+			expect(await writer.nextFrame()).toMatchObject({
+				reqId: 3,
+				result: { action: "model", model: { id: model.id } },
+			});
+			writer.socket.send({ t: "model-control", reqId: 4, control: { action: "effort", level: Effort.High } });
+			expect(await writer.nextFrame()).toMatchObject({
+				reqId: 4,
+				result: { action: "effort", thinkingConfigured: "high" },
+			});
+			expect(changes).toEqual(["model", "effort"]);
+		} finally {
+			Object.assign(session, previous);
+		}
+	});
 	it("retains host UI through a writer disconnect and replays it only to writable guests", async () => {
 		const abort = new AbortController();
 		const pending = host.requestGuestUi(

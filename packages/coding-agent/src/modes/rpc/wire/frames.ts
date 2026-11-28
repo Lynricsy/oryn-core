@@ -262,7 +262,14 @@ export const frameDefs = {
 		"One titled part of a form. Pictures arrive as their alt text.",
 	),
 	FormUiRequest: doc(
-		{ type: UI, id: "string", method: "'form'", "html?": "string", "sections?": "FormSection[]", "timeout?": "number.integer" },
+		{
+			type: UI,
+			id: "string",
+			method: "'form'",
+			"html?": "string",
+			"sections?": "FormSection[]",
+			"timeout?": "number.integer",
+		},
 		"Exactly one representation: HTML by default, or parsed sections when the host enables structured forms with set_ask_dialog.",
 	),
 	CancelUiRequest: doc(
@@ -292,7 +299,26 @@ export const frameDefs = {
 		"widgetPlacement?": "WidgetPlacement",
 	},
 	SetTitleUiRequest: { type: UI, id: "string", method: "'setTitle'", title: "string" },
-	SetEditorTextUiRequest: { type: UI, id: "string", method: "'set_editor_text'", text: "string" },
+	SetWorkingMessageUiRequest: { type: UI, id: "string", method: "'setWorkingMessage'", "message?": "string" },
+	SetPanelUiRequest: {
+		type: UI,
+		id: "string",
+		method: "'setPanel'",
+		position: "'header' | 'footer'",
+		"lines?": "string[]",
+	},
+	CustomTextRow: { kind: "'text'", text: "string" },
+	CustomButtonRow: { kind: "'button'", id: "string", text: "string", disabled: "boolean" },
+	CustomViewRow: "CustomTextRow | CustomButtonRow",
+	CustomViewUiRequest: { type: UI, id: "string", method: "'customView'", rows: "CustomViewRow[]" },
+	SetEditorTextUiRequest: {
+		type: UI,
+		id: "string",
+		method: "'set_editor_text'",
+		text: "string",
+		"operation?": "'insert' | 'replace'",
+		"sessionId?": "string",
+	},
 	OpenUrlUiRequest: {
 		type: UI,
 		id: "string",
@@ -302,7 +328,7 @@ export const frameDefs = {
 		"instructions?": "string",
 	},
 	ExtensionUiRequest: doc(
-		"SelectUiRequest | ConfirmUiRequest | InputUiRequest | EditorUiRequest | AskUiRequest | FormUiRequest | CancelUiRequest | NotifyUiRequest | SetStatusUiRequest | SetWidgetUiRequest | SetTitleUiRequest | SetEditorTextUiRequest | OpenUrlUiRequest",
+		"SelectUiRequest | ConfirmUiRequest | InputUiRequest | EditorUiRequest | AskUiRequest | FormUiRequest | CancelUiRequest | NotifyUiRequest | SetStatusUiRequest | SetWidgetUiRequest | SetTitleUiRequest | SetWorkingMessageUiRequest | SetPanelUiRequest | CustomViewUiRequest | SetEditorTextUiRequest | OpenUrlUiRequest",
 		"Extension UI request, discriminated by `method`.",
 	),
 	AskAnswer: doc(
@@ -313,6 +339,7 @@ export const frameDefs = {
 		{ type: "'extension_ui_response'", id: "string", value: "string" },
 		"Answers a `select`, `input`, or `editor` request.",
 	),
+	ActionUiResponse: { type: "'extension_ui_response'", id: "string", actionId: "string" },
 	ConfirmUiResponse: doc(
 		{ type: "'extension_ui_response'", id: "string", confirmed: "boolean" },
 		"Answers a `confirm` request.",
@@ -338,7 +365,7 @@ export const frameDefs = {
 		"Answers a `form` request with the submitted form data.",
 	),
 	ExtensionUiResponse: doc(
-		"ValueUiResponse | ConfirmUiResponse | CancelUiResponse | AnswersUiResponse | DataUiResponse | FormUiResponse",
+		"ValueUiResponse | ActionUiResponse | ConfirmUiResponse | CancelUiResponse | AnswersUiResponse | DataUiResponse | FormUiResponse",
 		"Host reply to an extension UI request; variants share `type` and differ by their payload key.",
 	),
 

@@ -11,7 +11,7 @@
 
 import { randomBytes, timingSafeEqual } from "node:crypto";
 import * as fs from "node:fs/promises";
-import type { ImageContent, TextContent } from "@oh-my-pi/pi-ai";
+import type { ImageContent, Model, TextContent } from "@oh-my-pi/pi-ai";
 import { isRecord, logger } from "@oh-my-pi/pi-utils";
 import type {
 	BusChannel,
@@ -29,6 +29,7 @@ import { toWireEvent } from "../session/loop-end-wire";
 import { stripImagesFromMessage, USER_INTERRUPT_LABEL } from "../session/messages";
 import type { SessionEntry as StoredSessionEntry } from "../session/session-entries";
 import { TASK_SUBAGENT_LIFECYCLE_CHANNEL, TASK_SUBAGENT_PROGRESS_CHANNEL } from "../task/types";
+import { parseCliThinkingLevel } from "../thinking/levels";
 import { generateRoomKey, generateWriteToken, importRoomKey } from "./crypto";
 import { collabDisplayName } from "./display-name";
 import {
@@ -36,6 +37,8 @@ import {
 	COLLAB_PROMPT_MESSAGE_TYPE,
 	COLLAB_PROTO,
 	type CollabFrame,
+	type CollabModelControl,
+	type CollabModelControlResult,
 	type CollabParticipant,
 	type CollabPromptDetails,
 	type CollabSessionState,
@@ -198,6 +201,25 @@ export interface CollabHostOptions {
  * is still connecting (session switch, access upgrade, `/collab stop`,
  * shutdown), as opposed to a relay failure.
  */
+function collabModelInfo(model: Model): Model {
+	const { id, name, provider, api, identity, reasoning, input, cost, contextWindow, maxTokens, thinking } = model;
+	return {
+		id,
+		name,
+		provider,
+		api,
+		identity,
+		reasoning,
+		input,
+		cost,
+		contextWindow,
+		maxTokens,
+		thinking,
+		baseUrl: "",
+		compat: undefined,
+	};
+}
+
 export class CollabHostStoppedError extends Error {
 	constructor(message: string) {
 		super(message);
@@ -867,6 +889,9 @@ export class CollabHost {
 				if (this.#rejectWhileStarting("interrupting", fromPeer)) break;
 				this.#handleDeliverQueue(fromPeer);
 				break;
+			case "model-control":
+				void this.#handleModelControl(frame.reqId, frame.control, fromPeer);
+				break;
 			case "agent-cmd":
 				if (this.#rejectWhileStarting("agent control", fromPeer)) break;
 				this.#handleAgentCmd(frame.cmd, frame.agentId, frame.text, fromPeer);
@@ -1218,6 +1243,65 @@ export class CollabHost {
 			.catch(err => logger.warn("collab guest abort failed", { error: String(err) }));
 	}
 
+	async #handleModelControl(reqId: number, control: CollabModelControl, fromPeer: number): Promise<void> {
+		const peer = this.#peers.get(fromPeer);
+		if (!peer || !Number.isSafeInteger(reqId)) return;
+		const session = this.#ctx.session;
+		const reply = (payload: { result?: CollabModelControlResult; error?: string }) => {
+			if (this.#guestTrafficAllowed() && this.#peers.get(fromPeer) === peer) {
+				if (payload.result && payload.result.action !== "list") {
+					this.#send({ t: "state", state: this.#buildState() }, fromPeer);
+				}
+				this.#send({ t: "model-control-result", reqId, ...payload }, fromPeer);
+			}
+		};
+		try {
+			if (!peer.canWrite) throw new Error("Model controls require a writable collaboration link");
+			switch (control?.action) {
+				case "list":
+					reply({ result: { action: "list", models: session.getAvailableModels().map(collabModelInfo) } });
+					break;
+				case "model": {
+					const model = session
+						.getAvailableModels()
+						.find(candidate => candidate.provider === control.provider && candidate.id === control.modelId);
+					if (!model) throw new Error("Model unavailable on the host");
+					const level =
+						typeof control.thinkingLevel === "string" ? parseCliThinkingLevel(control.thinkingLevel) : undefined;
+					if (control.thinkingLevel !== undefined && !level) throw new Error("Invalid thinking level");
+					await session.setModel(model, typeof control.role === "string" ? control.role : undefined, {
+						persist: false,
+					});
+					if (!this.#guestTrafficAllowed()) return;
+					if (session.model?.provider !== model.provider || session.model.id !== model.id) {
+						throw new Error("The host did not select the requested model");
+					}
+					if (level !== undefined) session.setThinkingLevel(level);
+					reply({ result: { action: "model", model: collabModelInfo(session.model) } });
+					break;
+				}
+				case "effort": {
+					const level = typeof control.level === "string" ? parseCliThinkingLevel(control.level) : undefined;
+					if (!level) throw new Error("Invalid thinking level");
+					session.setThinkingLevel(level);
+					reply({
+						result: {
+							action: "effort",
+							thinkingLevel: session.thinkingLevel,
+							thinkingConfigured: session.configuredThinkingLevel(),
+						},
+					});
+					break;
+				}
+				default:
+					throw new Error("Unknown model control");
+			}
+			this.#scheduleStateBroadcast();
+		} catch (cause) {
+			reply({ error: cause instanceof Error ? cause.message : String(cause) });
+		}
+	}
+
 	/** A guest's `.`/`c`: continue the agent as the host's own continue shortcut would. */
 	#handleResume(fromPeer: number): void {
 		const peer = this.#peers.get(fromPeer);
@@ -1351,8 +1435,9 @@ export class CollabHost {
 			queuedMessageCount: session.queuedMessageCount,
 			sessionName: session.sessionName,
 			cwd: this.#ctx.sessionManager.getCwd(),
-			model: session.model,
+			model: session.model ? collabModelInfo(session.model) : undefined,
 			thinkingLevel: session.thinkingLevel,
+			thinkingConfigured: session.configuredThinkingLevel?.(),
 			contextUsage: {
 				tokens: context.tokens,
 				contextWindow: context.window,

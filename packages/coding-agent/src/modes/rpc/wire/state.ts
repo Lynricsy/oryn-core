@@ -309,6 +309,7 @@ export const stateDefs = {
 		"User-authored queued input withdrawn before the abort, oldest first.",
 	),
 	BranchMessage: { entryId: "string", text: "string" },
+	JobOutputStream: { id: "string", kind: "'pipe' | 'file'", producer: "string", consumer: "string" },
 	BranchResult: { text: "string", cancelled: "boolean" },
 	NavigateTreeResult: {
 		cancelled: "boolean",
@@ -357,6 +358,7 @@ export const stateDefs = {
 		"warming?": doc("PromptCacheWarming", "omp's cache warmer; absent when the entry was inferred."),
 	},
 	SessionStats: {
+		"localDirectory?": "string",
 		"sessionFile?": "string",
 		sessionId: "string",
 		userMessages: "number.integer",

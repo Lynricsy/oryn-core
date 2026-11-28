@@ -8,6 +8,7 @@ import { AsyncJobManager } from "../../src/async/job-manager";
 import { snapshotJobs } from "../../src/async/job-control";
 import { Settings } from "../../src/config/settings";
 import { type JobWidgetAuthorRequest, JobWidgets } from "../../src/job-widgets";
+import { readRpcJobOutput } from "../../src/modes/rpc/rpc-reports";
 import type { AsyncJobInspection } from "../../src/session/agent-session-types";
 import { inspectAsyncJob } from "../../src/session/async-job-views";
 import type { ToolSession } from "../../src/tools";
@@ -125,7 +126,12 @@ describe("bash job widgets", () => {
 				bytes: 20,
 				open: true,
 			});
-			expect(stream?.tail()).toBe("round 1/3\nround 2/3\n");
+			const rpcSession = { inspectAsyncJob: (id: string) => inspectAsyncJob(manager, "Main", id) };
+			expect(readRpcJobOutput(rpcSession, job.id)).toMatchObject({
+				text: "",
+				streams: [{ id: "file:1", kind: "file", consumer: path.join(dir, "bench.log") }],
+			});
+			expect(readRpcJobOutput(rpcSession, job.id, "file:1")?.text).toBe("round 1/3\nround 2/3\n");
 			expect(job.widgetInputs?.sources().map(source => source.id)).toEqual(["out", "file:1"]);
 			const states = inspection?.trace?.units.flatMap(unit => unit.nodes.map(node => node.state));
 			expect(states).toContain("running");

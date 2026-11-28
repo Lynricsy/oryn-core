@@ -1,13 +1,15 @@
 import { afterAll, afterEach, expect, it } from "bun:test";
 import * as fs from "node:fs/promises";
 import * as path from "node:path";
+import { Effort } from "@oh-my-pi/pi-catalog/effort";
 import { TempDir } from "@oh-my-pi/pi-utils";
-import { AgentProtocolHandler } from "../../src/internal-urls/agent-protocol";
+import { AgentProtocolHandler, applyAgentUrlModelChange } from "../../src/internal-urls/agent-protocol";
 import { InternalUrlRouter } from "../../src/internal-urls/router";
 import { resetRegisteredArtifactDirsForTests } from "../../src/internal-urls/registry-helpers";
 import { AgentRegistry } from "../../src/registry/agent-registry";
 import type { AgentSession } from "../../src/session/agent-session";
 import { ArtifactManager } from "../../src/session/artifacts";
+import type { ToolSession } from "../../src/tools";
 
 const tempDir = TempDir.createSync("@omp-nested-agent-repro-");
 afterEach(() => {
@@ -16,6 +18,47 @@ afterEach(() => {
 });
 afterAll(() => {
 	tempDir.removeSync();
+});
+
+it("lets a parent adjust its live child's effort without controlling an unrelated agent", async () => {
+	const registry = AgentRegistry.global();
+	const parent = { instanceKey: "parent-instance" } as AgentSession;
+	const requestedEfforts: string[] = [];
+	const child = {
+		applyAgentModelChange: async ({ effort }: { effort: string }) => {
+			requestedEfforts.push(effort);
+			return { model: "test/worker", effort };
+		},
+	} as unknown as AgentSession;
+	const owner = registry.register({ id: "Main", displayName: "main", kind: "main", session: parent });
+	registry.register({
+		id: "Worker",
+		displayName: "worker",
+		kind: "sub",
+		session: child,
+		parentId: owner.id,
+		parentSessionKey: parent.instanceKey,
+	});
+	registry.register({
+		id: "Other",
+		displayName: "other",
+		kind: "sub",
+		session: child,
+		parentId: owner.id,
+		parentSessionKey: "stale-instance",
+	});
+	const toolSession = {
+		agentRegistry: registry,
+		getAgentId: () => owner.id,
+		getAgentSession: () => parent,
+		getSessionFile: () => null,
+	} as unknown as ToolSession;
+	expect(await applyAgentUrlModelChange(toolSession, "Worker", "effort", "high")).toEqual({
+		model: "test/worker",
+		effort: Effort.High,
+	});
+	await expect(applyAgentUrlModelChange(toolSession, "Other", "effort", "low")).rejects.toThrow(/direct child/);
+	expect(requestedEfforts).toEqual(["high"]);
 });
 
 it("agent:// resolves a depth-2 subagent's .md output while its session is live and artifact-manager-adopted", async () => {
