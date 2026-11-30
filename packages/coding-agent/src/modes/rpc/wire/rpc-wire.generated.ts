@@ -381,6 +381,26 @@ export interface ModelInfo {
 	compat?: Record<string, unknown>;
 }
 
+export type MigrationChoice = "copy" | "symlink" | "skip";
+
+export interface MigrationItem {
+	name: string;
+	kind: string;
+}
+
+export interface MigrationSource {
+	name: string;
+	items: MigrationItem[];
+	notes: string[];
+}
+
+export interface MentionCandidate {
+	value: string;
+	label: string;
+	group: string;
+	description?: string;
+}
+
 export type QueueMode = "all" | "one-at-a-time";
 
 export type InterruptMode = "immediate" | "wait";
@@ -1859,6 +1879,40 @@ export type RpcNotification = ReadyEvent | PromptResultEvent | SessionSettledEve
 /** Any frame the server writes to stdout (after reassembling `rpc_chunk` sequences), discriminated by `type`. */
 export type RpcServerFrame = RpcResponse | RpcHostRequest | RpcNotification;
 
+export interface GetGitlabDiffSliceParams {
+	url: string;
+}
+
+export interface GetGitlabDiffSliceResult {
+	text: string;
+}
+
+export interface GetWorkspacePresetsParams {
+	cwd: string;
+}
+
+export interface GetWorkspacePresetsResult {
+	names: string[];
+}
+
+export interface GetMentionCandidatesParams {
+	token: string;
+}
+
+export interface GetMentionCandidatesResult {
+	items: MentionCandidate[];
+}
+
+export interface ReviewForeignConfigParams {
+	choices?: Record<string, MigrationChoice>;
+}
+
+export interface ReviewForeignConfigResult {
+	sources: MigrationSource[];
+	kept: number;
+	skipped: string[];
+}
+
 export interface NegotiateProtocolParams {
 	protocolVersion: number;
 }
@@ -2330,6 +2384,10 @@ export interface AbortCompactionResult {
 
 /** Every RPC command's parameters and successful response `data`. */
 export interface RpcWireCommands {
+	get_gitlab_diff_slice: { params: GetGitlabDiffSliceParams; result: GetGitlabDiffSliceResult };
+	get_workspace_presets: { params: GetWorkspacePresetsParams; result: GetWorkspacePresetsResult };
+	get_mention_candidates: { params: GetMentionCandidatesParams; result: GetMentionCandidatesResult };
+	review_foreign_config: { params: ReviewForeignConfigParams; result: ReviewForeignConfigResult };
 	negotiate_protocol: { params: NegotiateProtocolParams; result: NegotiateProtocolResult };
 	prompt: { params: PromptParams; result: PromptAck };
 	steer: { params: SteerParams; result: undefined };

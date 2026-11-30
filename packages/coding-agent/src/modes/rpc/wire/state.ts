@@ -10,6 +10,10 @@ import { absentAs, doc, type WireDefs } from "./dsl";
 const JSON_OBJECT = "Record<string, unknown>";
 
 export const stateDefs = {
+	MigrationChoice: "'copy' | 'symlink' | 'skip'",
+	MigrationItem: { name: "string", kind: "string" },
+	MigrationSource: { name: "string", items: "MigrationItem[]", notes: "string[]" },
+	MentionCandidate: { value: "string", label: "string", "description?": "string", group: "string" },
 	QueueMode: "'all' | 'one-at-a-time'",
 	InterruptMode: "'immediate' | 'wait'",
 	StreamingBehavior: "'steer' | 'followUp'",

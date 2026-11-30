@@ -14,6 +14,8 @@ import {
 	formatModelPresetSwitch,
 	modelPresetSavedMessage,
 	modelPresetShadowOwner,
+	recordSessionPreset,
+	restoreSessionPreset,
 	saveModelPreset,
 } from "@oh-my-pi/pi-coding-agent/config/model-presets";
 import { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
@@ -173,7 +175,7 @@ describe("model presets", () => {
 
 		const result = applyModelPresetOverrides(settings, "lean");
 
-		expect(result).toEqual({ kind: "applied", defaultThinkingLevel: Effort.Low });
+		expect(result).toMatchObject({ kind: "applied", defaultThinkingLevel: Effort.Low });
 		expect({ ...settings.getModelRoles() }).toEqual({ default: OPUS, smol: SONNET });
 		expect(cfgDefaultThinkingLevel.get(settings)).toBe(Effort.Low);
 		expect(settings.getGlobalModelRole("default")).toBeUndefined();
@@ -203,6 +205,15 @@ describe("model presets", () => {
 		// An operator write to the role re-owns it, so it grants again.
 		settings.overrideModelRoles({ review: SONNET });
 		expect(settings.grantAuthority().getModelRole("review")).toBe(SONNET);
+	});
+
+	it("a restored transcript routes its role without granting the model", async () => {
+		const settings = await projectSettings({});
+		const manager = SessionManager.inMemory();
+		recordSessionPreset(manager, { modelRoles: { review: SONNET_46 } });
+		restoreSessionPreset(settings, manager);
+		expect(settings.getModelRole("review")).toBe(SONNET_46);
+		expect(settings.grantAuthority().getModelRole("review")).toBeUndefined();
 	});
 
 	it("--preset from the global config grants like any operator override", async () => {

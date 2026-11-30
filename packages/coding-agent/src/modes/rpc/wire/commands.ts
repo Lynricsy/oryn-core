@@ -33,6 +33,30 @@ const IMAGES = doc("ImageContent[]", "Images attached to the message.");
 
 export const rpcCommands: readonly RpcCommandSpec[] = [
 	{
+		name: "get_gitlab_diff_slice",
+		doc: "Preview one changed file from a GitLab merge request.",
+		params: { url: "string" },
+		result: { text: "string" },
+	},
+	{
+		name: "get_workspace_presets",
+		doc: "List effective saved model presets for a workspace without activating it.",
+		params: { cwd: "string" },
+		result: { names: "string[]" },
+	},
+	{
+		name: "get_mention_candidates",
+		doc: "Complete a composer mention in the current session.",
+		params: { token: "string" },
+		result: { items: "MentionCandidate[]" },
+	},
+	{
+		name: "review_foreign_config",
+		doc: "Inspect previously inherited configuration, or apply one explicit choice per detected tool.",
+		params: { "choices?": "Record<string, MigrationChoice>" },
+		result: { sources: "MigrationSource[]", kept: "number.integer", skipped: "string[]" },
+	},
+	{
 		name: "negotiate_protocol",
 		doc: "Switch the connection to a protocol version advertised by `ready`.",
 		params: { protocolVersion: "number.integer" },

@@ -133,7 +133,13 @@ function readSessionDirectSpend(session: NonNullable<AgentRecordLike["session"]>
 				cost: usage.cost - usage.subagentCost,
 				...(usage.aiuNano === undefined
 					? {}
-					: { aiu: { nano: usage.aiuNano, unknownCalls: usage.aiuUnknownCalls ?? 0 } }),
+					: {
+							aiu: {
+								nano: usage.aiuNano,
+								unknownCalls: usage.aiuUnknownCalls ?? 0,
+								reportedZero: usage.aiuReportedZero,
+							},
+						}),
 			};
 		}
 	} catch {
@@ -296,6 +302,7 @@ export function aggregateCost<TRecord extends AgentRecordLike>(args: {
 		if (aiu) {
 			total.aiu.nano += finiteMetric(aiu.nano);
 			total.aiu.unknownCalls += finiteMetric(aiu.unknownCalls);
+			if (aiu.reportedZero) total.aiu.reportedZero = true;
 		}
 	}
 	return total;

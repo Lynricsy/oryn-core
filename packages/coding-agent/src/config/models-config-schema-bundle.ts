@@ -2,6 +2,7 @@ import { type NarrowContext, type } from "@oh-my-pi/omptype";
 import { AXES } from "@oh-my-pi/pi-catalog/compat/axes";
 import { MODEL_KINDS, RUNNER_API_KINDS, SPEECH_FORMATS } from "@oh-my-pi/pi-catalog/types";
 import { once } from "@oh-my-pi/pi-utils";
+import { PROVIDER_CONFIG_APIS } from "./provider-config-apis";
 import {
 	isConfigurableFrameSize,
 	MAX_CONFIGURED_FRAME_SIZE,
@@ -145,9 +146,7 @@ export const getModelsConfigSchemaBundle = once(() => {
 	// in models.yml, so preserve the sparse compat shape for each supported API.
 	const ApiCompatSchema = OpenAICompatSchema.and(BedrockCompatSchema);
 
-	const ApiSchema = type(
-		'"openai-completions" | "openai-responses" | "openai-codex-responses" | "azure-openai-responses" | "anthropic-messages" | "bedrock-converse-stream" | "google-generative-ai" | "google-vertex" | "openrouter-decisions" | "openai-decisions" | "google-decisions" | "workers-ai-systemone" | "liquid-systemone" | "nace-systemone" | "typesafe"',
-	);
+	const ApiSchema = type.enumerated(...PROVIDER_CONFIG_APIS);
 
 	// Models may also name a runner API (web search is built in). `validateProviderConfiguration`
 	// checks that `kind` matches the api's kind. `search` is left out with `web-search`: no api

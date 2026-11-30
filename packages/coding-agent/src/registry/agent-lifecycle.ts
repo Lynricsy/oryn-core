@@ -444,7 +444,11 @@ export class AgentLifecycleManager implements AgentLifecycleApi {
 				try {
 					const usage = session.sessionManager.getUsageStatistics();
 					const directCost = usage.cost - usage.subagentCost;
-					const directAiu = { nano: usage.aiuNano, unknownCalls: usage.aiuUnknownCalls };
+					const directAiu = {
+						nano: usage.aiuNano,
+						unknownCalls: usage.aiuUnknownCalls,
+						reportedZero: usage.aiuReportedZero,
+					};
 					if (Number.isFinite(directCost) && directCost >= 0) {
 						this.#registry.setHistory(id, { directCost, directAiu }, ref.sessionFile ?? undefined);
 					}

@@ -740,7 +740,10 @@ export class SessionEntryIndex {
 					: undefined;
 		const aiu = call ? callAiu(call) : undefined;
 		if (aiu === "unknown") this.#usage.aiuUnknownCalls++;
-		else if (aiu !== undefined) this.#usage.aiuNano += aiu;
+		else if (aiu !== undefined) {
+			this.#usage.aiuNano += aiu;
+			if (aiu === 0) this.#usage.aiuReportedZero = true;
+		}
 	}
 
 	has(id: string): boolean {

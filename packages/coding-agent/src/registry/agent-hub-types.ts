@@ -28,7 +28,13 @@ export interface AgentHubSession {
 	readonly agent?: { state: { messages: AgentMessage[] } };
 	/** Existing session ledger includes off-transcript model usage and nested-task attribution. */
 	readonly sessionManager?: {
-		getUsageStatistics(): { cost: number; subagentCost: number; aiuNano?: number; aiuUnknownCalls?: number };
+		getUsageStatistics(): {
+			cost: number;
+			subagentCost: number;
+			aiuNano?: number;
+			aiuUnknownCalls?: number;
+			aiuReportedZero?: true;
+		};
 	};
 	getSessionStats(): {
 		tokens: { input: number; output: number; cacheWrite: number };

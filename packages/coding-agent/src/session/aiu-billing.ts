@@ -10,6 +10,7 @@ export interface AiuCall {
 
 /** Server-reported AI credits over a set of calls. */
 export interface AiuTotals {
+	reportedZero?: true;
 	/** Reported charge in nano-AIU (1e9 = 1 credit). */
 	nano: number;
 	/** Calls whose model declares a billing frame (`reports-aiu`) that never arrived; positive makes `nano` a lower bound. */
@@ -32,7 +33,10 @@ export function callAiu(call: AiuCall): number | "unknown" | undefined {
 /** Add one call's {@link callAiu} to `totals` in place. */
 export function addCallAiu(totals: AiuTotals, aiu: number | "unknown" | undefined): void {
 	if (aiu === "unknown") totals.unknownCalls++;
-	else if (aiu !== undefined) totals.nano += aiu;
+	else if (aiu !== undefined) {
+		totals.nano += aiu;
+		if (aiu === 0) totals.reportedZero = true;
+	}
 }
 
 /** Credits summed over parts (own calls, subagent tree); undefined while no call reported or missed one. */
@@ -43,7 +47,7 @@ export function sessionAiu(...parts: readonly (AiuTotals | undefined)[]): AiuTot
 		nano += part?.nano ?? 0;
 		unknownCalls += part?.unknownCalls ?? 0;
 	}
-	return nano > 0 || unknownCalls > 0 ? { nano, unknownCalls } : undefined;
+	return nano > 0 || unknownCalls > 0 || parts.some(part => part?.reportedZero) ? { nano, unknownCalls } : undefined;
 }
 
 /** AI credits at `digits` decimals; a trailing `+` marks a lower bound (calls without a billing frame). */

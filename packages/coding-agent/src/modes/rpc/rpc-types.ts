@@ -365,6 +365,10 @@ export type RpcCommand =
 
 	// Settings
 	| { id?: string; type: "get_settings_schema" }
+	| { id?: string; type: "review_foreign_config"; choices?: Record<string, "copy" | "symlink" | "skip"> }
+	| { id?: string; type: "get_mention_candidates"; token: string }
+	| { id?: string; type: "get_workspace_presets"; cwd: string }
+	| { id?: string; type: "get_gitlab_diff_slice"; url: string }
 	| { id?: string; type: "get_settings"; paths?: string[] }
 	| { id?: string; type: "set_setting"; path: string; value: unknown }
 
@@ -2403,6 +2407,26 @@ export interface RpcForceToolState {
 
 // Success responses with data
 export type RpcResponse =
+	| { id?: string; type: "response"; command: "get_gitlab_diff_slice"; success: true; data: { text: string } }
+	| { id?: string; type: "response"; command: "get_workspace_presets"; success: true; data: { names: string[] } }
+	| {
+			id?: string;
+			type: "response";
+			command: "get_mention_candidates";
+			success: true;
+			data: { items: { value: string; label: string; description?: string; group: string }[] };
+	  }
+	| {
+			id?: string;
+			type: "response";
+			command: "review_foreign_config";
+			success: true;
+			data: {
+				sources: { name: string; items: { kind: string; name: string }[]; notes: string[] }[];
+				kept: number;
+				skipped: string[];
+			};
+	  }
 	// Protocol
 	| {
 			id?: string;

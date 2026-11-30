@@ -532,6 +532,7 @@ export interface UsageStatistics {
 	subagentCost: number;
 	/** Server-reported AI credits (nano-AIU) of this session's own calls: assistant messages and `model_usage`. */
 	aiuNano: number;
+	aiuReportedZero?: true;
 	/** Own calls whose model declares a billing frame that never arrived; positive makes `aiuNano` a lower bound. */
 	aiuUnknownCalls: number;
 }

@@ -18,6 +18,7 @@ import { type ConfiguredThinkingLevel } from "../utils/render-utils";
 import type { ModelRoleLookup } from "../modes/view-model/overlays/model-browser";
 import { errorMessage, isRecord } from "@oh-my-pi/pi-utils";
 import type { AgentSession } from "../session/agent-session";
+import type { SessionManager } from "../session/session-manager";
 import { cfgDefaultThinkingLevel } from "../session/settings";
 import { pickDefaultAvailableModel, resolveModelRoleValue, scopeAllowList } from "./model-resolver";
 import { cfgModelPresets, type ModelPreset } from "./model-settings";
@@ -78,23 +79,44 @@ export function applyModelPresetOverrides(
 	settings: Settings,
 	name: string,
 ):
-	| { kind: "applied"; defaultThinkingLevel: ModelPreset["defaultThinkingLevel"] }
+	| { kind: "applied"; preset: ModelPreset; defaultThinkingLevel: ModelPreset["defaultThinkingLevel"] }
 	| Exclude<PresetLookup, { kind: "found" }> {
 	const owned = settings.getOwnedModelPreset(name);
 	if (!owned) return { kind: "missing" };
 	const preset = parseModelPreset(owned.entry);
 	if (typeof preset === "string") return { kind: "invalid", reason: preset };
+	applyPresetSnapshot(settings, preset, owned.source === "project");
+	return { kind: "applied", preset, defaultThinkingLevel: preset.defaultThinkingLevel };
+}
+
+function applyPresetSnapshot(settings: Settings, preset: ModelPreset, untrusted: boolean): void {
 	// `null` tombstones hide roles from lower layers. The preset's record wins whole.
 	const roles: Record<string, string | null> = {};
 	for (const role of Object.keys(settings.getModelRoles())) {
 		if (!Object.hasOwn(preset.modelRoles, role)) roles[role] = null;
 	}
 	Object.assign(roles, preset.modelRoles);
-	settings.overrideModelRolesWhole(roles, { untrusted: owned.source === "project" });
+	settings.overrideModelRolesWhole(roles, { untrusted });
 	if (preset.defaultThinkingLevel !== undefined) {
 		cfgDefaultThinkingLevel.override(settings, preset.defaultThinkingLevel);
 	}
-	return { kind: "applied", defaultThinkingLevel: preset.defaultThinkingLevel };
+}
+
+const SESSION_PRESET = "desktop-launch-model-preset";
+
+export function recordSessionPreset(manager: SessionManager, preset: ModelPreset): void {
+	manager.appendCustomEntry(SESSION_PRESET, preset);
+}
+
+export function restoreSessionPreset(settings: Settings, manager: SessionManager): ModelPreset | undefined {
+	const entry = manager
+		.getBranchView()
+		.findLast(entry => entry.type === "custom" && entry.customType === SESSION_PRESET);
+	if (entry?.type !== "custom") return undefined;
+	const preset = parseModelPreset(entry.data);
+	if (typeof preset === "string") return undefined;
+	applyPresetSnapshot(settings, preset, true);
+	return preset;
 }
 
 /**
@@ -285,6 +307,20 @@ function pickAutomaticDefault(session: ModelPresetSession, candidates: Model[]):
 		candidates.filter(candidate => session.modelRegistry.hasConfiguredAuth(candidate)),
 		provider => session.modelRegistry.hasConcreteAuth(provider),
 	);
+}
+
+export function sessionPresetDefault(session: ModelPresetSession, settings: Settings) {
+	const candidates = roleModelCandidates(session);
+	const resolved = resolveModelRoleValue(settings.getModelRole("default"), candidates, { settings });
+	return {
+		model:
+			resolved.model && session.modelRegistry.hasConfiguredAuth(resolved.model)
+				? resolved.model
+				: pickAutomaticDefault(session, candidates),
+		thinking: resolved.explicitThinkingLevel
+			? resolved.thinkingLevel
+			: parseConfiguredThinkingLevel(cfgDefaultThinkingLevel.get(settings)),
+	};
 }
 
 /**

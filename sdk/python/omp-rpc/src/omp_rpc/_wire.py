@@ -62,6 +62,11 @@ _CONFIGURED_THINKING_LEVEL_VALUES: Final[frozenset[str]] = frozenset({"auto", "i
 _decode_configured_thinking_level = cast("Decoder[ConfiguredThinkingLevel]", literal(_CONFIGURED_THINKING_LEVEL_VALUES))
 
 
+MigrationChoice: TypeAlias = Literal["copy", "symlink", "skip"]
+_MIGRATION_CHOICE_VALUES: Final[frozenset[str]] = frozenset({"copy", "symlink", "skip"})
+_decode_migration_choice = cast("Decoder[MigrationChoice]", literal(_MIGRATION_CHOICE_VALUES))
+
+
 QueueMode: TypeAlias = Literal["all", "one-at-a-time"]
 _QUEUE_MODE_VALUES: Final[frozenset[str]] = frozenset({"all", "one-at-a-time"})
 _decode_queue_mode = cast("Decoder[QueueMode]", literal(_QUEUE_MODE_VALUES))
@@ -560,6 +565,27 @@ class ModelInfo:
     priority: int | None = None
     thinking: ThinkingConfig | None = None
     compat: JsonObject | None = None
+
+
+@dataclass(slots=True, frozen=True, kw_only=True)
+class MigrationItem:
+    name: str
+    kind: str
+
+
+@dataclass(slots=True, frozen=True, kw_only=True)
+class MigrationSource:
+    name: str
+    items: tuple[MigrationItem, ...]
+    notes: tuple[str, ...]
+
+
+@dataclass(slots=True, frozen=True, kw_only=True)
+class MentionCandidate:
+    value: str
+    label: str
+    group: str
+    description: str | None = None
 
 
 @dataclass(slots=True, frozen=True, kw_only=True)
@@ -2012,6 +2038,28 @@ class HostUriSchemeDefinition:
 
 
 @dataclass(slots=True, frozen=True, kw_only=True)
+class GetGitlabDiffSliceResult:
+    text: str
+
+
+@dataclass(slots=True, frozen=True, kw_only=True)
+class GetWorkspacePresetsResult:
+    names: tuple[str, ...]
+
+
+@dataclass(slots=True, frozen=True, kw_only=True)
+class GetMentionCandidatesResult:
+    items: tuple[MentionCandidate, ...]
+
+
+@dataclass(slots=True, frozen=True, kw_only=True)
+class ReviewForeignConfigResult:
+    sources: tuple[MigrationSource, ...]
+    kept: int
+    skipped: tuple[str, ...]
+
+
+@dataclass(slots=True, frozen=True, kw_only=True)
 class NegotiateProtocolResult:
     protocol_version: int
 
@@ -2307,6 +2355,33 @@ def parse_model_info(value: object, path: str = "ModelInfo") -> ModelInfo:
         priority=optional(payload, "priority", decode_int, path),
         thinking=optional(payload, "thinking", parse_thinking_config, path),
         compat=optional(payload, "compat", decode_json_object, path),
+    )
+
+
+def parse_migration_item(value: object, path: str = "MigrationItem") -> MigrationItem:
+    payload = expect_object(value, path)
+    return MigrationItem(
+        name=required(payload, "name", decode_str, path),
+        kind=required(payload, "kind", decode_str, path),
+    )
+
+
+def parse_migration_source(value: object, path: str = "MigrationSource") -> MigrationSource:
+    payload = expect_object(value, path)
+    return MigrationSource(
+        name=required(payload, "name", decode_str, path),
+        items=required(payload, "items", array(parse_migration_item), path),
+        notes=required(payload, "notes", array(decode_str), path),
+    )
+
+
+def parse_mention_candidate(value: object, path: str = "MentionCandidate") -> MentionCandidate:
+    payload = expect_object(value, path)
+    return MentionCandidate(
+        value=required(payload, "value", decode_str, path),
+        label=required(payload, "label", decode_str, path),
+        group=required(payload, "group", decode_str, path),
+        description=optional(payload, "description", decode_str, path),
     )
 
 
@@ -3876,6 +3951,36 @@ def parse_host_uri_scheme_definition(value: object, path: str = "HostUriSchemeDe
     )
 
 
+def parse_get_gitlab_diff_slice_result(value: object, path: str = "GetGitlabDiffSliceResult") -> GetGitlabDiffSliceResult:
+    payload = expect_object(value, path)
+    return GetGitlabDiffSliceResult(
+        text=required(payload, "text", decode_str, path),
+    )
+
+
+def parse_get_workspace_presets_result(value: object, path: str = "GetWorkspacePresetsResult") -> GetWorkspacePresetsResult:
+    payload = expect_object(value, path)
+    return GetWorkspacePresetsResult(
+        names=required(payload, "names", array(decode_str), path),
+    )
+
+
+def parse_get_mention_candidates_result(value: object, path: str = "GetMentionCandidatesResult") -> GetMentionCandidatesResult:
+    payload = expect_object(value, path)
+    return GetMentionCandidatesResult(
+        items=required(payload, "items", array(parse_mention_candidate), path),
+    )
+
+
+def parse_review_foreign_config_result(value: object, path: str = "ReviewForeignConfigResult") -> ReviewForeignConfigResult:
+    payload = expect_object(value, path)
+    return ReviewForeignConfigResult(
+        sources=required(payload, "sources", array(parse_migration_source), path),
+        kept=required(payload, "kept", decode_int, path),
+        skipped=required(payload, "skipped", array(decode_str), path),
+    )
+
+
 def parse_negotiate_protocol_result(value: object, path: str = "NegotiateProtocolResult") -> NegotiateProtocolResult:
     payload = expect_object(value, path)
     return NegotiateProtocolResult(
@@ -4107,6 +4212,31 @@ class WireClient:
 
     def _listen(self, frame_type: str, listener: Callable[..., None]) -> Callable[[], None]:
         raise NotImplementedError
+
+    def get_gitlab_diff_slice(self, url: str) -> GetGitlabDiffSliceResult:
+        """Preview one changed file from a GitLab merge request."""
+        params: dict[str, object] = {}
+        params["url"] = url
+        return parse_get_gitlab_diff_slice_result(self._command("get_gitlab_diff_slice", params), "get_gitlab_diff_slice")
+
+    def get_workspace_presets(self, cwd: str) -> GetWorkspacePresetsResult:
+        """List effective saved model presets for a workspace without activating it."""
+        params: dict[str, object] = {}
+        params["cwd"] = cwd
+        return parse_get_workspace_presets_result(self._command("get_workspace_presets", params), "get_workspace_presets")
+
+    def get_mention_candidates(self, token: str) -> GetMentionCandidatesResult:
+        """Complete a composer mention in the current session."""
+        params: dict[str, object] = {}
+        params["token"] = token
+        return parse_get_mention_candidates_result(self._command("get_mention_candidates", params), "get_mention_candidates")
+
+    def review_foreign_config(self, choices: dict[str, MigrationChoice] | None = None) -> ReviewForeignConfigResult:
+        """Inspect previously inherited configuration, or apply one explicit choice per detected tool."""
+        params: dict[str, object] = {}
+        if choices is not None:
+            params["choices"] = choices
+        return parse_review_foreign_config_result(self._command("review_foreign_config", params), "review_foreign_config")
 
     def steer(self, message: str, *, images: Sequence[ImageContent] | None = None) -> None:
         """Queue a steering message."""
@@ -4978,7 +5108,10 @@ __all__ = [
     "FormTextBlock",
     "FormTextField",
     "FormUiRequest",
+    "GetGitlabDiffSliceResult",
+    "GetMentionCandidatesResult",
     "GetSessionLeaseResult",
+    "GetWorkspacePresetsResult",
     "Goal",
     "GoalModeState",
     "GoalOp",
@@ -5010,12 +5143,16 @@ __all__ = [
     "LogoutResult",
     "ManualCompactionEndEvent",
     "ManualCompactionStartEvent",
+    "MentionCandidate",
     "MessageContent",
     "MessageEndEvent",
     "MessageStartEvent",
     "MessageUpdateEvent",
     "MessageUpdates",
     "MessagesPage",
+    "MigrationChoice",
+    "MigrationItem",
+    "MigrationSource",
     "ModelChangedEvent",
     "ModelCost",
     "ModelCycleResult",
@@ -5050,6 +5187,7 @@ __all__ = [
     "RestoredQueuedMessage",
     "RetryFallbackAppliedEvent",
     "RetryFallbackSucceededEvent",
+    "ReviewForeignConfigResult",
     "RpcAgentEvent",
     "RpcFrameErrorEvent",
     "RpcNotification",
@@ -5205,7 +5343,10 @@ __all__ = [
     "parse_form_text_block",
     "parse_form_text_field",
     "parse_form_ui_request",
+    "parse_get_gitlab_diff_slice_result",
+    "parse_get_mention_candidates_result",
     "parse_get_session_lease_result",
+    "parse_get_workspace_presets_result",
     "parse_goal",
     "parse_goal_mode_state",
     "parse_goal_result",
@@ -5232,10 +5373,13 @@ __all__ = [
     "parse_logout_result",
     "parse_manual_compaction_end_event",
     "parse_manual_compaction_start_event",
+    "parse_mention_candidate",
     "parse_message_end_event",
     "parse_message_start_event",
     "parse_message_update_event",
     "parse_messages_page",
+    "parse_migration_item",
+    "parse_migration_source",
     "parse_model_changed_event",
     "parse_model_cost",
     "parse_model_cycle_result",
@@ -5267,6 +5411,7 @@ __all__ = [
     "parse_restored_queued_message",
     "parse_retry_fallback_applied_event",
     "parse_retry_fallback_succeeded_event",
+    "parse_review_foreign_config_result",
     "parse_rpc_agent_event",
     "parse_rpc_frame_error_event",
     "parse_select_option_detail",

@@ -197,6 +197,16 @@ describe("resumed session AI credits", () => {
 		await session.hydratePersistedSubagents();
 		expect(session.getSessionStats().aiu).toEqual({ nano: 3_000_000_000, unknownCalls: 1 });
 	});
+	it("distinguishes a zero-credit receipt from an unbilled legacy session after reopening", async () => {
+		using tempDir = TempDir.createSync("@omp-session-aiu-zero-");
+		const file = path.join(tempDir.path(), "sessions", "zero.jsonl");
+		await writeTranscript(file, [
+			header("zero", tempDir.path()),
+			userEntry("u"),
+			replyEntry("a", "u", reply({ aiuNano: 0 })),
+		]);
+		expect((await resume(file)).getSessionStats().aiu).toEqual({ nano: 0, unknownCalls: 0 });
+	});
 
 	it("counts a root's persisted subagents again after switching away and back", async () => {
 		using tempDir = TempDir.createSync("@omp-session-aiu-switch-");

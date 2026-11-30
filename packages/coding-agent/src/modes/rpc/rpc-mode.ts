@@ -122,6 +122,15 @@ import { isReadOnlyCollabCommand, RpcCollabController } from "./rpc-collab";
 import { RpcHostDictationBridge } from "./rpc-host-dictation";
 import { selectRpcEntries } from "./rpc-compat";
 import { buildRpcCommandArgCompletions } from "./rpc-completions";
+import { UnifiedMentionEngine } from "../../autocomplete/mentions/engine";
+import { MrProtocolHandler, parseMrUrl } from "../../internal-urls/mr-protocol";
+import { parseInternalUrl } from "../../internal-urls/parse";
+import { gitlab } from "../../utils/gitlab";
+import { Settings } from "../../config/settings";
+import { getModelPresetNames } from "../../config/model-presets";
+import { createModelBrowserSource } from "../model-browser-source";
+import { reviewForeignConfig } from "../foreign-config-migration";
+import { bindAgentMesh } from "../../irc/mesh";
 import {
 	buildRpcHooksResult,
 	buildRpcMarketplacesResult,
@@ -642,6 +651,9 @@ export function dispatchRpcControlFrame(parsed: unknown, deps: RpcInputFrameDeps
 const TERMINAL_CLI_SUBCOMMANDS: ReadonlySet<string> = new Set<RpcTerminalCliSubcommand>(["git", "cleanse"]);
 
 const BACKGROUND_COMMANDS: ReadonlySet<string> = new Set<RpcCommand["type"]>([
+	"get_mention_candidates",
+	"get_gitlab_diff_slice",
+	"get_workspace_presets",
 	"sync_editor_draft",
 	"bash",
 	"collab_join",
@@ -2017,6 +2029,23 @@ export async function runRpcMode(session: AgentSession, options: RpcModeOptions 
 			frameEncoder.setProtocolVersion(2);
 	};
 	const emitRpcTitles = shouldEmitRpcTitles();
+	let mentionEngine: UnifiedMentionEngine | undefined;
+	let mentionSessionId: string | undefined;
+	let mentionRequest: AbortController | undefined;
+	let meshWorkspace: string | undefined;
+	let releaseMesh: (() => void) | undefined;
+	const attachDesktopMesh = () => {
+		if (!setToolUIContext || headless || collabController.isGuest || isChatSession(session.sessionManager)) return;
+		const cwd = session.sessionManager.getCwd();
+		if (cwd === meshWorkspace) return;
+		releaseMesh?.();
+		releaseMesh = bindAgentMesh(cwd, session.settings, session);
+		meshWorkspace = cwd;
+	};
+	session.addDisposer(() => {
+		mentionRequest?.abort();
+		releaseMesh?.();
+	});
 	let editorSnapshot: { sessionId: string; text: string } | undefined;
 
 	const success = <T extends RpcCommand["type"]>(
@@ -4376,6 +4405,7 @@ export async function runRpcMode(session: AgentSession, options: RpcModeOptions 
 			}
 
 			case "get_transcript": {
+				attachDesktopMesh();
 				// Full display history (all messages on the active branch), NOT the
 				// LLM context window that get_messages returns.
 				const transcript = session.buildTranscriptSessionContext();
@@ -4783,6 +4813,7 @@ export async function runRpcMode(session: AgentSession, options: RpcModeOptions 
 			}
 
 			case "get_transcript_page": {
+				attachDesktopMesh();
 				if (session.isStreaming || session.isCompacting)
 					return error(id, "get_transcript_page", RPC_MESSAGES_PAGE_BUSY_ERROR, "session_busy");
 				const transcript = session.buildTranscriptSessionContext();
@@ -5080,6 +5111,79 @@ export async function runRpcMode(session: AgentSession, options: RpcModeOptions 
 				}
 			}
 
+			case "review_foreign_config":
+				return success(
+					id,
+					command.type,
+					await reviewForeignConfig(
+						[session.settings.getGlobalSettings(), session.settings.getProjectSettings()],
+						command.choices,
+					),
+				);
+			case "get_workspace_presets": {
+				const settings =
+					command.cwd === session.sessionManager.getCwd()
+						? session.settings
+						: await Settings.loadReadOnly({ cwd: command.cwd });
+				return success(id, command.type, { names: getModelPresetNames(settings) });
+			}
+			case "get_gitlab_diff_slice": {
+				if (!gitlab.available()) return error(id, command.type, "GitLab is unavailable");
+				const url = parseInternalUrl(command.url);
+				if (url.protocol !== "mr:") return error(id, command.type, "Expected a GitLab merge request");
+				const resource = parseMrUrl(url);
+				if (resource.kind !== "diff" || resource.mode !== "slice")
+					return error(id, command.type, "Expected a single file diff");
+				const diff = await new MrProtocolHandler().resolve(url, {
+					cwd: session.sessionManager.getCwd(),
+					settings: session.settings,
+					signal: AbortSignal.timeout(25_000),
+				});
+				return success(id, command.type, { text: diff.content });
+			}
+			case "get_mention_candidates": {
+				attachDesktopMesh();
+				mentionRequest?.abort();
+				const controller = new AbortController();
+				mentionRequest = controller;
+				const sessionId = session.sessionManager.getSessionId();
+				if (!mentionEngine || mentionSessionId !== sessionId) {
+					mentionSessionId = sessionId;
+					mentionEngine = new UnifiedMentionEngine({
+						getBasePath: () => session.sessionManager.getCwd(),
+						getCurrentSessionId: () => sessionId,
+						models: {
+							source: createModelBrowserSource(session.settings),
+							registry: session.modelRegistry,
+							scopedModels: () => session.scopedModels.map(entry => entry.model),
+						},
+					});
+				}
+				const token = command.token;
+				if (!token.startsWith("@") || token.length > 1024) return success(id, command.type, { items: [] });
+				const snapshot = await mentionEngine.queryAsync(
+					[token],
+					0,
+					token.length,
+					controller.signal,
+					undefined,
+					token === "@" ? "files" : undefined,
+				);
+				return success(id, command.type, {
+					items:
+						snapshot?.items.map(item => ({
+							value:
+								item.insertText +
+								(item.appendSpace === false || item.isDirectory || item.isNamespaceShortcut ? "" : " "),
+							label: item.label,
+							description:
+								item.category === "agents" && item.state && !item.description?.includes(item.state)
+									? [item.description, item.state].filter(Boolean).join(" · ")
+									: item.description,
+							group: item.category,
+						})) ?? [],
+				});
+			}
 			case "get_settings_schema": {
 				const result = buildRpcSettingsSchema(session.settings);
 				return success(id, "get_settings_schema", result);

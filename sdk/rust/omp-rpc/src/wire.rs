@@ -2659,6 +2659,49 @@ pub struct ModelInfo {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum MigrationChoice {
+	#[serde(rename = "copy")]
+	Copy,
+	#[serde(rename = "symlink")]
+	Symlink,
+	#[serde(rename = "skip")]
+	Skip,
+}
+
+impl MigrationChoice {
+	/// Wire value.
+	pub fn as_str(self) -> &'static str {
+		match self {
+			Self::Copy => "copy",
+			Self::Symlink => "symlink",
+			Self::Skip => "skip",
+		}
+	}
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct MigrationItem {
+	pub name: String,
+	pub kind: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct MigrationSource {
+	pub name: String,
+	pub items: Vec<MigrationItem>,
+	pub notes: Vec<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct MentionCandidate {
+	pub value: String,
+	pub label: String,
+	pub group: String,
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	pub description: Option<String>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum QueueMode {
 	#[serde(rename = "all")]
 	All,
@@ -5766,6 +5809,49 @@ impl<'de> Deserialize<'de> for RpcServerFrame {
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct GetGitlabDiffSliceParams {
+	pub url: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct GetGitlabDiffSliceResult {
+	pub text: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct GetWorkspacePresetsParams {
+	pub cwd: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct GetWorkspacePresetsResult {
+	pub names: Vec<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct GetMentionCandidatesParams {
+	pub token: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct GetMentionCandidatesResult {
+	pub items: Vec<MentionCandidate>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ReviewForeignConfigParams {
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	pub choices: Option<BTreeMap<String, MigrationChoice>>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ReviewForeignConfigResult {
+	pub sources: Vec<MigrationSource>,
+	pub kept: i64,
+	pub skipped: Vec<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct NegotiateProtocolParams {
 	#[serde(rename = "protocolVersion")]
 	pub protocol_version: i64,
@@ -7133,6 +7219,71 @@ fn default_queue_update_event_live_steered() -> i64 {
 
 fn default_ask_question_multi() -> bool {
 	serde_json::from_str("false").expect("valid wire default")
+}
+
+/// Preview one changed file from a GitLab merge request.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct GetGitlabDiffSliceCommand {
+	pub url: String,
+}
+
+impl Command for GetGitlabDiffSliceCommand {
+	const NAME: &'static str = "get_gitlab_diff_slice";
+	const TIMEOUT_MS: Option<u64> = None;
+	type Output = GetGitlabDiffSliceResult;
+
+	fn decode(data: Option<Value>) -> Result<Self::Output, serde_json::Error> {
+		serde_json::from_value::<GetGitlabDiffSliceResult>(data.unwrap_or_else(|| Value::Object(Map::new())))
+	}
+}
+
+/// List effective saved model presets for a workspace without activating it.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct GetWorkspacePresetsCommand {
+	pub cwd: String,
+}
+
+impl Command for GetWorkspacePresetsCommand {
+	const NAME: &'static str = "get_workspace_presets";
+	const TIMEOUT_MS: Option<u64> = None;
+	type Output = GetWorkspacePresetsResult;
+
+	fn decode(data: Option<Value>) -> Result<Self::Output, serde_json::Error> {
+		serde_json::from_value::<GetWorkspacePresetsResult>(data.unwrap_or_else(|| Value::Object(Map::new())))
+	}
+}
+
+/// Complete a composer mention in the current session.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct GetMentionCandidatesCommand {
+	pub token: String,
+}
+
+impl Command for GetMentionCandidatesCommand {
+	const NAME: &'static str = "get_mention_candidates";
+	const TIMEOUT_MS: Option<u64> = None;
+	type Output = GetMentionCandidatesResult;
+
+	fn decode(data: Option<Value>) -> Result<Self::Output, serde_json::Error> {
+		serde_json::from_value::<GetMentionCandidatesResult>(data.unwrap_or_else(|| Value::Object(Map::new())))
+	}
+}
+
+/// Inspect previously inherited configuration, or apply one explicit choice per detected tool.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
+pub struct ReviewForeignConfigCommand {
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	pub choices: Option<BTreeMap<String, MigrationChoice>>,
+}
+
+impl Command for ReviewForeignConfigCommand {
+	const NAME: &'static str = "review_foreign_config";
+	const TIMEOUT_MS: Option<u64> = None;
+	type Output = ReviewForeignConfigResult;
+
+	fn decode(data: Option<Value>) -> Result<Self::Output, serde_json::Error> {
+		serde_json::from_value::<ReviewForeignConfigResult>(data.unwrap_or_else(|| Value::Object(Map::new())))
+	}
 }
 
 /// Switch the connection to a protocol version advertised by `ready`.

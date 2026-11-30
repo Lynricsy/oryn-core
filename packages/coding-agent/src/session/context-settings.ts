@@ -308,6 +308,12 @@ export const cfgCompactionSummaryMaxTokens = register({
 	id: "compaction.summaryMaxTokens",
 	type: "number",
 	default: undefined,
+	ui: {
+		tab: "context",
+		group: "Compaction",
+		label: "Compaction summary budget",
+		description: "Maximum output tokens for a regular compaction summary. Leave unset to use the default budget.",
+	},
 });
 
 export const cfgCompactionKeepRecentTokens = register({

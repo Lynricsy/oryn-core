@@ -4,9 +4,15 @@
 
 ### Added
 
+- Desktop RPC hosts can review inherited configuration, complete unified mentions, and discover a workspace’s launch presets.
+
 - RPC hosts can inspect background-job output streams, change a child agent's model or effort, render extension panels, and relay model controls to a writable collaboration host.
 
 ### Fixed
+
+- Desktop session presets survive reopening and stay scoped to their conversation. Configuration migrations offer failed items for retry.
+
+- Session statistics preserve an explicitly reported zero AI-credit charge after reopening a conversation.
 
 - Editing a previous message over RPC can stop the current turn and discard queued input before branching.
 - Desktop RPC hosts can preserve draft text during extension pastes, expose the session's local directory, and discover custom OpenRouter-backed catalogs.

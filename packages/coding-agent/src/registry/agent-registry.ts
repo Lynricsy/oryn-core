@@ -312,6 +312,7 @@ export class AgentRegistry implements AgentRegistryApi {
 			definedHistory.directAiu = {
 				nano: Math.max(previousAiu.nano, incomingAiu.nano),
 				unknownCalls: Math.max(previousAiu.unknownCalls, incomingAiu.unknownCalls),
+				...(previousAiu.reportedZero || incomingAiu.reportedZero ? { reportedZero: true } : {}),
 			};
 		}
 		ref.history = { ...ref.history, ...definedHistory };

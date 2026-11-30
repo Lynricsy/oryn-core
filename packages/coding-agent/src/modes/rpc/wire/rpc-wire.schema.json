@@ -10,6 +10,50 @@
 		"inbound": "RpcInbound",
 		"commands": [
 			{
+				"name": "get_gitlab_diff_slice",
+				"doc": "Preview one changed file from a GitLab merge request.",
+				"params": "GetGitlabDiffSliceParams",
+				"result": "GetGitlabDiffSliceResult",
+				"nullable": false,
+				"unwrap": null,
+				"timeoutMs": null,
+				"completion": null,
+				"clientOmit": []
+			},
+			{
+				"name": "get_workspace_presets",
+				"doc": "List effective saved model presets for a workspace without activating it.",
+				"params": "GetWorkspacePresetsParams",
+				"result": "GetWorkspacePresetsResult",
+				"nullable": false,
+				"unwrap": null,
+				"timeoutMs": null,
+				"completion": null,
+				"clientOmit": []
+			},
+			{
+				"name": "get_mention_candidates",
+				"doc": "Complete a composer mention in the current session.",
+				"params": "GetMentionCandidatesParams",
+				"result": "GetMentionCandidatesResult",
+				"nullable": false,
+				"unwrap": null,
+				"timeoutMs": null,
+				"completion": null,
+				"clientOmit": []
+			},
+			{
+				"name": "review_foreign_config",
+				"doc": "Inspect previously inherited configuration, or apply one explicit choice per detected tool.",
+				"params": "ReviewForeignConfigParams",
+				"result": "ReviewForeignConfigResult",
+				"nullable": false,
+				"unwrap": null,
+				"timeoutMs": null,
+				"completion": null,
+				"clientOmit": []
+			},
+			{
 				"name": "negotiate_protocol",
 				"doc": "Switch the connection to a protocol version advertised by `ready`.",
 				"params": "NegotiateProtocolParams",
@@ -2401,6 +2445,76 @@
 				"maxTokens"
 			],
 			"description": "Model descriptor: the client-relevant subset of the server's model record."
+		},
+		"MigrationChoice": {
+			"enum": [
+				"copy",
+				"symlink",
+				"skip"
+			],
+			"type": "string"
+		},
+		"MigrationItem": {
+			"type": "object",
+			"properties": {
+				"name": {
+					"type": "string"
+				},
+				"kind": {
+					"type": "string"
+				}
+			},
+			"required": [
+				"name",
+				"kind"
+			]
+		},
+		"MigrationSource": {
+			"type": "object",
+			"properties": {
+				"name": {
+					"type": "string"
+				},
+				"items": {
+					"type": "array",
+					"items": {
+						"$ref": "#/$defs/MigrationItem"
+					}
+				},
+				"notes": {
+					"type": "array",
+					"items": {
+						"type": "string"
+					}
+				}
+			},
+			"required": [
+				"name",
+				"items",
+				"notes"
+			]
+		},
+		"MentionCandidate": {
+			"type": "object",
+			"properties": {
+				"value": {
+					"type": "string"
+				},
+				"label": {
+					"type": "string"
+				},
+				"group": {
+					"type": "string"
+				},
+				"description": {
+					"type": "string"
+				}
+			},
+			"required": [
+				"value",
+				"label",
+				"group"
+			]
 		},
 		"QueueMode": {
 			"enum": [
@@ -7294,6 +7408,115 @@
 				}
 			],
 			"description": "Any frame the server writes to stdout (after reassembling `rpc_chunk` sequences), discriminated by `type`."
+		},
+		"GetGitlabDiffSliceParams": {
+			"type": "object",
+			"properties": {
+				"url": {
+					"type": "string"
+				}
+			},
+			"required": [
+				"url"
+			]
+		},
+		"GetGitlabDiffSliceResult": {
+			"type": "object",
+			"properties": {
+				"text": {
+					"type": "string"
+				}
+			},
+			"required": [
+				"text"
+			]
+		},
+		"GetWorkspacePresetsParams": {
+			"type": "object",
+			"properties": {
+				"cwd": {
+					"type": "string"
+				}
+			},
+			"required": [
+				"cwd"
+			]
+		},
+		"GetWorkspacePresetsResult": {
+			"type": "object",
+			"properties": {
+				"names": {
+					"type": "array",
+					"items": {
+						"type": "string"
+					}
+				}
+			},
+			"required": [
+				"names"
+			]
+		},
+		"GetMentionCandidatesParams": {
+			"type": "object",
+			"properties": {
+				"token": {
+					"type": "string"
+				}
+			},
+			"required": [
+				"token"
+			]
+		},
+		"GetMentionCandidatesResult": {
+			"type": "object",
+			"properties": {
+				"items": {
+					"type": "array",
+					"items": {
+						"$ref": "#/$defs/MentionCandidate"
+					}
+				}
+			},
+			"required": [
+				"items"
+			]
+		},
+		"ReviewForeignConfigParams": {
+			"type": "object",
+			"properties": {
+				"choices": {
+					"type": "object",
+					"properties": {},
+					"additionalProperties": {
+						"$ref": "#/$defs/MigrationChoice"
+					}
+				}
+			}
+		},
+		"ReviewForeignConfigResult": {
+			"type": "object",
+			"properties": {
+				"sources": {
+					"type": "array",
+					"items": {
+						"$ref": "#/$defs/MigrationSource"
+					}
+				},
+				"kept": {
+					"type": "integer"
+				},
+				"skipped": {
+					"type": "array",
+					"items": {
+						"type": "string"
+					}
+				}
+			},
+			"required": [
+				"sources",
+				"kept",
+				"skipped"
+			]
 		},
 		"NegotiateProtocolParams": {
 			"type": "object",

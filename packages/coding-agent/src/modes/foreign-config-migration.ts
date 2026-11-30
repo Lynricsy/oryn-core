@@ -17,11 +17,13 @@ import * as os from "node:os";
 import * as path from "node:path";
 import { errorMessage, getAgentDir, getMCPConfigPath, isEnoent, isRecord, sanitizeText } from "@oh-my-pi/pi-utils";
 import { JSONC } from "bun";
+import { withFileLock } from "@oh-my-pi/pi-utils/file-lock";
 import { resolveClaudePaths } from "../config/claude-paths";
 import type { RawSettings } from "../config/settings";
 import { addMCPServer, readMCPConfigFile } from "../mcp/config-writer";
 import type { MCPServerConfig } from "../mcp/types";
 import { shortenPath } from "../utils/render-utils";
+import { writeFileAtomically } from "../utils/atomic-file";
 import { replaceTabs } from "../utils/text-width";
 import type { InteractiveModeContext } from "./types";
 
@@ -442,6 +444,73 @@ export async function keepInheritedConfig(
 }
 
 const KEEP_SYMLINK = { label: "Keep, symlinked", description: "Link each file; MCP servers are copied into mcp.json" };
+
+export async function reviewForeignConfig(layers: readonly RawSettings[], choices?: Record<string, KeepMode | "skip">) {
+	return readForeignConfigReview(await pendingForeignConfigMigration(layers), choices);
+}
+
+function migrationItemKey(tool: ForeignTool, item: InheritedItem): string {
+	return JSON.stringify([tool.label, item.kind, item.source, item.name]);
+}
+
+async function pendingReview(tools: readonly ForeignTool[], agentDir: string) {
+	if (await Bun.file(path.join(agentDir, MARKER_FILE)).exists()) return [];
+	const found = await findInheritedConfig(tools, agentDir);
+	try {
+		const pending: unknown = await Bun.file(path.join(agentDir, `${MARKER_FILE}.pending`)).json();
+		if (!Array.isArray(pending)) throw new Error("Invalid pending configuration migration");
+		const keys = new Set(pending);
+		return found.flatMap(source => {
+			const items = source.items.filter(item => keys.has(migrationItemKey(source.tool, item)));
+			return items.length ? [{ ...source, items, notes: [] }] : [];
+		});
+	} catch (error) {
+		if (!isEnoent(error)) throw error;
+		return found;
+	}
+}
+
+async function readForeignConfigReview(tools: readonly ForeignTool[], choices?: Record<string, KeepMode | "skip">) {
+	const agentDir = getAgentDir();
+	const describeSources = (found: InheritedConfig[]) =>
+		found.map(({ tool, items, notes }) => ({
+			name: tool.label,
+			items: items.map(item => ({ kind: item.kind, name: item.name })),
+			notes,
+		}));
+	if (!choices)
+		return { sources: describeSources(await pendingReview(tools, agentDir)), kept: 0, skipped: [] as string[] };
+	const marker = path.join(agentDir, MARKER_FILE);
+	return withFileLock(marker, async () => {
+		const found = await pendingReview(tools, agentDir);
+		const skipped: string[] = [];
+		let kept = 0;
+		if (found.some(({ tool }) => !["copy", "symlink", "skip"].includes(choices[tool.label])))
+			throw new Error("Review each configuration source before applying the migration");
+		const pending: string[] = [];
+		const remaining: InheritedConfig[] = [];
+		for (const { tool, items } of found) {
+			const mode = choices[tool.label];
+			if (mode === "skip") continue;
+			const failed: InheritedItem[] = [];
+			for (const item of items) {
+				const result = await keepInheritedConfig([item], mode, getMCPConfigPath("user"));
+				kept += result.kept;
+				if (!result.skipped.length) continue;
+				skipped.push(...result.skipped);
+				pending.push(migrationItemKey(tool, item));
+				failed.push(item);
+			}
+			if (failed.length) remaining.push({ tool, items: failed, notes: [] });
+		}
+		if (pending.length) await writeFileAtomically(`${marker}.pending`, JSON.stringify(pending));
+		else if (found.length) {
+			await writeFileAtomically(marker, `${new Date().toISOString()}\n`);
+			await fs.rm(`${marker}.pending`, { force: true });
+		}
+		return { sources: describeSources(remaining), kept, skipped };
+	});
+}
 const KEEP_COPY = { label: "Keep, copied", description: "Copy each file and MCP server" };
 const DISCARD = { label: "Don't keep", description: "Leave them where they are" };
 
@@ -477,25 +546,23 @@ export async function offerForeignConfigMigration(
 	tools: readonly ForeignTool[],
 ): Promise<void> {
 	const agentDir = getAgentDir();
-	let keptFiles = false;
-	for (const found of await findInheritedConfig(tools, agentDir)) {
+	const choices: Record<string, KeepMode | "skip"> = {};
+	for (const found of await pendingReview(tools, agentDir)) {
+		choices[found.tool.label] = "skip";
 		if (found.items.length === 0) {
 			ctx.showWarning(describe(found, agentDir));
 			continue;
 		}
 		const choice = await ctx.showHookSelector(describe(found, agentDir), [KEEP_SYMLINK, KEEP_COPY, DISCARD]);
+		if (choice === undefined) return;
 		if (choice !== KEEP_SYMLINK.label && choice !== KEEP_COPY.label) continue;
-		const mode: KeepMode = choice === KEEP_SYMLINK.label ? "symlink" : "copy";
-		const result = await keepInheritedConfig(found.items, mode, getMCPConfigPath("user"));
-		keptFiles ||= found.items.some(item => item.kind !== "mcp");
-		const reload = found.items.some(item => item.kind === "mcp")
-			? " Run /mcp reload to connect its MCP servers."
-			: "";
-		ctx.showStatus(`Kept ${result.kept} of ${found.items.length} from ${found.tool.label}.${reload}`);
-		if (result.skipped.length > 0) {
-			ctx.showWarning(`Not kept from ${found.tool.label}:\n${result.skipped.map(display).join("\n")}`);
-		}
+		choices[found.tool.label] = choice === KEEP_SYMLINK.label ? "symlink" : "copy";
 	}
-	await Bun.write(path.join(agentDir, MARKER_FILE), `${new Date().toISOString()}\n`);
-	if (keptFiles) await ctx.session.refreshSkillsAndCommands();
+	if (!Object.keys(choices).length) return;
+	const result = await readForeignConfigReview(tools, choices);
+	if (result.skipped.length) ctx.showWarning(`Not kept:\n${result.skipped.map(display).join("\n")}`);
+	if (result.kept) {
+		ctx.showStatus(`Kept ${result.kept} configuration items. Run /mcp reload to connect migrated MCP servers.`);
+		await ctx.session.refreshSkillsAndCommands();
+	}
 }

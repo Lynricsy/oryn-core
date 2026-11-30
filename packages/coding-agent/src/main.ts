@@ -52,7 +52,12 @@ import { isSourceCheckout, managedInstallName } from "./cli/managed-install";
 import { findConfigFile } from "./config";
 import { cfgNoJudge, cfgNoSpotlight, cfgOffline } from "./config/auxiliary-model-policy";
 import { type HydrateStartupModelCaches, ModelRegistry } from "./config/model-registry";
-import { applyModelPresetOverrides, applyPresetLaunchThinkingLevel } from "./config/model-presets";
+import {
+	applyModelPresetOverrides,
+	applyPresetLaunchThinkingLevel,
+	recordSessionPreset,
+	restoreSessionPreset,
+} from "./config/model-presets";
 import { formatModelSelectorValue } from "./config/model-selector";
 import { type ConfiguredThinkingLevel, sanitizeDisplayWarnings } from "./utils/render-utils";
 import {
@@ -203,7 +208,13 @@ import {
 	cfgSessionWarnCost,
 	cfgSessionWorktreeScope,
 } from "./session/settings";
-import { cfgDisabledProviders, cfgEnabledModels, cfgModelProviderOrder, cfgModelRoles } from "./config/model-settings";
+import {
+	cfgDisabledProviders,
+	cfgEnabledModels,
+	cfgModelProviderOrder,
+	cfgModelRoles,
+	type ModelPreset,
+} from "./config/model-settings";
 import { cfgTaskAgentIdleTtlMs, cfgTaskMaxRecursionDepth } from "./task/settings";
 import { canSpawnAtDepth } from "./task/types";
 import { cfgSkillsIncludeSkills } from "./extensibility/settings";
@@ -2246,6 +2257,7 @@ export async function runRootCommand(
 		// Apply --preset first. A later --smol/--slow/--plan flag overrides the
 		// preset's value for that role (ephemeral).
 		let presetThinkingLevel: ConfiguredThinkingLevel | undefined;
+		let desktopPreset: ModelPreset | undefined;
 		if (parsedArgs.preset !== undefined) {
 			const presetResult = applyModelPresetOverrides(settingsInstance, parsedArgs.preset);
 			if (presetResult.kind !== "applied") {
@@ -2260,6 +2272,7 @@ export async function runRootCommand(
 				process.exit(1);
 			}
 			presetThinkingLevel = presetResult.defaultThinkingLevel;
+			if (mode === "rpc-ui") desktopPreset = presetResult.preset;
 		}
 
 		// Apply model role overrides from CLI args or env vars (ephemeral, not persisted)
@@ -2578,6 +2591,13 @@ export async function runRootCommand(
 			}
 		}
 
+		if (mode === "rpc-ui" && sessionManager && !desktopPreset) {
+			desktopPreset = restoreSessionPreset(settingsInstance, sessionManager);
+			if (desktopPreset) {
+				settingsInstance.overrideModelRoles({ smol: smolModel, slow: slowModel, plan: planModel });
+				scopedModels = await resolveStartupScopedModels();
+			}
+		}
 		for (const continuation of resumedContinuations) {
 			const notice = formatSessionContinuationNotice(continuation);
 			if (isInteractive) notifs.push({ kind: "warn", message: notice });
@@ -2946,6 +2966,29 @@ export async function runRootCommand(
 				hydrateDeferredModelCaches,
 				startDeferredInteractiveWork,
 			} = createdSession;
+			if (mode === "rpc-ui") {
+				if (parsedArgs.preset && desktopPreset) recordSessionPreset(session.sessionManager, desktopPreset);
+				const explicitDefault = parsedArgs.model
+					? settingsInstance.grantAuthority().getModelRole("default")
+					: undefined;
+				session.setSessionPresetRestorer(manager => {
+					const previous = desktopPreset;
+					if (previous) {
+						cfgModelRoles.clearOverride(settingsInstance);
+						if (previous.defaultThinkingLevel !== undefined)
+							cfgDefaultThinkingLevel.clearOverride(settingsInstance);
+					}
+					desktopPreset = restoreSessionPreset(settingsInstance, manager);
+					if (!previous && !desktopPreset) return false;
+					settingsInstance.overrideModelRoles({
+						smol: smolModel,
+						slow: slowModel,
+						plan: planModel,
+						default: explicitDefault,
+					});
+					return true;
+				});
+			}
 			if (isInteractive)
 				session.addDisposer(bindAgentMesh(sessionOptions.cwd ?? getProjectDir(), settingsInstance, session));
 			if (!isInteractive) session.validateRetryFallbackChains();

@@ -141,6 +141,7 @@ import type { SessionAccountPoolScope } from "../config/account-pools";
 import { shouldEnableAppendOnlyContext } from "../config/append-only-context-mode";
 import { cfgOffline } from "../config/auxiliary-model-policy";
 import type { ModelRegistry } from "../config/model-registry";
+import { sessionPresetDefault } from "../config/model-presets";
 import {
 	disabledProviderIds,
 	formatModelStringWithRouting,
@@ -1280,6 +1281,11 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	#commandMetadataChangedListeners: CommandMetadataChangedListener[] = [];
 	#sessionChangeCallbacks = new Set<() => void>();
 	#observedSessionId: string | undefined;
+	#restoreSessionPreset?: (manager: SessionManager) => boolean;
+
+	setSessionPresetRestorer(restore: (manager: SessionManager) => boolean): void {
+		this.#restoreSessionPreset = restore;
+	}
 
 	/** Messages queued to be included with the next user prompt as context ("asides"). */
 	#pendingNextTurnMessages: CustomMessage[] = [];
@@ -7237,12 +7243,14 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	 * (login/logout, token refresh that surfaces a new account UUID) without
 	 * needing to re-call `#syncAgentSessionId()` on every such event.
 	 */
-	#syncAgentSessionId(sessionId?: string, notifyChange = true): void {
+	#syncAgentSessionId(sessionId?: string, notifyChange = true): boolean {
+		let presetChanged = false;
 		const currentSessionId = this.sessionManager.getSessionId();
 		if (this.#observedSessionId === undefined) {
 			this.#observedSessionId = currentSessionId;
 		} else if (this.#observedSessionId !== currentSessionId) {
 			this.#observedSessionId = currentSessionId;
+			presetChanged = this.#restoreSessionPreset?.(this.sessionManager) ?? false;
 			if (notifyChange) this.#notifySessionChangeCallbacks();
 		}
 		const sid = this.#activeProviderSessionId(sessionId);
@@ -7267,6 +7275,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		// conversation's session id/metadata (issue #6625). Guarded because this
 		// runs once during construction before the advisor controller exists.
 		if (this.#advisors) this.#advisors.refreshProviderIdentity();
+		return presetChanged;
 	}
 
 	#notifySessionChangeCallbacks(): void {
@@ -13639,12 +13648,15 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			this.setTodoPhases([]);
 			this.#freshProviderSessionId = undefined;
 			this.#clearInheritedProviderPromptCacheKey();
-			this.#syncAgentSessionId();
+			const presetChanged = this.#syncAgentSessionId();
+			if (presetChanged && this.scopedModelsFromSettings) await this.refreshScopedModels();
+			const selection = presetChanged ? sessionPresetDefault(this, this.settings) : undefined;
+			if (selection?.model) await this.setModel(selection.model, "default", { persist: false });
 			await this.#prewalk.resetForNewSession(this.#agentKind === "main" && cfgPrewalkEnabled.get(this.settings));
 			// Re-apply the configured selector so the new session does not inherit
 			// the previous session's auto-classified effort: auto stays auto but
 			// restarts at the provisional level; a pinned level re-resolves to itself.
-			this.#models.restoreThinkingLevel(this.configuredThinkingLevel());
+			this.#models.restoreThinkingLevel(selection ? selection.thinking : this.configuredThinkingLevel());
 			// Drop the frozen system-prompt/tool snapshot and synced message bytes
 			// (mirrors freshSession()/resetSessionContext()): without this the first
 			// post-/new turns keep sending the previous session's StablePrefix, and
@@ -15549,7 +15561,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				// to it; the resumed session's own header decides affinity from here.
 				this.sessionManager.clearTaskSiblingCandidate();
 			}
-			this.#syncAgentSessionId(undefined, false);
+			const presetChanged = this.#syncAgentSessionId(undefined, false);
+			if (presetChanged && this.scopedModelsFromSettings) await this.refreshScopedModels();
 			this.#memory.rekeyForCurrentSessionId();
 
 			let sessionContext = this.buildDisplaySessionContext();
@@ -15559,7 +15572,11 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				sessionContext.models,
 				this.sessionManager.getLastModelChangeRole(),
 			);
-			let targetModel = explicitModel;
+			let targetModel =
+				explicitModel ??
+				(presetChanged && !options?.keepModel && !targetModelStrings.length
+					? sessionPresetDefault(this, this.settings).model
+					: undefined);
 			let modelFallbackWarning: string | undefined;
 			if (!targetModel && !options?.keepModel && targetModelStrings.length > 0) {
 				targetModel = await this.#resolveSessionModel(targetModelStrings);
@@ -15738,7 +15755,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		} catch (error) {
 			this.sessionManager.restoreState(previousSessionState);
 			this.#freshProviderSessionId = previousFreshProviderSessionId;
-			this.#syncAgentSessionId(previousSessionState.sessionId, false);
+			if (this.#syncAgentSessionId(previousSessionState.sessionId, false) && this.scopedModelsFromSettings)
+				await this.refreshScopedModels();
 			this.#memory.rekeyForCurrentSessionId();
 			this.agent.setTools(previousTools);
 			this.#tools.restoreBaseSystemPrompt(previousBaseSystemPrompt, previousSystemPromptSources);
@@ -16666,7 +16684,10 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	 */
 	getSessionAiu(): AiuTotals | undefined {
 		const usage = this.sessionManager.getUsageStatistics();
-		return sessionAiu({ nano: usage.aiuNano, unknownCalls: usage.aiuUnknownCalls }, this.getSubagentTreeSpend().aiu);
+		return sessionAiu(
+			{ nano: usage.aiuNano, unknownCalls: usage.aiuUnknownCalls, reportedZero: usage.aiuReportedZero },
+			this.getSubagentTreeSpend().aiu,
+		);
 	}
 
 	/**

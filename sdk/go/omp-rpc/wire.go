@@ -1893,6 +1893,96 @@ func (v *ModelInfo) decodeFrom(raw map[string]json.RawMessage) error {
 	return nil
 }
 
+type MigrationChoice string
+
+const (
+	MigrationChoiceCopy    MigrationChoice = "copy"
+	MigrationChoiceSymlink MigrationChoice = "symlink"
+	MigrationChoiceSkip    MigrationChoice = "skip"
+)
+
+func (v *MigrationChoice) UnmarshalJSON(data []byte) error {
+	s, err := decodeString(data, "MigrationChoice")
+	if err != nil {
+		return err
+	}
+	switch value := MigrationChoice(s); value {
+	case MigrationChoiceCopy, MigrationChoiceSymlink, MigrationChoiceSkip:
+		*v = value
+		return nil
+	}
+	return unknownValue("MigrationChoice", s)
+}
+
+type MigrationItem struct {
+	Name string `json:"name"`
+	Kind string `json:"kind"`
+}
+
+func (v *MigrationItem) UnmarshalJSON(data []byte) error {
+	return decodeWith(data, "MigrationItem", v.decodeFrom)
+}
+
+func (v *MigrationItem) decodeFrom(raw map[string]json.RawMessage) error {
+	var out MigrationItem
+	d := fieldDecoder{raw: raw, owner: "MigrationItem"}
+	d.required("name", &out.Name)
+	d.required("kind", &out.Kind)
+	if d.err != nil {
+		return d.err
+	}
+	*v = out
+	return nil
+}
+
+type MigrationSource struct {
+	Name  string          `json:"name"`
+	Items []MigrationItem `json:"items"`
+	Notes []string        `json:"notes"`
+}
+
+func (v *MigrationSource) UnmarshalJSON(data []byte) error {
+	return decodeWith(data, "MigrationSource", v.decodeFrom)
+}
+
+func (v *MigrationSource) decodeFrom(raw map[string]json.RawMessage) error {
+	var out MigrationSource
+	d := fieldDecoder{raw: raw, owner: "MigrationSource"}
+	d.required("name", &out.Name)
+	d.required("items", &out.Items)
+	d.required("notes", &out.Notes)
+	if d.err != nil {
+		return d.err
+	}
+	*v = out
+	return nil
+}
+
+type MentionCandidate struct {
+	Value       string  `json:"value"`
+	Label       string  `json:"label"`
+	Group       string  `json:"group"`
+	Description *string `json:"description,omitempty"`
+}
+
+func (v *MentionCandidate) UnmarshalJSON(data []byte) error {
+	return decodeWith(data, "MentionCandidate", v.decodeFrom)
+}
+
+func (v *MentionCandidate) decodeFrom(raw map[string]json.RawMessage) error {
+	var out MentionCandidate
+	d := fieldDecoder{raw: raw, owner: "MentionCandidate"}
+	d.required("value", &out.Value)
+	d.required("label", &out.Label)
+	d.required("group", &out.Group)
+	d.optional("description", &out.Description)
+	if d.err != nil {
+		return d.err
+	}
+	*v = out
+	return nil
+}
+
 type QueueMode string
 
 const (
@@ -8472,6 +8562,86 @@ func (v *RpcServerFrame) UnmarshalJSON(data []byte) error {
 	return nil
 }
 
+type GetGitlabDiffSliceResult struct {
+	Text string `json:"text"`
+}
+
+func (v *GetGitlabDiffSliceResult) UnmarshalJSON(data []byte) error {
+	return decodeWith(data, "GetGitlabDiffSliceResult", v.decodeFrom)
+}
+
+func (v *GetGitlabDiffSliceResult) decodeFrom(raw map[string]json.RawMessage) error {
+	var out GetGitlabDiffSliceResult
+	d := fieldDecoder{raw: raw, owner: "GetGitlabDiffSliceResult"}
+	d.required("text", &out.Text)
+	if d.err != nil {
+		return d.err
+	}
+	*v = out
+	return nil
+}
+
+type GetWorkspacePresetsResult struct {
+	Names []string `json:"names"`
+}
+
+func (v *GetWorkspacePresetsResult) UnmarshalJSON(data []byte) error {
+	return decodeWith(data, "GetWorkspacePresetsResult", v.decodeFrom)
+}
+
+func (v *GetWorkspacePresetsResult) decodeFrom(raw map[string]json.RawMessage) error {
+	var out GetWorkspacePresetsResult
+	d := fieldDecoder{raw: raw, owner: "GetWorkspacePresetsResult"}
+	d.required("names", &out.Names)
+	if d.err != nil {
+		return d.err
+	}
+	*v = out
+	return nil
+}
+
+type GetMentionCandidatesResult struct {
+	Items []MentionCandidate `json:"items"`
+}
+
+func (v *GetMentionCandidatesResult) UnmarshalJSON(data []byte) error {
+	return decodeWith(data, "GetMentionCandidatesResult", v.decodeFrom)
+}
+
+func (v *GetMentionCandidatesResult) decodeFrom(raw map[string]json.RawMessage) error {
+	var out GetMentionCandidatesResult
+	d := fieldDecoder{raw: raw, owner: "GetMentionCandidatesResult"}
+	d.required("items", &out.Items)
+	if d.err != nil {
+		return d.err
+	}
+	*v = out
+	return nil
+}
+
+type ReviewForeignConfigResult struct {
+	Sources []MigrationSource `json:"sources"`
+	Kept    int64             `json:"kept"`
+	Skipped []string          `json:"skipped"`
+}
+
+func (v *ReviewForeignConfigResult) UnmarshalJSON(data []byte) error {
+	return decodeWith(data, "ReviewForeignConfigResult", v.decodeFrom)
+}
+
+func (v *ReviewForeignConfigResult) decodeFrom(raw map[string]json.RawMessage) error {
+	var out ReviewForeignConfigResult
+	d := fieldDecoder{raw: raw, owner: "ReviewForeignConfigResult"}
+	d.required("sources", &out.Sources)
+	d.required("kept", &out.Kept)
+	d.required("skipped", &out.Skipped)
+	if d.err != nil {
+		return d.err
+	}
+	*v = out
+	return nil
+}
+
 type NegotiateProtocolResult struct {
 	ProtocolVersion int64 `json:"protocolVersion"`
 }
@@ -9225,6 +9395,54 @@ func (v *AbortCompactionResult) decodeFrom(raw map[string]json.RawMessage) error
 	}
 	*v = out
 	return nil
+}
+
+// GetGitlabDiffSliceCommand holds the parameters of "get_gitlab_diff_slice".
+type GetGitlabDiffSliceCommand struct {
+	URL string `json:"url"`
+}
+
+// GetGitlabDiffSlice sends "get_gitlab_diff_slice": Preview one changed file from a GitLab merge request.
+func (c Commands) GetGitlabDiffSlice(ctx context.Context, p GetGitlabDiffSliceCommand) (GetGitlabDiffSliceResult, error) {
+	var out GetGitlabDiffSliceResult
+	err := c.call(ctx, "get_gitlab_diff_slice", p, 0, &out)
+	return out, err
+}
+
+// GetWorkspacePresetsCommand holds the parameters of "get_workspace_presets".
+type GetWorkspacePresetsCommand struct {
+	Cwd string `json:"cwd"`
+}
+
+// GetWorkspacePresets sends "get_workspace_presets": List effective saved model presets for a workspace without activating it.
+func (c Commands) GetWorkspacePresets(ctx context.Context, p GetWorkspacePresetsCommand) (GetWorkspacePresetsResult, error) {
+	var out GetWorkspacePresetsResult
+	err := c.call(ctx, "get_workspace_presets", p, 0, &out)
+	return out, err
+}
+
+// GetMentionCandidatesCommand holds the parameters of "get_mention_candidates".
+type GetMentionCandidatesCommand struct {
+	Token string `json:"token"`
+}
+
+// GetMentionCandidates sends "get_mention_candidates": Complete a composer mention in the current session.
+func (c Commands) GetMentionCandidates(ctx context.Context, p GetMentionCandidatesCommand) (GetMentionCandidatesResult, error) {
+	var out GetMentionCandidatesResult
+	err := c.call(ctx, "get_mention_candidates", p, 0, &out)
+	return out, err
+}
+
+// ReviewForeignConfigCommand holds the parameters of "review_foreign_config".
+type ReviewForeignConfigCommand struct {
+	Choices map[string]MigrationChoice `json:"choices,omitempty"`
+}
+
+// ReviewForeignConfig sends "review_foreign_config": Inspect previously inherited configuration, or apply one explicit choice per detected tool.
+func (c Commands) ReviewForeignConfig(ctx context.Context, p ReviewForeignConfigCommand) (ReviewForeignConfigResult, error) {
+	var out ReviewForeignConfigResult
+	err := c.call(ctx, "review_foreign_config", p, 0, &out)
+	return out, err
 }
 
 // NegotiateProtocolCommand holds the parameters of "negotiate_protocol".
