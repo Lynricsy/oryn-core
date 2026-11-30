@@ -441,7 +441,7 @@ async function installWebKitForOpen(
 }
 
 function automaticWslRelay(kind: BrowserKind, session: ToolSession): RelayKind | undefined {
-	if (kind.kind !== "relay" || configuredRelayUrl(session, process.env)?.trim()) return;
+	if (kind.kind !== "relay" || kind.hosted || configuredRelayUrl(session, process.env)?.trim()) return;
 	return getWslNetworkingMode() === "mirrored" ? kind : undefined;
 }
 

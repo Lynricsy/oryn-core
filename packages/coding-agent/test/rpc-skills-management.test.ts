@@ -20,7 +20,7 @@ describe("skill management RPC contract", () => {
 		session = {
 			skills: [],
 			skillsSettings: {},
-			sessionManager: { getCwd: () => tempRoot },
+			sessionManager: { getCwd: () => tempRoot, getSessionId: () => "review-session" },
 		} as unknown as AgentSession;
 	});
 

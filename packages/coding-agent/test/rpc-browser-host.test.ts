@@ -73,6 +73,7 @@ describe("RpcBrowserHost", () => {
 	});
 
 	it("routes browser opens to the panel, hidden ones as background pages, unless the call picks another browser, until stopped", async () => {
+		const ownBrowser = await resolveBrowserKind({ action: "open" }, session(), NO_ENV);
 		host = new RpcBrowserHost();
 		host.start();
 		expect(await resolveBrowserKind({ action: "open" }, session(), NO_ENV)).toMatchObject({
@@ -91,7 +92,7 @@ describe("RpcBrowserHost", () => {
 		).toBe("connected");
 
 		host.stop();
-		expect((await resolveBrowserKind({ action: "open" }, session(), NO_ENV)).kind).toBe("headless");
+		expect(await resolveBrowserKind({ action: "open" }, session(), NO_ENV)).toEqual(ownBrowser);
 	});
 });
 

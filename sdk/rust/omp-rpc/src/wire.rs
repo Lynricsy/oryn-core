@@ -6349,6 +6349,8 @@ pub struct LogoutParams {
 	pub provider_id: String,
 	#[serde(rename = "credentialId")]
 	pub credential_id: i64,
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	pub action: Option<LogoutParamsAction>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -6982,6 +6984,24 @@ impl DiscoverProviderModelsParamsDiscoveryType {
 			Self::Proxy => "proxy",
 			Self::Litellm => "litellm",
 			Self::Openrouter => "openrouter",
+		}
+	}
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum LogoutParamsAction {
+	#[serde(rename = "sign-out-local")]
+	SignOutLocal,
+	#[serde(rename = "disconnect")]
+	Disconnect,
+}
+
+impl LogoutParamsAction {
+	/// Wire value.
+	pub fn as_str(self) -> &'static str {
+		match self {
+			Self::SignOutLocal => "sign-out-local",
+			Self::Disconnect => "disconnect",
 		}
 	}
 }
@@ -8473,13 +8493,15 @@ impl Command for GetLogoutAccountsCommand {
 	}
 }
 
-/// Remove one stored credential, revoking it at the provider when one supports it; fails when it is no longer stored. `remainingSource` names auth that still applies; `signOutError` says why the provider's sign-out failed (the credential is removed regardless).
+/// Remove one stored credential. The default disconnect also requests provider revocation when supported. Use sign-out-local to remove it only on this device. remainingSource names auth that still applies; signOutError reports a provider revocation failure.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct LogoutCommand {
 	#[serde(rename = "providerId")]
 	pub provider_id: String,
 	#[serde(rename = "credentialId")]
 	pub credential_id: i64,
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	pub action: Option<LogoutParamsAction>,
 }
 
 impl Command for LogoutCommand {

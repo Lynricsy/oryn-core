@@ -481,8 +481,8 @@ export const rpcCommands: readonly RpcCommandSpec[] = [
 	},
 	{
 		name: "logout",
-		doc: "Remove one stored credential, revoking it at the provider when one supports it; fails when it is no longer stored. `remainingSource` names auth that still applies; `signOutError` says why the provider's sign-out failed (the credential is removed regardless).",
-		params: { providerId: "string", credentialId: "number.integer" },
+		doc: "Remove one stored credential. The default disconnect also requests provider revocation when supported. Use sign-out-local to remove it only on this device. remainingSource names auth that still applies; signOutError reports a provider revocation failure.",
+		params: { providerId: "string", credentialId: "number.integer", "action?": "'sign-out-local' | 'disconnect'" },
 		result: { "remainingSource?": "string", "signOutError?": "string" },
 	},
 

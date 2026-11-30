@@ -5004,6 +5004,13 @@ export async function runRpcMode(session: AgentSession, options: RpcModeOptions 
 			}
 
 			case "logout": {
+				if (
+					command.action !== undefined &&
+					command.action !== "disconnect" &&
+					command.action !== "sign-out-local"
+				) {
+					return error(id, "logout", "Unknown logout action");
+				}
 				if (typeof command.providerId !== "string" || !Number.isInteger(command.credentialId)) {
 					return error(id, "logout", "providerId must be a string and credentialId an integer");
 				}
@@ -5011,6 +5018,7 @@ export async function runRpcMode(session: AgentSession, options: RpcModeOptions 
 					session,
 					command.providerId,
 					command.credentialId,
+					command.action,
 				);
 				if (!removed) {
 					return error(id, "logout", `Credential ${command.credentialId} is not stored for ${command.providerId}`);

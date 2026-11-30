@@ -358,7 +358,7 @@ export type RpcCommand =
 	| { id?: string; type: "login"; providerId: string }
 	| { id?: string; type: "set_api_key"; providerId: string; apiKey: string }
 	| { id?: string; type: "get_logout_accounts"; providerId: string }
-	| { id?: string; type: "logout"; providerId: string; credentialId: number }
+	| { id?: string; type: "logout"; providerId: string; credentialId: number; action?: "sign-out-local" | "disconnect" }
 
 	// Usage
 	| { id?: string; type: "get_usage" }

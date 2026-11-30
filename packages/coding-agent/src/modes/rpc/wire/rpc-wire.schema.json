@@ -871,7 +871,7 @@
 			},
 			{
 				"name": "logout",
-				"doc": "Remove one stored credential, revoking it at the provider when one supports it; fails when it is no longer stored. `remainingSource` names auth that still applies; `signOutError` says why the provider's sign-out failed (the credential is removed regardless).",
+				"doc": "Remove one stored credential. The default disconnect also requests provider revocation when supported. Use sign-out-local to remove it only on this device. remainingSource names auth that still applies; signOutError reports a provider revocation failure.",
 				"params": "LogoutParams",
 				"result": "LogoutResult",
 				"nullable": false,
@@ -8513,6 +8513,13 @@
 				},
 				"credentialId": {
 					"type": "integer"
+				},
+				"action": {
+					"enum": [
+						"sign-out-local",
+						"disconnect"
+					],
+					"type": "string"
 				}
 			},
 			"required": [

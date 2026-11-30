@@ -10109,15 +10109,36 @@ func (c Commands) GetLogoutAccounts(ctx context.Context, p GetLogoutAccountsComm
 
 // LogoutCommand holds the parameters of "logout".
 type LogoutCommand struct {
-	ProviderID   string `json:"providerId"`
-	CredentialID int64  `json:"credentialId"`
+	ProviderID   string               `json:"providerId"`
+	CredentialID int64                `json:"credentialId"`
+	Action       *LogoutCommandAction `json:"action,omitempty"`
 }
 
-// Logout sends "logout": Remove one stored credential, revoking it at the provider when one supports it; fails when it is no longer stored. `remainingSource` names auth that still applies; `signOutError` says why the provider's sign-out failed (the credential is removed regardless).
+// Logout sends "logout": Remove one stored credential. The default disconnect also requests provider revocation when supported. Use sign-out-local to remove it only on this device. remainingSource names auth that still applies; signOutError reports a provider revocation failure.
 func (c Commands) Logout(ctx context.Context, p LogoutCommand) (LogoutResult, error) {
 	var out LogoutResult
 	err := c.call(ctx, "logout", p, 0, &out)
 	return out, err
+}
+
+type LogoutCommandAction string
+
+const (
+	LogoutCommandActionSignOutLocal LogoutCommandAction = "sign-out-local"
+	LogoutCommandActionDisconnect   LogoutCommandAction = "disconnect"
+)
+
+func (v *LogoutCommandAction) UnmarshalJSON(data []byte) error {
+	s, err := decodeString(data, "LogoutCommandAction")
+	if err != nil {
+		return err
+	}
+	switch value := LogoutCommandAction(s); value {
+	case LogoutCommandActionSignOutLocal, LogoutCommandActionDisconnect:
+		*v = value
+		return nil
+	}
+	return unknownValue("LogoutCommandAction", s)
 }
 
 // PredictWordCommand holds the parameters of "predict_word".

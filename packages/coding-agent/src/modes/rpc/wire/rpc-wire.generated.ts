@@ -2274,6 +2274,7 @@ export interface GetLogoutAccountsResult {
 export interface LogoutParams {
 	providerId: string;
 	credentialId: number;
+	action?: "sign-out-local" | "disconnect";
 }
 
 export interface LogoutResult {
