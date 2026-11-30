@@ -118,13 +118,8 @@ export type RpcCommand =
 	| { id?: string; type: "resume" }
 	| { id?: string; type: "new_session"; parentSession?: string }
 	| { id?: string; type: "drop_session" }
-	| {
-			id?: string;
-			type: "open_session";
-			sessionDir: string;
-			provider?: string;
-			modelId?: string;
-	  }
+	| { id?: string; type: "clear_context" }
+	| { id?: string; type: "open_session"; sessionDir: string; provider?: string; modelId?: string }
 
 	// State
 	| { id?: string; type: "get_state" }
@@ -2480,6 +2475,7 @@ export type RpcResponse =
 			success: true;
 			data: RpcOpenSessionResult;
 	  }
+	| { id?: string; type: "response"; command: "clear_context"; success: true; data: { droppedCount: number } }
 
 	// State
 	| {
@@ -3832,7 +3828,7 @@ export type RpcResponse =
 			type: "response";
 			command: "logout";
 			success: true;
-			data: { remainingSource?: string };
+			data: { remainingSource?: string; signOutError?: string };
 	  }
 
 	// Word prediction

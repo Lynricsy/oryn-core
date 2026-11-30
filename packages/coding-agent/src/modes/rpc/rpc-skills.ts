@@ -47,12 +47,17 @@ export async function applyRpcManageSkill(
 	body?: string,
 ): Promise<RpcManageSkillResult> {
 	const name = sanitizeSkillName(rawName);
+	const origin = {
+		generator: "manage_skill" as const,
+		sessionId: session.sessionManager.getSessionId(),
+		project: session.sessionManager.getCwd(),
+	};
 	if (action === "create") {
 		const discovered = await buildRpcSkillsResult(session);
 		if (discovered.skills.some(skill => skill.name === name)) {
 			throw new Error(`Skill "${name}" already exists. Choose a different name.`);
 		}
-		await writeManagedSkill({ action, name, description: description ?? "", body: body ?? "" });
+		await writeManagedSkill({ action, name, description: description ?? "", body: body ?? "", origin });
 		return { action, name };
 	}
 
@@ -63,7 +68,7 @@ export async function applyRpcManageSkill(
 	if (action === "delete") {
 		await deleteManagedSkill(name);
 	} else {
-		await writeManagedSkill({ action, name, description: description ?? "", body: body ?? "" });
+		await writeManagedSkill({ action, name, description: description ?? "", body: body ?? "", origin });
 	}
 	return { action, name };
 }

@@ -11,6 +11,7 @@ import type { FramePlan, InputEvent, TerminalCapabilities, TerminalDriver } from
 import { decodeInput } from "@oh-my-pi/pi-tui/driver/input/decoder";
 import { FrameWriter } from "@oh-my-pi/pi-tui/driver/output/writer";
 import { TermBackend } from "@oh-my-pi/pi-tui/term/backend";
+import { CONSERVATIVE_EMOJI } from "@oh-my-pi/pi-tui/theme/contract";
 import { currentTheme } from "@oh-my-pi/pi-tui/theme/runtime";
 import { KeybindingsManager } from "../../config/keybindings/keybindings";
 import type {
@@ -24,6 +25,8 @@ import type { RpcTerminalHost, VirtualTerminalHandle } from "./rpc-terminal";
 
 const VIRTUAL_CAPABILITIES: TerminalCapabilities = {
 	truecolor: true,
+	emoji: CONSERVATIVE_EMOJI,
+	styledUnderlines: false,
 	colors: 16_777_216,
 	synchronizedOutput: false,
 	hyperlinks: true,
@@ -232,6 +235,7 @@ export function showHostedComponent<T>(
 			}
 			if (!closeNative) openTerminal();
 			options?.onHandle?.({
+				isFocused: () => !closed && (closeNative !== undefined || surface?.focused() != null),
 				get closed() {
 					return closed;
 				},
