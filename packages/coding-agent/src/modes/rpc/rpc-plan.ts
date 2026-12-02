@@ -310,6 +310,7 @@ export class RpcPlanApprovalController {
 		}
 		const planModePrompt = prompt.render(planModeApprovedPrompt, {
 			planFilePath,
+			planContent,
 			contextPreserved: option !== "execute",
 		});
 		this.#dispatchTurn(planModePrompt, { synthetic: true });

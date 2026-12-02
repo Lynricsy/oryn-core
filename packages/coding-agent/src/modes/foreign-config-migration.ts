@@ -5,8 +5,9 @@
  * and Copilot once `enabledProviders` (or a legacy `skills|commands.enable*User` toggle, or
  * `CLAUDE_CONFIG_DIR`) opted in; it reads only their project-level config now. On the first
  * interactive launch after that change, a user who had opted in sees, per tool, what they
- * were inheriting and may symlink or copy it into the agent dir. A marker file in the agent
- * dir records that the offer ran; users who never opted in never see it.
+ * were inheriting and may symlink or copy it into the agent dir. A marker file in omp's state
+ * dir (the agent dir unless XDG relocates it) records that the offer ran; users who never
+ * opted in never see it.
  *
  * @example
  * const tools = await pendingForeignConfigMigration([settings.getGlobalSettings(), settings.getProjectSettings()]);
@@ -15,7 +16,15 @@
 import * as fs from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
-import { errorMessage, getAgentDir, getMCPConfigPath, isEnoent, isRecord, sanitizeText } from "@oh-my-pi/pi-utils";
+import {
+	errorMessage,
+	getAgentDir,
+	getForeignConfigReviewedPath,
+	getMCPConfigPath,
+	isEnoent,
+	isRecord,
+	sanitizeText,
+} from "@oh-my-pi/pi-utils";
 import { JSONC } from "bun";
 import { withFileLock } from "@oh-my-pi/pi-utils/file-lock";
 import { resolveClaudePaths } from "../config/claude-paths";
@@ -26,9 +35,6 @@ import { shortenPath } from "../utils/render-utils";
 import { writeFileAtomically } from "../utils/atomic-file";
 import { replaceTabs } from "../utils/text-width";
 import type { InteractiveModeContext } from "./types";
-
-/** Agent-dir marker: the offer ran, whatever the answers were. */
-const MARKER_FILE = "foreign-config-reviewed";
 
 /** Provider ids whose `~/` config `enabledProviders` opted into; `*` and `all` meant every one. */
 const FOREIGN_PROVIDERS = ["claude", "claude-plugins", "codex", "opencode", "cursor", "windsurf", "github"];
@@ -224,7 +230,9 @@ function providerIds(value: unknown): string[] {
 /**
  * The foreign tools whose `~/` config these settings layers had omp read, limited to the
  * sources they admitted; empty once the offer ran (marker present) or when nothing was
- * opted into. Called at interactive startup with the raw global and project layers.
+ * opted into. Resolving the marker copies a pre-XDG agent-dir marker into XDG state, so
+ * a finished review survives enabling XDG. Called at interactive startup with the raw
+ * global and project layers.
  */
 export async function pendingForeignConfigMigration(
 	layers: readonly RawSettings[],
@@ -255,7 +263,7 @@ export async function pendingForeignConfigMigration(
 		if (sources.length > 0) tools.push({ label: layout.label, root: layout.root, sources });
 	}
 	if (tools.length === 0) return tools;
-	return (await Bun.file(path.join(where.agentDir ?? getAgentDir(), MARKER_FILE)).exists()) ? [] : tools;
+	return (await Bun.file(getForeignConfigReviewedPath(where.agentDir)).exists()) ? [] : tools;
 }
 
 async function isFile(filePath: string): Promise<boolean> {
@@ -454,10 +462,11 @@ function migrationItemKey(tool: ForeignTool, item: InheritedItem): string {
 }
 
 async function pendingReview(tools: readonly ForeignTool[], agentDir: string) {
-	if (await Bun.file(path.join(agentDir, MARKER_FILE)).exists()) return [];
+	const marker = getForeignConfigReviewedPath(agentDir);
+	if (await Bun.file(marker).exists()) return [];
 	const found = await findInheritedConfig(tools, agentDir);
 	try {
-		const pending: unknown = await Bun.file(path.join(agentDir, `${MARKER_FILE}.pending`)).json();
+		const pending: unknown = await Bun.file(`${marker}.pending`).json();
 		if (!Array.isArray(pending)) throw new Error("Invalid pending configuration migration");
 		const keys = new Set(pending);
 		return found.flatMap(source => {
@@ -480,7 +489,7 @@ async function readForeignConfigReview(tools: readonly ForeignTool[], choices?: 
 		}));
 	if (!choices)
 		return { sources: describeSources(await pendingReview(tools, agentDir)), kept: 0, skipped: [] as string[] };
-	const marker = path.join(agentDir, MARKER_FILE);
+	const marker = getForeignConfigReviewedPath(agentDir);
 	return withFileLock(marker, async () => {
 		const found = await pendingReview(tools, agentDir);
 		const skipped: string[] = [];

@@ -1570,6 +1570,9 @@
 				},
 				"useless": {
 					"type": "boolean"
+				},
+				"noop": {
+					"type": "boolean"
 				}
 			},
 			"required": [
@@ -3139,6 +3142,10 @@
 				"errexit": {
 					"type": "boolean",
 					"description": "The command ended with `set -e` on; the next command starts with it off."
+				},
+				"exited": {
+					"type": "boolean",
+					"description": "The command ended through `exit` or `set -e`: the termination path, not a claim about what was left; a trailing `exit` sets it too."
 				},
 				"images": {
 					"type": "array",
@@ -6942,7 +6949,7 @@
 					"type": "object",
 					"properties": {},
 					"additionalProperties": {},
-					"description": "Submitted values by control `name`: a string, a number, or a string array."
+					"description": "Submitted values by control `name`: a string, a number, a string array, or a `<booldeck>` card's boolean (skipped cards omitted)."
 				}
 			},
 			"required": [
@@ -7040,6 +7047,9 @@
 					"type": "boolean"
 				},
 				"useless": {
+					"type": "boolean"
+				},
+				"noop": {
 					"type": "boolean"
 				},
 				"providerMetadata": {

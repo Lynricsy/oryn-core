@@ -360,7 +360,10 @@ export const frameDefs = {
 		{
 			type: "'extension_ui_response'",
 			id: "string",
-			data: doc(JSON_OBJECT, "Submitted values by control `name`: a string, a number, or a string array."),
+			data: doc(
+				JSON_OBJECT,
+				"Submitted values by control `name`: a string, a number, a string array, or a `<booldeck>` card's boolean (skipped cards omitted).",
+			),
 		},
 		"Answers a `form` request with the submitted form data.",
 	),
@@ -383,6 +386,7 @@ export const frameDefs = {
 			"details?": "unknown",
 			"isError?": "boolean",
 			"useless?": "boolean",
+			"noop?": "boolean",
 			"providerMetadata?": JSON_OBJECT,
 		},
 		"Tool output: content blocks plus optional details.",

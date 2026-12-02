@@ -27,6 +27,8 @@ const VIRTUAL_CAPABILITIES: TerminalCapabilities = {
 	truecolor: true,
 	emoji: CONSERVATIVE_EMOJI,
 	styledUnderlines: false,
+	italics: true,
+	glyphs: false,
 	colors: 16_777_216,
 	synchronizedOutput: false,
 	hyperlinks: true,

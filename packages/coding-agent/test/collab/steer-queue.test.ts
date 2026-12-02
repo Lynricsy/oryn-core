@@ -4,164 +4,52 @@
  * as `queueChipText` on the queued custom message; the session derives
  * `queuedMessageCount` from the agent-core queue for host and guest UI state.
  */
-import { afterEach, beforeEach, describe, expect, it } from "bun:test";
+import { afterEach, expect, it } from "bun:test";
 import { importRoomKey } from "@oh-my-pi/pi-coding-agent/collab/crypto";
-import { CollabHost } from "@oh-my-pi/pi-coding-agent/collab/host";
-import {
-	COLLAB_PROTO,
-	type CollabFrame,
-	parseCollabLink,
-	rewriteEnvelopePeer,
-	unpackEnvelope,
-} from "@oh-my-pi/pi-coding-agent/collab/protocol";
+import { COLLAB_PROTO, type CollabFrame, parseCollabLink } from "@oh-my-pi/pi-coding-agent/collab/protocol";
 import { CollabSocket } from "@oh-my-pi/pi-coding-agent/collab/relay-client";
-import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { RpcCollabController } from "@oh-my-pi/pi-coding-agent/modes/rpc/rpc-collab";
-import type { InteractiveModeContext } from "@oh-my-pi/pi-coding-agent/modes/types";
-import { installTestCollabHome, uninstallTestCollabHome } from "./helpers/in-memory-relay";
+import { cleanupCollab, hostFixture, onCleanup, startHost } from "../helpers/ucodingagen12";
+import { FakeWebSocket, installInMemoryRelay } from "./helpers/in-memory-relay";
+import { waitFor } from "./helpers/throttled-host";
 
-interface RelayData {
-	role: "host" | "guest";
-	peerId: number;
-}
+const RELAY_URL = "ws://localhost:8788";
 
-type RelaySocket = Bun.ServerWebSocket<RelayData>;
-
-/** Single-room relay mirroring the omp-collab-relay forwarding contract. */
-function startTestRelay(): { url: string; stop(): void; closeHost(): void } {
-	let host: RelaySocket | null = null;
-	const guests = new Map<number, RelaySocket>();
-	let nextPeerId = 1;
-	const server = Bun.serve({
-		port: 0,
-		fetch(req, srv): Response | undefined {
-			const role = new URL(req.url).searchParams.get("role") === "host" ? "host" : "guest";
-			const data: RelayData = { role, peerId: 0 };
-			if (srv.upgrade(req, { data })) return undefined;
-			return new Response("upgrade failed", { status: 400 });
-		},
-		websocket: {
-			open(ws: RelaySocket): void {
-				if (ws.data.role === "host") {
-					host = ws;
-					return;
-				}
-				ws.data.peerId = nextPeerId++;
-				guests.set(ws.data.peerId, ws);
-				host?.send(JSON.stringify({ t: "peer-joined", peer: ws.data.peerId }));
-			},
-			message(ws: RelaySocket, message: string | Buffer): void {
-				if (typeof message === "string") return;
-				const bytes = new Uint8Array(message);
-				if (ws.data.role === "host") {
-					const envelope = unpackEnvelope(bytes);
-					if (!envelope) return;
-					if (envelope.peerId === 0) {
-						for (const guest of guests.values()) guest.send(bytes);
-					} else {
-						guests.get(envelope.peerId)?.send(bytes);
-					}
-					return;
-				}
-				rewriteEnvelopePeer(bytes, ws.data.peerId);
-				host?.send(bytes);
-			},
-			close(ws: RelaySocket): void {
-				if (ws.data.role === "guest") {
-					guests.delete(ws.data.peerId);
-					host?.send(JSON.stringify({ t: "peer-left", peer: ws.data.peerId }));
-				}
-			},
-		},
-	});
-	return {
-		url: `ws://localhost:${server.port}`,
-		stop: () => server.stop(true),
-		closeHost: () => {
-			if (!host) throw new Error("Relay has no host connection");
-			host.close(4001, "room closed");
-		},
-	};
-}
+afterEach(cleanupCollab);
 
 interface CapturedPrompt {
 	details?: { from?: string };
-	options?: { streamingBehavior?: "steer"; queueChipText?: string };
+	options?: { streamingBehavior?: string; queueChipText?: string };
 }
 
-interface StreamingHostHarness {
-	ctx: InteractiveModeContext;
-	prompts: CapturedPrompt[];
-	nextPrompt(): Promise<CapturedPrompt>;
+function createRpcHost(output: (event: object) => void = () => {}): RpcCollabController {
+	const { ctx } = hostFixture();
+	const session = Object.assign(ctx.session, {
+		settings: ctx.settings,
+		sessionManager: ctx.sessionManager,
+		getContextUsage: () => ({ tokens: 250, contextWindow: 1000, percent: 25 }),
+	});
+	const controller = new RpcCollabController({
+		session,
+		output,
+		notify: () => {},
+		select: async () => undefined,
+		edit: async () => undefined,
+	});
+	onCleanup(() => controller.dispose());
+	return controller;
 }
 
-/** Context double for a host whose agent is mid-turn (isStreaming === true). */
-function makeStreamingHostContext(): StreamingHostHarness {
-	const prompts: CapturedPrompt[] = [];
-	const promptWaiters: ((prompt: CapturedPrompt) => void)[] = [];
-	const ctx = {
-		settings: Settings.isolated(),
-		sessionManager: {
-			getSessionId: () => "sess-1",
-			getCwd: () => "/tmp",
-			snapshotForReplication: () => ({
-				header: { type: "session", id: "sess-1", timestamp: new Date().toISOString(), cwd: "/tmp" },
-				entries: [],
-			}),
-			onEntryAppended: undefined,
-		},
-		session: {
-			isStreaming: true,
-			get queuedMessageCount(): number {
-				return prompts.filter(prompt => prompt.options?.queueChipText).length;
-			},
-			isAborting: false,
-			sessionName: "test",
-			model: undefined,
-			thinkingLevel: undefined,
-			subscribe: () => () => {},
-			emitNotice: () => {},
-			promptCustomMessage: (message: CapturedPrompt, options?: CapturedPrompt["options"]) => {
-				const captured: CapturedPrompt = { details: message.details, options };
-				prompts.push(captured);
-				for (const waiter of promptWaiters.splice(0)) waiter(captured);
-				return Promise.resolve();
-			},
-		},
-		eventBus: undefined,
-		statusLine: {
-			setCollabStatus: () => {},
-			facts: () => ({ context: { tokens: 0, window: 0, percent: null } }),
-		},
-		updatePendingMessagesDisplay: () => {},
-		showStatus: () => {},
-		collabHost: undefined,
-	} as unknown as InteractiveModeContext;
-	const nextPrompt = (): Promise<CapturedPrompt> => {
-		const { promise, resolve } = Promise.withResolvers<CapturedPrompt>();
-		promptWaiters.push(resolve);
-		return promise;
-	};
-	return { ctx, prompts, nextPrompt };
-}
-
-interface TestGuest {
-	socket: CollabSocket;
-	nextFrame(): Promise<CollabFrame>;
-}
-
-async function joinAsGuest(link: string, name: string): Promise<TestGuest> {
+async function joinAsGuest(link: string, name: string): Promise<{ socket: CollabSocket; nextFrame(): Promise<CollabFrame> }> {
 	const parsed = parseCollabLink(link);
 	if ("error" in parsed) throw new Error(parsed.error);
 	const writeToken = parsed.writeToken ? Buffer.from(parsed.writeToken).toString("base64url") : undefined;
 	const key = await importRoomKey(parsed.key);
 	const socket = new CollabSocket({ wsUrl: parsed.wsUrl, role: "guest", key });
+	onCleanup(() => socket.close());
 	const queue: CollabFrame[] = [];
 	const waiters: ((frame: CollabFrame) => void)[] = [];
 	socket.onFrame = frame => {
-		// The host follows every welcome with a `snapshot-chunk` train carrying
-		// the transcript. This harness ships zero entries, so the chunks are
-		// pure noise around the welcome/prompt-reply assertions.
 		if (frame.t === "snapshot-chunk") return;
 		const waiter = waiters.shift();
 		if (waiter) waiter(frame);
@@ -179,43 +67,12 @@ async function joinAsGuest(link: string, name: string): Promise<TestGuest> {
 	return { socket, nextFrame };
 }
 
-const cleanups: (() => void | Promise<void>)[] = [];
-
-beforeEach(() => {
-	installTestCollabHome();
-});
-
-afterEach(async () => {
-	for (const cleanup of cleanups.splice(0).reverse()) await cleanup();
-	uninstallTestCollabHome();
-});
-
-function createRpcHost(output: (event: object) => void = () => {}): RpcCollabController {
-	const { ctx } = makeStreamingHostContext();
-	const session = Object.assign(ctx.session, {
-		settings: ctx.settings,
-		sessionManager: ctx.sessionManager,
-		getContextUsage: () => ({ tokens: 250, contextWindow: 1000, percent: 25 }),
-	});
-	const controller = new RpcCollabController({
-		session,
-		output,
-		notify: () => {},
-		select: async () => undefined,
-		edit: async () => undefined,
-	});
-	cleanups.push(() => controller.dispose());
-	return controller;
-}
-
 it("welcomes a read-only guest to an RPC-hosted room with the host's context usage", async () => {
-	const relay = startTestRelay();
-	cleanups.push(relay.stop);
+	installInMemoryRelay();
 	const controller = createRpcHost();
-	const room = await controller.start(relay.url);
+	const room = await controller.start(RELAY_URL);
 	if (!room.viewLink) throw new Error("RPC host did not provide a view link");
 	const guest = await joinAsGuest(room.viewLink, "reader");
-	cleanups.push(() => guest.socket.close());
 	expect(await guest.nextFrame()).toMatchObject({
 		t: "welcome",
 		readOnly: true,
@@ -224,55 +81,61 @@ it("welcomes a read-only guest to an RPC-hosted room with the host's context usa
 });
 
 it("publishes the end of an RPC-hosted room and welcomes guests to its replacement", async () => {
-	const relay = startTestRelay();
-	cleanups.push(relay.stop);
+	installInMemoryRelay();
+	let hostWs: FakeWebSocket | null = null;
+	class CapturingWebSocket extends FakeWebSocket {
+		constructor(url: string) {
+			super(url);
+			if (this.role === "host") hostWs = this;
+		}
+	}
+	globalThis.WebSocket = CapturingWebSocket as unknown as typeof WebSocket;
+
 	const ended = Promise.withResolvers<object>();
 	let hosting = false;
 	const controller = createRpcHost(event => {
 		if (!hosting || !("type" in event) || event.type !== "collab_state") return;
 		ended.resolve(event);
 	});
-	const original = await controller.start(relay.url);
+	const original = await controller.start(RELAY_URL);
 	hosting = true;
-	relay.closeHost();
+	if (!hostWs) throw new Error("Relay has no host connection");
+	(hostWs as FakeWebSocket).closeFatal();
 	expect(await ended.promise).toMatchObject({ state: { role: null } });
 	expect(controller.state.role).toBeNull();
-	const replacement = await controller.start(relay.url);
+	const replacement = await controller.start(RELAY_URL);
 	if (!replacement.viewLink) throw new Error("Replacement room did not provide a view link");
 	expect(replacement.viewLink).not.toBe(original.viewLink);
 	const guest = await joinAsGuest(replacement.viewLink, "reader");
-	cleanups.push(() => guest.socket.close());
 	expect(await guest.nextFrame()).toMatchObject({ t: "welcome", readOnly: true });
 });
 
-describe("collab mid-turn guest prompts", () => {
-	it("registers the steer as a queued message and reports it to guests via state", async () => {
-		const relay = startTestRelay();
-		cleanups.push(relay.stop);
-		const harness = makeStreamingHostContext();
-		const host = new CollabHost(harness.ctx);
-		await host.start(relay.url);
-		cleanups.push(() => host.stop("test done"));
-
-		const guest = await joinAsGuest(host.link, "writer");
-		cleanups.push(() => guest.socket.close());
-		const welcome = await guest.nextFrame();
-		if (welcome.t !== "welcome") throw new Error(`expected welcome, got ${welcome.t}`);
-
-		const prompted = harness.nextPrompt();
-		guest.socket.send({ t: "prompt", text: "steer the host" });
-		const prompt = await prompted;
-
-		expect(prompt.details).toEqual({ from: "writer" });
-		expect(prompt.options).toEqual({ streamingBehavior: "steer", queueChipText: "steer the host" });
-
-		// The queued steer must reach guests through state.queuedMessageCount —
-		// that field drives the web composer's "queued ×N" badge.
-		let sawQueuedCount = false;
-		for (let i = 0; i < 10 && !sawQueuedCount; i++) {
-			const frame = await guest.nextFrame();
-			if (frame.t === "state" && frame.state.queuedMessageCount === 1) sawQueuedCount = true;
-		}
-		expect(sawQueuedCount).toBe(true);
+it("registers the steer as a queued message and reports it to guests via state", async () => {
+	installInMemoryRelay();
+	const { ctx } = hostFixture();
+	const prompts: CapturedPrompt[] = [];
+	// A host whose agent is mid-turn; queued steers count toward `queuedMessageCount`.
+	Object.defineProperties(ctx.session, {
+		isStreaming: { value: true },
+		queuedMessageCount: { get: () => prompts.filter(prompt => prompt.options?.queueChipText).length },
 	});
+	Object.assign(ctx, { updatePendingMessagesDisplay: () => {} });
+	ctx.session.promptCustomMessage = async (message, options) => {
+		prompts.push({ details: message.details as CapturedPrompt["details"], options });
+		return true;
+	};
+	const guest = (await startHost(ctx)).join("writer", true);
+	await waitFor(() => guest.frames.some(frame => frame.t === "welcome"), "never welcomed");
+
+	guest.socket.send({ t: "prompt", text: "steer the host" });
+	await waitFor(() => prompts.length > 0, "the host never prompted the session");
+	expect(prompts).toEqual([
+		{ details: { from: "writer" }, options: { streamingBehavior: "steer", queueChipText: "steer the host" } },
+	]);
+	// The queued steer must reach guests through state.queuedMessageCount — that
+	// field drives the web composer's "queued ×N" badge.
+	await waitFor(
+		() => guest.frames.some(frame => frame.t === "state" && frame.state.queuedMessageCount === 1),
+		"guests never saw the queued steer",
+	);
 });
