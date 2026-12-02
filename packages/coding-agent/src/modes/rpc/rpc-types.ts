@@ -38,6 +38,7 @@ import type { GoalStatus } from "../../tools/details/goal";
 import type { FormBlock, FormSpan } from "../../tools/html-form/parse";
 import type { CopyTarget } from "../view-model/overlays/copy-targets";
 import type { LoopLimitRuntime } from "../view-model/status-line/loop";
+import type { ManagedSkillProvenance } from "../../autolearn/managed-skills";
 import type { ProviderDiscoveryState } from "../../config/model-provider-discovery";
 import type { BashResult } from "../../exec/bash-executor";
 import type {
@@ -50,6 +51,7 @@ import type { MemoryListEditResult } from "../../memories";
 import type { MemoryOverview } from "../../memories/workbench";
 import type { MemoryBackendId } from "../../memory-backend/types";
 import type { AgentSessionEvent, SessionStats } from "../../session/agent-session";
+import type { ScheduledPrompt } from "../../session/scheduled-prompts";
 import type {
 	AsyncJobSnapshotItem,
 	ContextUsageBreakdown,
@@ -370,7 +372,7 @@ export type RpcCommand =
 	| { id?: string; type: "get_workspace_presets"; cwd: string }
 	| { id?: string; type: "get_gitlab_diff_slice"; url: string }
 	| { id?: string; type: "get_settings"; paths?: string[] }
-	| { id?: string; type: "set_setting"; path: string; value: unknown }
+	| { id?: string; type: "set_setting"; path: string; value: unknown; scope?: "global" | "runtime" }
 
 	// Providers
 	| { id?: string; type: "get_providers"; forceRefresh?: boolean }
@@ -740,7 +742,11 @@ export type RpcCommand =
 	| { id?: string; type: "composer_prediction_request" }
 	| { id?: string; type: "composer_prediction_feedback"; action: RpcComposerPredictionFeedback; rank?: number }
 	// Cancel a manual compaction (a background handoff included) and keep the live turn
-	| { id?: string; type: "abort_compaction" };
+	| { id?: string; type: "abort_compaction" }
+	// Session-scoped scheduled prompts (/schedule)
+	| { id?: string; type: "get_scheduled_prompts" }
+	| { id?: string; type: "schedule_prompt"; text: string; when?: string; dueAt?: number }
+	| { id?: string; type: "cancel_scheduled_prompt"; promptId?: number; all?: boolean };
 
 // ============================================================================
 // RPC State
@@ -812,6 +818,10 @@ export interface RpcSessionState {
 	}>;
 	/** Current context window usage. */
 	contextUsage?: ContextUsage;
+	/** Number of compactions performed along the active branch. */
+	compactionCount?: number;
+	/** Pending session-scoped scheduled prompts (`/schedule`), soonest first. */
+	scheduledPrompts?: readonly ScheduledPrompt[];
 	/** Whether plan mode is currently enabled. */
 	planModeEnabled: boolean;
 	/** Whether a prewalk model switch is armed and waiting for the first edit/write. */
@@ -1432,6 +1442,12 @@ export interface RpcProviderInfo {
 	disabled: boolean;
 	/** Base URL override, when configured. */
 	baseUrl?: string;
+	/** Brand logo id from catalog auth policy, when distinct from or matching provider id. */
+	logo?: string;
+	/** Optional vendor login grouping metadata for login pickers. */
+	loginGroup?: { title: string; label: string; order: number };
+	/** Credential storage key when shared across login variants. */
+	storeCredentialsAs?: string;
 	/** Number of models currently available from this provider. */
 	modelCount: number;
 }
@@ -1622,6 +1638,8 @@ export interface RpcSkillInfo {
 	managed: boolean;
 	/** Managed skills only: last write to SKILL.md, ms since epoch. */
 	modifiedAt?: number;
+	/** Managed skills only: provenance recorded by autolearn or manage_skill. */
+	provenance?: ManagedSkillProvenance;
 	/** Hidden skills remain manually invocable but are omitted from model discovery. */
 	hidden: boolean;
 }
@@ -3109,6 +3127,9 @@ export type RpcResponse =
 					name: string;
 					available: boolean;
 					authenticated: boolean;
+					loginGroup?: { title: string; label: string; order: number };
+					storeCredentialsAs?: string;
+					logo?: string;
 				}>;
 			};
 	  }
@@ -3116,13 +3137,6 @@ export type RpcResponse =
 			id?: string;
 			type: "response";
 			command: "login";
-			success: true;
-			data: { providerId: string };
-	  }
-	| {
-			id?: string;
-			type: "response";
-			command: "logout";
 			success: true;
 			data: { providerId: string };
 	  }
@@ -3884,6 +3898,27 @@ export type RpcResponse =
 	| { id?: string; type: "response"; command: "composer_prediction_request"; success: true }
 	| { id?: string; type: "response"; command: "composer_prediction_feedback"; success: true }
 	| { id?: string; type: "response"; command: "abort_compaction"; success: true; data: { aborted: boolean } }
+	| {
+			id?: string;
+			type: "response";
+			command: "get_scheduled_prompts";
+			success: true;
+			data: { prompts: readonly ScheduledPrompt[] };
+	  }
+	| {
+			id?: string;
+			type: "response";
+			command: "schedule_prompt";
+			success: true;
+			data: { prompt: ScheduledPrompt };
+	  }
+	| {
+			id?: string;
+			type: "response";
+			command: "cancel_scheduled_prompt";
+			success: true;
+			data: { cancelled: number };
+	  }
 
 	// Error response (any command can fail); `code` is an optional machine-readable reason.
 	| {
@@ -4036,6 +4071,20 @@ export interface RpcFormSection {
 	blocks: RpcFormBlock[];
 }
 
+/** One yes/no card in a `<booldeck>` swipe-deck form. */
+export interface RpcSwipeCard {
+	name: string;
+	blocks: RpcFormBlock[];
+	yes: string;
+	no: string;
+}
+
+/** Unsolicited push emitted when session-scoped scheduled prompts change. */
+export interface RpcScheduledPromptsUpdateFrame {
+	type: "scheduled_prompts_update";
+	prompts: readonly ScheduledPrompt[];
+}
+
 export type RpcNativeCustomRow =
 	| { kind: "text"; text: string }
 	| { kind: "button"; id: string; text: string; disabled: boolean };
@@ -4121,10 +4170,19 @@ export type RpcExtensionUIRequest =
 			id: string;
 			method: "form";
 			sections: RpcFormSection[];
+			cards?: RpcSwipeCard[];
+			declinable?: boolean;
 			timeout?: number;
 	  }
 	/** The whole HTML form of one `ui.formDialog` call (the `ask` tool or an extension); no opt-in is required. */
-	| { type: "extension_ui_request"; id: string; method: "form"; html: string; timeout?: number }
+	| {
+			type: "extension_ui_request";
+			id: string;
+			method: "form";
+			html: string;
+			declinable?: boolean;
+			timeout?: number;
+	  }
 	| { type: "extension_ui_request"; id: string; method: "cancel"; targetId: string }
 	| { type: "extension_ui_request"; id: string; method: "setWorkingMessage"; message?: string }
 	| { type: "extension_ui_request"; id: string; method: "setPanel"; position: "header" | "footer"; lines?: string[] }
@@ -4306,6 +4364,12 @@ export type RpcExtensionUIResponse =
 			id: string;
 			cancelled: true;
 			timedOut?: boolean;
+	  }
+	/** Explicit decline for a declinable `form` dialog (e.g. MCP form elicitation). */
+	| {
+			type: "extension_ui_response";
+			id: string;
+			declined: true;
 	  }
 	/** Answers to a `form` request by control name: a string, or a string array for a multi-choice field. */
 	| { type: "extension_ui_response"; id: string; formData: Record<string, unknown> }

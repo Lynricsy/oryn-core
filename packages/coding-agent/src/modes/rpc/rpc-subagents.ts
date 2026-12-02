@@ -1,9 +1,11 @@
 import * as fs from "node:fs/promises";
 import { isEnoent, logger } from "@oh-my-pi/pi-utils";
 import { type AgentRef, AgentRegistry, MAIN_AGENT_ID } from "../../registry/agent-registry";
+import type { AgentMessage } from "@oh-my-pi/pi-agent-core";
 import type { AgentSessionHandle } from "../../session/agent-session-handle";
-import type { FileEntry, SessionMessageEntry } from "../../session/session-entries";
+import type { FileEntry } from "../../session/session-entries";
 import { parseSessionEntries } from "../../session/session-loader";
+import { customMessageEntryMessage } from "../../session/transcript/transcript-entry";
 import { type AgentProgress } from "../../task/task-details";
 import {
 	type SubagentEventPayload,
@@ -45,8 +47,12 @@ const MAX_RETAINED_TERMINAL_SUBAGENTS = 256;
 const TERMINAL_SNAPSHOT_STATUSES: Record<string, true> = { completed: true, failed: true };
 const RESUMABLE_REF_STATUSES: Record<string, true> = { parked: true, aborted: true };
 
-function isSessionMessageEntry(entry: FileEntry): entry is SessionMessageEntry {
-	return entry.type === "message";
+function projectTranscriptEntry(entry: FileEntry): AgentMessage | undefined {
+	if (entry.type === "message") return entry.message;
+	if (entry.type === "custom_message" && entry.display !== false) {
+		return customMessageEntryMessage(entry);
+	}
+	return undefined;
 }
 
 function statusFromLifecycle(status: SubagentLifecyclePayload["status"]): AgentProgress["status"] {
@@ -109,13 +115,19 @@ export async function readRpcSubagentTranscript(sessionFile: string, fromByte = 
 	const entries = completeText.length > 0 ? parseSessionEntries(completeText) : [];
 	const nextByte = startByte + Buffer.byteLength(completeText, "utf8");
 
+	const messages: AgentMessage[] = [];
+	for (const entry of entries) {
+		const message = projectTranscriptEntry(entry);
+		if (message) messages.push(message);
+	}
+
 	return {
 		sessionFile,
 		fromByte: startByte,
 		nextByte,
 		reset,
 		entries,
-		messages: entries.filter(isSessionMessageEntry).map(entry => entry.message),
+		messages,
 	};
 }
 

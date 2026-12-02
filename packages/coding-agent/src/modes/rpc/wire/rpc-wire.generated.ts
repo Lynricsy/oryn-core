@@ -16,8 +16,11 @@ export interface ThinkingContent {
 	thinking: string;
 	thinkingSignature?: string;
 	itemId?: string;
+	summary?: boolean;
 	/** Prose the model addressed to the user, returned by the provider as thinking; present it as answer text. */
 	narration?: boolean;
+	/** Wall-clock duration of this thinking block in milliseconds. */
+	duration?: number;
 }
 
 export interface RedactedThinkingContent {

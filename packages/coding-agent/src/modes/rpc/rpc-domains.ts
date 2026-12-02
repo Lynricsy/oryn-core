@@ -6,7 +6,7 @@
  */
 import * as fs from "node:fs/promises";
 import { getMCPConfigPath, logger } from "@oh-my-pi/pi-utils";
-import { MANAGED_SKILLS_PROVIDER_ID } from "../../autolearn/managed-skills";
+import { listManagedSkills, MANAGED_SKILLS_PROVIDER_ID } from "../../autolearn/managed-skills";
 import { type Hook, hookCapability } from "../../capability/hook";
 import { templateUsesInlineArgPlaceholders } from "../../config/prompt-templates";
 import { cfgDisabledExtensions } from "../../extensibility/settings";
@@ -72,6 +72,12 @@ export async function buildRpcSkillsResult(session: AgentSession): Promise<RpcSk
 		includeSkills: [],
 		disabledExtensions: [],
 	});
+	const managedEntries = await listManagedSkills().catch(() => []);
+	const provenanceByName = new Map(
+		managedEntries
+			.filter(entry => entry.provenance !== undefined)
+			.map(entry => [entry.name, entry.provenance] as const),
+	);
 	const skills = await Promise.all(
 		discovered.skills.map(async skill => {
 			const managed = skill._source?.provider === MANAGED_SKILLS_PROVIDER_ID;
@@ -82,6 +88,7 @@ export async function buildRpcSkillsResult(session: AgentSession): Promise<RpcSk
 						() => undefined,
 					)
 				: undefined;
+			const provenance = managed ? provenanceByName.get(skill.name) : undefined;
 			return {
 				name: skill.name,
 				description: skill.description,
@@ -94,6 +101,7 @@ export async function buildRpcSkillsResult(session: AgentSession): Promise<RpcSk
 				managed,
 				hidden: skill.hide === true,
 				...(modifiedAt === undefined ? {} : { modifiedAt }),
+				...(provenance === undefined ? {} : { provenance }),
 			};
 		}),
 	);

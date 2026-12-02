@@ -18,6 +18,7 @@ import { type Api, type ImageContent, type Model, PASTE_CODE_LOGIN_PROVIDERS } f
 import { LoginCancelledError } from "@oh-my-pi/pi-ai/error";
 import { getOAuthProviders, isLoginListed } from "@oh-my-pi/pi-ai/oauth";
 import { toolWireSchema } from "@oh-my-pi/pi-ai/utils/schema";
+import { providerLogo } from "@oh-my-pi/pi-catalog/compat/auth";
 import { routedModelsAreEqual } from "@oh-my-pi/pi-catalog/models";
 import { $env, isRecord, logger, Snowflake, setProjectDir, toError } from "@oh-my-pi/pi-utils";
 import { clearPluginRootsAndCaches, resolveActiveProjectRegistryPath } from "../../discovery/helpers";
@@ -33,6 +34,7 @@ import {
 	type ExtensionAskDialogSubmitResult,
 	type ExtensionCustomOptions,
 	type ExtensionFormDialogResult,
+	type ExtensionFormDismissal,
 	type ExtensionUIContext,
 	type ExtensionUIDialogOptions,
 	type ExtensionUISelectItem,
@@ -52,6 +54,7 @@ import {
 import { memoryBeforeCwdMove, rebindMemoryBackendForCwd } from "../../hindsight/backend";
 import { cfgPlanDefaultOnStartup, cfgPlanEnabled } from "../../plan-mode/settings";
 import { chatConfig, isChatSession } from "../../session/chat-session";
+import { resolveScheduleWhen } from "../../session/scheduled-prompts";
 import { cfgChatSettings } from "../../session/chat-settings";
 import { cfgSttLanguage } from "../../stt/settings";
 import { cfgSpeechVoice } from "../../tts/settings";
@@ -260,6 +263,7 @@ import type {
 	RpcExtensionUIResponse,
 	RpcFormBlock,
 	RpcFormSection,
+	RpcSwipeCard,
 	RpcExtensionUISelectOptionDetail,
 	RpcHostToolCallRequest,
 	RpcHostToolCancelRequest,
@@ -1545,13 +1549,26 @@ export async function requestRpcAskDialog(
 }
 
 /** A form's blocks for the wire: hosts get a picture's alt text, never its markup or data. */
+function rpcFormBlocks(blocks: HtmlForm["sections"][number]["blocks"]): RpcFormBlock[] {
+	return blocks.flatMap((block): RpcFormBlock[] => {
+		if (block.kind !== "image" && block.kind !== "svg") return [block];
+		return block.alt ? [{ kind: "text", spans: [{ text: block.alt }], heading: false }] : [];
+	});
+}
+
 function rpcFormSections(form: HtmlForm): RpcFormSection[] {
 	return form.sections.map(section => ({
 		title: section.title,
-		blocks: section.blocks.flatMap((block): RpcFormBlock[] => {
-			if (block.kind !== "image" && block.kind !== "svg") return [block];
-			return block.alt ? [{ kind: "text", spans: [{ text: block.alt }], heading: false }] : [];
-		}),
+		blocks: rpcFormBlocks(section.blocks),
+	}));
+}
+
+function rpcFormCards(form: HtmlForm): RpcSwipeCard[] {
+	return form.cards.map(card => ({
+		name: card.name,
+		blocks: rpcFormBlocks(card.blocks),
+		yes: card.yes,
+		no: card.no,
 	}));
 }
 
@@ -1697,6 +1714,31 @@ function parseFormDialogResponse(
  * Sends an `ask` tool's HTML form as one RPC `form` dialog; a timeout submits the form's defaults.
  * Fails without sending when the frame exceeds `maxFrameBytes`, the largest frame the negotiated protocol delivers intact.
  */
+function buildFormUiRequest(
+	form: HtmlForm,
+	html: string,
+	structured: boolean,
+	declinable: boolean,
+	timeout?: number,
+): Record<string, unknown> {
+	if (structured) {
+		const cards = rpcFormCards(form);
+		return {
+			method: "form",
+			sections: rpcFormSections(form),
+			...(cards.length > 0 ? { cards } : {}),
+			...(declinable ? { declinable: true } : {}),
+			timeout,
+		};
+	}
+	return {
+		method: "form",
+		html,
+		...(declinable ? { declinable: true } : {}),
+		timeout,
+	};
+}
+
 export async function requestRpcFormDialog(
 	pendingRequests: Map<string, PendingExtensionRequest>,
 	output: RpcOutput,
@@ -1707,9 +1749,7 @@ export async function requestRpcFormDialog(
 ): Promise<ExtensionFormDialogResult | undefined> {
 	// Protocol v1 shrinks an oversized frame and cuts the HTML, so the host could not answer the controls past the cut.
 	const form = parseHtmlForm(html);
-	const request = structured
-		? { method: "form", sections: rpcFormSections(form), timeout: dialogOptions?.timeout }
-		: { method: "form", html, timeout: dialogOptions?.timeout };
+	const request = buildFormUiRequest(form, html, structured, false, dialogOptions?.timeout);
 	// A throwaway id measures the frame: Snowflake ids are always 16 characters, so it encodes to the real id's length.
 	const bytes = encodedBytes({ type: "extension_ui_request", id: Snowflake.next(), ...request });
 	if (bytes > maxFrameBytes) {
@@ -1730,6 +1770,40 @@ export async function requestRpcFormDialog(
 		parseFormDialogResponse(response, form, opts),
 	);
 	return timedOut ? { data: defaultFormData(form), timedOut: true } : result;
+}
+
+/**
+ * Declinable form dialog (e.g. MCP form elicitation) distinguishing explicit Decline from Cancel/dismiss.
+ */
+export async function requestRpcDeclinableFormDialog(
+	pendingRequests: Map<string, PendingExtensionRequest>,
+	output: RpcOutput,
+	maxFrameBytes: number,
+	html: string,
+	dialogOptions?: ExtensionUIDialogOptions,
+	structured = false,
+): Promise<ExtensionFormDialogResult | ExtensionFormDismissal> {
+	const form = parseHtmlForm(html);
+	const request = buildFormUiRequest(form, html, structured, true, dialogOptions?.timeout);
+	const bytes = encodedBytes({ type: "extension_ui_request", id: Snowflake.next(), ...request });
+	if (bytes > maxFrameBytes) {
+		throw new Error(
+			`Form is too large for the RPC host (${bytes} bytes, limit ${maxFrameBytes}); use fewer or smaller images, or split the form`,
+		);
+	}
+	const result = await requestRpcDialog<ExtensionFormDialogResult | ExtensionFormDismissal>(
+		pendingRequests,
+		output,
+		dialogOptions,
+		"cancel",
+		request,
+		response => {
+			if ("declined" in response && response.declined) return "decline";
+			const parsed = parseFormDialogResponse(response, form, dialogOptions ?? {});
+			return parsed ?? "cancel";
+		},
+	);
+	return result;
 }
 
 export function requestRpcEditor(
@@ -2270,6 +2344,18 @@ export async function runRpcMode(session: AgentSession, options: RpcModeOptions 
 				);
 		}
 
+		get declinableFormDialog(): ExtensionUIContext["declinableFormDialog"] {
+			return (html, dialogOptions) =>
+				requestRpcDeclinableFormDialog(
+					this.pendingRequests,
+					this.output,
+					frameEncoder.maxIntactFrameBytes,
+					html,
+					dialogOptions,
+					this.formDialogEnabled,
+				);
+		}
+
 		select(
 			title: string,
 			options: ExtensionUISelectItem[],
@@ -2549,8 +2635,18 @@ export async function runRpcMode(session: AgentSession, options: RpcModeOptions 
 	);
 
 	/** Dispose the session, drain protocol output, then end the process. */
+	const unsubscribeScheduledPrompts = session.scheduledPrompts.subscribe(() => {
+		output({
+			type: "scheduled_prompts_update",
+			prompts: [...session.scheduledPrompts.prompts],
+		});
+	});
+	session.scheduledPrompts.start();
+
 	const disposeAndExit = async (exitCode = 0): Promise<never> => {
 		try {
+			unsubscribeScheduledPrompts();
+			session.scheduledPrompts.stop();
 			// The process ends regardless; report an unsaved side answer instead of skipping dispose.
 			await btw.close().catch(btwError => {
 				const message = toError(btwError).message;
@@ -2827,6 +2923,7 @@ export async function runRpcMode(session: AgentSession, options: RpcModeOptions 
 	};
 
 	const inputGate = new RpcUserInputGate();
+	const rpcRuntimeOverriddenPaths = new Set<string>();
 	// A pre-clear hook or queued admission can finish *during* reset (e.g. while session_clear
 	// extensions run). Wait for its outcome before admitting that frame or discarding it.
 	let clearingContext: Promise<void> | undefined;
@@ -3217,6 +3314,12 @@ export async function runRpcMode(session: AgentSession, options: RpcModeOptions 
 				}
 				if (!result.data.cancelled) {
 					inputGate.commitSessionChange(command);
+					if (rpcRuntimeOverriddenPaths.size > 0 && command.type !== "branch" && command.type !== "fork") {
+						for (const settingPath of rpcRuntimeOverriddenPaths) {
+							lookupSetting(settingPath)?.clearOverride(session.settings);
+						}
+						rpcRuntimeOverriddenPaths.clear();
+					}
 					// `branch` leaves a live run streaming to its normal yield; new/switch detach it.
 					if (command.type !== "branch" && command.type !== "fork") promptResults.abortOpen();
 					// The detached run publishes no agent_end to settle on.
@@ -3393,6 +3496,8 @@ export async function runRpcMode(session: AgentSession, options: RpcModeOptions 
 						examples: tool.examples,
 					})),
 					contextUsage: session.getContextUsage(),
+					compactionCount: session.sessionManager.getCompactionCount(),
+					scheduledPrompts: [...session.scheduledPrompts.prompts],
 					planModeEnabled: session.getPlanModeState()?.enabled ?? false,
 					prewalkArmed: session.getPrewalkState() !== undefined,
 					agentsPaused: agentPauseGate.paused,
@@ -4856,14 +4961,20 @@ export async function runRpcMode(session: AgentSession, options: RpcModeOptions 
 				await session.modelRegistry.authStorage.credentials.reload();
 				const providers = getOAuthProviders()
 					.filter(provider => isLoginListed(provider, session.modelRegistry.authStorage.credentials))
-					.map(provider => ({
-						id: provider.id,
-						name: provider.name,
-						available: provider.available,
-						authenticated:
-							session.modelRegistry.authStorage.keys.source(provider.storeCredentialsAs ?? provider.id) !==
-							undefined,
-					}));
+					.map(provider => {
+						const logo = providerLogo(provider.id);
+						return {
+							id: provider.id,
+							name: provider.name,
+							available: provider.available,
+							authenticated:
+								session.modelRegistry.authStorage.keys.source(provider.storeCredentialsAs ?? provider.id) !==
+								undefined,
+							...(provider.loginGroup ? { loginGroup: provider.loginGroup } : {}),
+							...(provider.storeCredentialsAs ? { storeCredentialsAs: provider.storeCredentialsAs } : {}),
+							...(logo ? { logo } : {}),
+						};
+					});
 				return success(id, "get_login_providers", { providers });
 			}
 
@@ -5007,8 +5118,7 @@ export async function runRpcMode(session: AgentSession, options: RpcModeOptions 
 				// rate limit) must not report the save as failed: the host would retry
 				// and store the same key a second time.
 				try {
-					await session.modelRegistry.refreshProvider(storeAs, "online");
-					await session.refreshScopedModels();
+					await session.refreshAfterLogin(command.providerId);
 				} catch (err: unknown) {
 					logger.warn("set_api_key: model refresh after storing the key failed", {
 						provider: storeAs,
@@ -5205,13 +5315,25 @@ export async function runRpcMode(session: AgentSession, options: RpcModeOptions 
 			case "set_setting": {
 				const setting = lookupSetting(command.path);
 				if (!setting) return error(id, "set_setting", `Unknown setting path: ${command.path}`);
+				const runtimeOnly = command.scope === "runtime";
 				try {
-					if (command.value === undefined) setting.unset(session.settings);
-					else {
-						validateRpcSettingValue(command.path, command.value);
-						setting.set(session.settings, command.value as never);
+					if (runtimeOnly) {
+						if (command.value === undefined) {
+							setting.clearOverride(session.settings);
+							rpcRuntimeOverriddenPaths.delete(command.path);
+						} else {
+							validateRpcSettingValue(command.path, command.value);
+							setting.override(session.settings, command.value as never);
+							rpcRuntimeOverriddenPaths.add(command.path);
+						}
+					} else {
+						if (command.value === undefined) setting.unset(session.settings);
+						else {
+							validateRpcSettingValue(command.path, command.value);
+							setting.set(session.settings, command.value as never);
+						}
+						await session.settings.flush();
 					}
-					await session.settings.flush();
 					const effectiveValue = setting.get(session.settings);
 					const advisorEnabled = command.path === "advisor.enabled" ? session.isAdvisorEnabled() : undefined;
 					const advisorActive = command.path === "advisor.enabled" ? session.isAdvisorActive() : undefined;
@@ -5219,6 +5341,7 @@ export async function runRpcMode(session: AgentSession, options: RpcModeOptions 
 						type: "config_update",
 						model: session.model,
 						thinkingLevel: session.thinkingLevel,
+						...(runtimeOnly ? { scope: "runtime" as const } : {}),
 					});
 					return success(id, "set_setting", {
 						path: command.path,
@@ -5880,6 +6003,51 @@ export async function runRpcMode(session: AgentSession, options: RpcModeOptions 
 					}
 				}
 				return success(id, "predict_word_feedback");
+			}
+
+			case "get_scheduled_prompts": {
+				return success(id, "get_scheduled_prompts", {
+					prompts: [...session.scheduledPrompts.prompts],
+				});
+			}
+
+			case "schedule_prompt": {
+				const text = typeof command.text === "string" ? command.text.trim() : "";
+				if (!text) return error(id, "schedule_prompt", "Prompt text must not be empty");
+				let dueAt: number;
+				if (typeof command.when === "string" && command.when.trim()) {
+					const resolved = await resolveScheduleWhen(command.when, Date.now(), () =>
+						session.resolveRateLimitResetAt(),
+					);
+					if ("kind" in resolved) return error(id, "schedule_prompt", resolved.message, resolved.kind);
+					dueAt = resolved.dueAt;
+				} else if (
+					typeof command.dueAt === "number" &&
+					Number.isFinite(command.dueAt) &&
+					command.dueAt > Date.now()
+				) {
+					dueAt = command.dueAt;
+				} else {
+					return error(
+						id,
+						"schedule_prompt",
+						"Specify either a valid `when` expression or a future `dueAt` timestamp",
+					);
+				}
+				const prompt = session.scheduledPrompts.add(text, dueAt);
+				return success(id, "schedule_prompt", { prompt });
+			}
+
+			case "cancel_scheduled_prompt": {
+				if (command.all === true) {
+					const cancelled = session.scheduledPrompts.cancelAll();
+					return success(id, "cancel_scheduled_prompt", { cancelled });
+				}
+				if (typeof command.promptId !== "number" || !Number.isInteger(command.promptId)) {
+					return error(id, "cancel_scheduled_prompt", "Specify `promptId` (integer) or `all: true`");
+				}
+				const cancelled = session.scheduledPrompts.cancel(command.promptId) ? 1 : 0;
+				return success(id, "cancel_scheduled_prompt", { cancelled });
 			}
 
 			default: {

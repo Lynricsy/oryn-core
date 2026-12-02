@@ -222,8 +222,11 @@ class ThinkingContent(TypedDict):
     thinking: str
     thinkingSignature: NotRequired[str]
     itemId: NotRequired[str]
+    summary: NotRequired[bool]
     narration: NotRequired[bool]
     """Prose the model addressed to the user, returned by the provider as thinking; present it as answer text."""
+    duration: NotRequired[float]
+    """Wall-clock duration of this thinking block in milliseconds."""
 
 
 class RedactedThinkingContent(TypedDict):

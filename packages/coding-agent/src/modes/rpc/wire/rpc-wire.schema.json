@@ -1067,9 +1067,16 @@
 				"itemId": {
 					"type": "string"
 				},
+				"summary": {
+					"type": "boolean"
+				},
 				"narration": {
 					"type": "boolean",
 					"description": "Prose the model addressed to the user, returned by the provider as thinking; present it as answer text."
+				},
+				"duration": {
+					"type": "number",
+					"description": "Wall-clock duration of this thinking block in milliseconds."
 				}
 			},
 			"required": [
