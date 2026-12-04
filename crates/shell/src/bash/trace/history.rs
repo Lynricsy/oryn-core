@@ -6,12 +6,20 @@ use std::collections::{HashMap, VecDeque};
 use bstr::BString;
 use serde::{Deserialize, Serialize};
 
+// Oryn: image control strings are not visible output (see `ORYN.md`).
+mod oryn_graphics;
+use oryn_graphics::{GraphicsFilter, may_hold_graphics};
+
 use super::{ARG_ITEMS, cut};
 use crate::bash::{
 	event::{AssignScope, Construct, Event, EventData, RedirInfo, ResolvedKind},
 	ids::{CmdTag, Vpid},
 	text,
 };
+
+/// Oryn: the writer of an output call, `(t_ns, tag, segment)`.
+type OutputWriter = (u64, Option<CmdTag>, Option<u32>);
+
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 struct OutputOrigin {
 	segment: Option<u32>,
@@ -309,6 +317,9 @@ pub(super) struct Journal {
 	producers:      HashMap<CmdTag, (u32, u32)>,
 	producer_order: VecDeque<CmdTag>,
 	pending_text:   HashMap<i32, PendingText>,
+	/// Oryn: per visible stream, image control string state that outlives a
+	/// write.
+	graphics:       HashMap<i32, GraphicsFilter<OutputWriter>>,
 }
 
 impl Journal {
@@ -348,7 +359,38 @@ impl Journal {
 		}
 	}
 
+	/// Visible output written to `fd`, minus terminal image control strings.
 	pub fn output(
+		&mut self,
+		seq: u64,
+		t_ns: u64,
+		tag: Option<CmdTag>,
+		fd: i32,
+		bytes: &[u8],
+		segment: Option<u32>,
+	) {
+		let mut filter = match self.graphics.remove(&fd) {
+			Some(filter) => filter,
+			None if !may_hold_graphics(bytes) => {
+				return self.visible_output(seq, t_ns, tag, fd, bytes, segment);
+			},
+			None => GraphicsFilter::default(),
+		};
+		filter.feed(bytes, (t_ns, tag, segment), |(t_ns, tag, segment), visible| {
+			self.visible_output(seq, t_ns, tag, fd, visible, segment);
+		});
+		if !filter.is_idle() {
+			if self.graphics.len() == HISTORY_EVENTS
+				&& let Some(old) = self.graphics.keys().next().copied()
+			{
+				self.graphics.remove(&old);
+				self.truncated = true;
+			}
+			self.graphics.insert(fd, filter);
+		}
+	}
+
+	fn visible_output(
 		&mut self,
 		seq: u64,
 		t_ns: u64,
@@ -436,13 +478,22 @@ impl Journal {
 		}
 	}
 
-	/// Only a real final-stream EOF releases an incomplete final scalar.
+	/// Only a real final-stream EOF releases an incomplete final scalar (and
+	/// an image introducer cut by the last write, which was plain text).
 	pub fn finish_output(&mut self, seq: u64, t_ns: u64, fd: i32) -> bool {
+		let changed = if let Some(((held_t_ns, tag, segment), held)) =
+			self.graphics.remove(&fd).and_then(GraphicsFilter::finish)
+		{
+			self.visible_output(seq, held_t_ns, tag, fd, &held, segment);
+			true
+		} else {
+			false
+		};
 		let Some(pending) = self.pending_text.remove(&fd) else {
-			return false;
+			return changed;
 		};
 		if pending.len == 0 {
-			return false;
+			return changed;
 		}
 		self.output_pending(seq, t_ns, fd, &pending, pending.len, "\u{fffd}".as_bytes());
 		true
