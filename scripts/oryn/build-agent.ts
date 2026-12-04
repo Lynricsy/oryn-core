@@ -8,7 +8,7 @@
  *      走上游的本地 cargo 路径（`packages/natives/scripts/build-bindings.ts`，cargo profile 默认 `ci`），
  *      x64 插件由上游构建脚本固定为 x86-64-v2（Core 19.4 起每个平台只有一个 `pi_natives.<平台>.node`）；
  *      只能在目标架构的机器上构建（CI 用 x64 与 arm64 两种 runner）；
- *   2. 生成 stats 前端归档与导出查看器（与上游 release 构建一致）；
+ *   2. 生成 stats 前端归档与导出 HTML 的 viewer（viewer 内嵌进二进制，见下方说明）；
  *   3. 调用 `packages/coding-agent/scripts/compile-binary.ts` 的 `compileCodingAgent` 编译单文件二进制；
  *   4. 无论成功与否都还原临时生成物，使仓库保持干净。
  *
@@ -21,6 +21,7 @@ import * as fs from "node:fs/promises";
 import * as path from "node:path";
 import { compileCodingAgent } from "../../packages/coding-agent/scripts/compile-binary";
 import { resolveLocalHostAddon } from "../host-detect";
+import { buildExportViewer } from "../../packages/collab-web/scripts/build-export-viewer";
 
 const repoRoot = path.join(import.meta.dir, "..", "..");
 const codingAgentDir = path.join(repoRoot, "packages", "coding-agent");
@@ -100,7 +101,10 @@ await fs.mkdir(path.dirname(out), { recursive: true });
 await buildNativeAddon(target);
 try {
 	await runCommand([process.execPath, "run", "gen:stats"]);
-	await runCommand([process.execPath, "--cwd=packages/collab-web", "run", "gen:export-viewer"]);
+	// 导出 HTML 的 viewer 必须内嵌：上游发布会把它上传到 build.stencil.so/web/omp/<版本>/，二进制只引用 URL；
+	// Oryn 不上传，且本仓库生成的哈希与上游不同，不内嵌的话导出的 HTML 打开即报「Could not load the session viewer」。
+	const viewer = await buildExportViewer();
+	const exportViewer = await Bun.file(path.join(codingAgentDir, "export-assets", viewer.file)).text();
 	await compileCodingAgent({
 		repoRoot,
 		entrypoint: path.join(codingAgentDir, "src", "cli.ts"),
@@ -108,6 +112,7 @@ try {
 		native: { platform, arch },
 		...(target.target ? { target: target.target } : {}),
 		minifyIdentifiers: true,
+		exportViewer,
 	});
 } finally {
 	await runCommand([process.execPath, "run", "gen:stats:reset"]);
