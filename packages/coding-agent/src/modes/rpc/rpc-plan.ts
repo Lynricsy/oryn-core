@@ -24,7 +24,6 @@ import * as path from "node:path";
 import { AgentBusyError } from "@oh-my-pi/pi-agent-core";
 import { isEnoent, prompt } from "@oh-my-pi/pi-utils";
 import { type LocalProtocolOptions, resolveLocalUrlToPath } from "../../internal-urls";
-import { humanizePlanTitle } from "../../plan-mode/approved-plan";
 import { readPlanFile } from "../../plan-mode/plan-files";
 import { planSaveFileName } from "../../plan-mode/plan-save";
 import planModeApprovedPrompt from "../../prompts/system/plan-mode-approved.md" with { type: "text" };
@@ -324,7 +323,14 @@ export class RpcPlanApprovalController {
 			// be rewritten into the new session's local root because local:// is
 			// session-scoped.
 			const oldLocalRoot = resolveLocalUrlToPath("local://", this.#localProtocolOptions());
+			// Oryn：Oryn 线程跨会话文件延续，把旧会话的名字连同来源带进新会话（自动名之后仍可被 replan 刷新，
+			// 用户改的名仍受保护），线程标题不因开新会话而变
+			const carriedName = session.sessionManager.getSessionName();
+			const carriedSource = session.sessionManager.titleSource ?? "auto";
 			await session.newSession();
+			if (carriedName && !session.sessionManager.getSessionName()) {
+				await session.setSessionName(carriedName, carriedSource);
+			}
 			await this.#deps.onPostNewSession?.(restoredSource);
 			const newLocalRoot = resolveLocalUrlToPath("local://", this.#localProtocolOptions());
 			await copyLocalArtifactsForFreshSession(oldLocalRoot, newLocalRoot);
@@ -356,11 +362,9 @@ export class RpcPlanApprovalController {
 
 		session.setPlanReferencePath(planFilePath);
 		session.markPlanReferenceSent();
-		// Seed an auto session name from the plan title (no-op when already named).
-		const seededName = humanizePlanTitle(pending.title);
-		if (seededName && !session.sessionManager.getSessionName()) {
-			await session.setSessionName(seededName, "auto");
-		}
+		// Oryn：上游在此按计划 slug 播种会话名（humanizePlanTitle："Project todos"），不是正常标题格式；
+		// 仍未命名时改以计划正文走正常的自动标题生成（标题模型 + 卡片，记为 auto）
+		session.startAutoTitleFrom(planContent);
 		const planModePrompt = prompt.render(planModeApprovedPrompt, {
 			planFilePath,
 			contextPreserved: option !== "execute",

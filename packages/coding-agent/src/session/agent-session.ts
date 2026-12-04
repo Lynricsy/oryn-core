@@ -13143,6 +13143,20 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	}
 
 	/**
+	 * Oryn：以 `text` 为尚未命名的会话起自动标题，走与首条消息相同的流程（{@link #startAutoTitle}：标题模型，
+	 * fork 生成器下再加卡片），结果仍记为 `auto`，之后的 replan / drift 刷新照常生效。RPC 计划审批用它替代按计划
+	 * slug 播种的名字（如 "Project todos"）：execute 开出的新会话首个回合是合成的 plan-approved prompt，
+	 * 不经过 {@link #noteTitleInput}。已命名、关闭自动标题、标题请求在途或输入低信息量时不发起，返回 false。
+	 */
+	startAutoTitleFrom(text: string): boolean {
+		if (!this.#autoTitle || this.sessionName || $env.PI_NO_TITLE) return false;
+		const sessionId = this.sessionManager.getSessionId();
+		if (this.#titleGenerationInFlightFor === sessionId || isLowSignalTitleInput(text)) return false;
+		this.#startAutoTitle(text, sessionId);
+		return true;
+	}
+
+	/**
 	 * The title `/rename` gives the session: `title` as typed, else a fresh
 	 * title-model title for the recent conversation that keeps the current
 	 * title's card. A result without a card is headed by one the title model
