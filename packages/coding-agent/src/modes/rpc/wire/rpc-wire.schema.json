@@ -176,7 +176,7 @@
 			},
 			{
 				"name": "new_session",
-				"doc": "Start a new session.",
+				"doc": "Start a new session. `sessionId` names it in place of a minted id: a lowercase UUID no other session carries, else the request fails and the current session stays.",
 				"params": "NewSessionParams",
 				"result": "CancellationResult",
 				"nullable": false,
@@ -198,7 +198,7 @@
 			},
 			{
 				"name": "open_session",
-				"doc": "Continue the newest non-empty session in a directory, or start a fresh one there. Give provider and modelId together to override the saved model; otherwise an unavailable saved model fails the request. Oryn: thinkingLevel sets the session thinking level; when the opened session is in plan mode on the plan model, the given model and thinkingLevel become the pre-plan baseline restored on exit instead.",
+				"doc": "Open a session, or start it when none exists: with `sessionDir` alone, the newest non-empty session in that directory; with `sessionId` (a lowercase UUID), the session carrying it, looked up as `switch_session` does (only in `sessionDir` when given), else a fresh session under that id. Give provider and modelId together to override the saved model; otherwise an unavailable saved model fails the request. Oryn: thinkingLevel sets the session thinking level; when the opened session is in plan mode on the plan model, the given model and thinkingLevel become the pre-plan baseline restored on exit instead.",
 				"params": "OpenSessionParams",
 				"result": "OpenSessionResult",
 				"nullable": false,
@@ -816,7 +816,7 @@
 			},
 			{
 				"name": "switch_session",
-				"doc": "Switch to another session file. Give provider and modelId together to override the saved model; otherwise an unavailable saved model fails the request and keeps the current session.",
+				"doc": "Switch to another session, named by exactly one of `sessionPath` (its file) or `sessionId` (resolved as `--resume <id>` resolves it: this session's directory first, then every project's, following a conversation that went on in another file). Give provider and modelId together to override the saved model; otherwise an unavailable saved model fails the request and keeps the current session.",
 				"params": "SwitchSessionParams",
 				"result": "CancellationResult",
 				"nullable": false,
@@ -3197,6 +3197,10 @@
 				"timedOut": {
 					"type": "boolean"
 				},
+				"outputIncomplete": {
+					"type": "boolean",
+					"description": "The shell stopped delivering output before the command's output ended, so `output` lacks its tail; `exitCode` is still the command's own."
+				},
 				"artifactId": {
 					"type": "string"
 				},
@@ -3609,6 +3613,7 @@
 				"text": {
 					"type": "string"
 				},
+				"richText": {},
 				"images": {
 					"type": "array",
 					"items": {
@@ -5830,6 +5835,10 @@
 				},
 				"record": {
 					"$ref": "#/$defs/BtwHistoryRecord"
+				},
+				"inject": {
+					"type": "string",
+					"description": "Steering prompt from the `<inject>` block of a completed turn asked with `inject: true`, as the TUI sends it."
 				}
 			},
 			"required": [
@@ -7772,6 +7781,9 @@
 			"properties": {
 				"parentSession": {
 					"type": "string"
+				},
+				"sessionId": {
+					"type": "string"
 				}
 			}
 		},
@@ -7792,6 +7804,9 @@
 				"sessionDir": {
 					"type": "string"
 				},
+				"sessionId": {
+					"type": "string"
+				},
 				"provider": {
 					"type": "string"
 				},
@@ -7801,10 +7816,7 @@
 				"thinkingLevel": {
 					"$ref": "#/$defs/ThinkingLevel"
 				}
-			},
-			"required": [
-				"sessionDir"
-			]
+			}
 		},
 		"SetFastModeParams": {
 			"type": "object",
@@ -8813,16 +8825,16 @@
 				"sessionPath": {
 					"type": "string"
 				},
+				"sessionId": {
+					"type": "string"
+				},
 				"provider": {
 					"type": "string"
 				},
 				"modelId": {
 					"type": "string"
 				}
-			},
-			"required": [
-				"sessionPath"
-			]
+			}
 		},
 		"BranchParams": {
 			"type": "object",
@@ -9140,6 +9152,10 @@
 				},
 				"recordId": {
 					"type": "string"
+				},
+				"inject": {
+					"type": "boolean",
+					"description": "Ask for a steering prompt for the main session in an `<inject>` block (the TUI's `btw.inject`); applies to this turn. Omitted: the `btw.inject` setting decides."
 				}
 			},
 			"required": [

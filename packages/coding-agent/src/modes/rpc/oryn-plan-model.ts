@@ -17,7 +17,6 @@
  *   - 从活动分支恢复 `planModeState`、`planApprovalController` 与 `#previousState` 基线，保证重启后继续在计划模型
  *     工作、退出或审批后仍恢复最初原模型；若会话已不在计划模式但残留 `active:true` 基线，兜底恢复原模型。
  */
-import * as path from "node:path";
 import type { Model } from "@oh-my-pi/pi-ai";
 import { modelsAreEqual, routedModelsAreEqual } from "@oh-my-pi/pi-catalog/models";
 import type { ModelRoleLookup } from "../view-model/overlays/model-browser";
@@ -31,7 +30,6 @@ import {
 	resolveSessionLeafId,
 	type SessionEntry,
 } from "../../session/session-entries";
-import { findMostRecentNonEmptySession, findRecentSessionContinuation } from "../../session/session-listing";
 import { loadEntriesFromFile } from "../../session/session-loader";
 import { ORYN_MODEL_SOURCE_ENTRY, type OrynModelSourceData, roleAliasTarget } from "./oryn-model-source";
 import type { OrynPlanExecutionTarget } from "./oryn-plan-tiers";
@@ -278,31 +276,28 @@ export class OrynPlanModelController {
 
 	/**
 	 * `open_session` 前置：Oryn 每次拉起 agent 都在 `open_session` 里带上线程常驻的模型与思考级别（线程行里存的是实际档位，
-	 * 没有 `auto`）。落地的会话处于计划模式且已在计划模型上时，这两项都不立即应用——否则会把计划模型冲掉：
-	 * - 续接已有的计划会话（目录里最新的非空会话、或当前已打开且有消息的会话）：会话自己持久化的进入前基线才是准的
+	 * 没有 `auto`）。`target` 是上游 `findRpcOpenSessionTarget` 求出的落点。落地的会话处于计划模式且已在计划模型上时，
+	 * 这两项都不立即应用——否则会把计划模型冲掉：
+	 * - 续接已有的计划会话（另一个已有会话、或当前已打开且有消息的会话）：会话自己持久化的进入前基线才是准的
 	 *   （保留 `auto` 与来源记录），请求整个丢弃；
 	 * - 本进程刚建、还没有消息、已被 `plan.defaultOnStartup` 带进计划模式的新会话：返回为 `baseline`，由
 	 *   {@link adoptOpenSessionBaseline} 改作进入前基线，退出计划模式时恢复到它们。
 	 * 其余情况原样返回，照常应用。
 	 */
 	async resolveOpenSessionRequest(
-		sessionDir: string,
-		current: { sessionFile: string | undefined; isEmpty: boolean },
+		target: { resume: string | null; alreadyOpen: boolean },
 		request: OpenSessionModelRequest,
 	): Promise<{ apply: OpenSessionModelRequest; baseline?: OpenSessionModelRequest }> {
 		if (!request.model && request.thinkingLevel === undefined) return { apply: request };
 		if (this.#session.restrictToolNames || !this.#isPlanEnabled()) return { apply: request };
-		const dir = path.resolve(sessionDir);
-		const recent = await findMostRecentNonEmptySession(dir);
-		const latest = recent ? ((await findRecentSessionContinuation(recent))?.session.path ?? recent) : null;
-		const currentFile = current.sessionFile ? path.resolve(current.sessionFile) : undefined;
-		if (latest && path.resolve(latest) !== currentFile) {
+		if (!target.alreadyOpen) {
+			// 新起会话：照常应用
+			if (!target.resume) return { apply: request };
 			// 将切到另一个已有会话：仍在计划模式时由 reconcileAfterSessionOpen 恢复它自己的持久基线
-			const { mode, baseline } = readBranchPlanState(await readActiveBranchFromFile(latest));
+			const { mode, baseline } = readBranchPlanState(await readActiveBranchFromFile(target.resume));
 			return mode === "plan" && baseline?.active === true && !!baseline.model ? { apply: {} } : { apply: request };
 		}
-		const landsOnCurrent = !!latest || (!!currentFile && path.dirname(currentFile) === dir && current.isEmpty);
-		if (!landsOnCurrent || !this.#inPlanOnPlanModel()) return { apply: request };
+		if (!this.#inPlanOnPlanModel()) return { apply: request };
 		// 落地的就是当前会话（openRpcSession 不切换文件）：有消息即续接，保留基线；还没有消息才是新会话
 		return this.#hasMessages() ? { apply: {} } : { apply: {}, baseline: request };
 	}

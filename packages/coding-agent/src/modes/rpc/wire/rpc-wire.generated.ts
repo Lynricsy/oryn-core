@@ -579,6 +579,8 @@ export interface BashResult {
 	outputBytes: number;
 	exitCode?: number;
 	timedOut?: boolean;
+	/** The shell stopped delivering output before the command's output ended, so `output` lacks its tail; `exitCode` is still the command's own. */
+	outputIncomplete?: boolean;
 	artifactId?: string;
 	artifactElidedBytes?: number;
 	/** Bytes dropped from the middle of `output`, which keeps the head and tail. */
@@ -723,6 +725,7 @@ export interface PromoteQueuedMessageResult {
 /** Queued user content withdrawn from the queue, as the editor would restore it. */
 export interface RestoredQueuedMessage {
 	text: string;
+	richText?: unknown;
 	images?: ImageContent[];
 }
 
@@ -1416,6 +1419,8 @@ export interface BtwDeltaEvent {
 export interface BtwRecordEvent {
 	type: "btw_record";
 	record: BtwHistoryRecord;
+	/** Steering prompt from the `<inject>` block of a completed turn asked with `inject: true`, as the TUI sends it. */
+	inject?: string;
 }
 
 /** Output of a builtin slash command. */
@@ -1976,6 +1981,7 @@ export interface AbortAndDeliverQueueResult {
 
 export interface NewSessionParams {
 	parentSession?: string;
+	sessionId?: string;
 }
 
 export interface ClearContextResult {
@@ -1983,7 +1989,8 @@ export interface ClearContextResult {
 }
 
 export interface OpenSessionParams {
-	sessionDir: string;
+	sessionDir?: string;
+	sessionId?: string;
 	provider?: string;
 	modelId?: string;
 	thinkingLevel?: ThinkingLevel;
@@ -2326,7 +2333,8 @@ export interface ExportHtmlResult {
 }
 
 export interface SwitchSessionParams {
-	sessionPath: string;
+	sessionPath?: string;
+	sessionId?: string;
 	provider?: string;
 	modelId?: string;
 }
@@ -2438,6 +2446,8 @@ export interface PredictWordFeedbackParams {
 export interface BtwParams {
 	question: string;
 	recordId?: string;
+	/** Ask for a steering prompt for the main session in an `<inject>` block (the TUI's `btw.inject`); applies to this turn. Omitted: the `btw.inject` setting decides. */
+	inject?: boolean;
 }
 
 export interface BtwResult {

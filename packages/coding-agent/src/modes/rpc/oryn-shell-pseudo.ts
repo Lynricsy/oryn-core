@@ -16,9 +16,9 @@
  */
 import { isRecord, logger } from "@oh-my-pi/pi-utils";
 import {
+	attachedShellVisualization,
 	defaultShellVizPreferences,
 	readShellPresentation,
-	shellVisualization,
 } from "../../tools/shell-viz";
 import { isShellTrace, type ShellTrace, type ShellVizPresentation } from "@oh-my-pi/pi-wire";
 import type { AgentSessionEvent } from "../../session/agent-session";
@@ -124,7 +124,8 @@ export class OrynShellPseudoProjector {
 		if (cached !== undefined) return cached ?? undefined;
 		let pseudo: OrynPseudo | undefined;
 		try {
-			const source = shellVisualization(trace);
+			// 运行中的帧带着执行器绑定的活 `RunTrace`；没绑定的快照（恢复的历史）不在这里渲染。
+			const source = attachedShellVisualization(trace);
 			pseudo = source ? compactOrynPseudo(readShellPresentation(source, defaultShellVizPreferences())) : undefined;
 		} catch (error) {
 			logger.warn("Live shell pseudo view failed; forwarding the frame without it", {

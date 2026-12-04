@@ -20,18 +20,6 @@ const SIDECAR_NAMES = ["changes", "blobs", "local", "url-search", "btw-history",
 /** Sidecar directories: any `.jsonl` inside is user or fetched data, never a transcript. */
 const SIDECAR_DIRS: ReadonlySet<string> = new Set(SIDECAR_NAMES.filter(name => name !== "changes"));
 
-/**
- * Stems a subagent id may not take (the advisor stem is reserved upstream), lower-cased: matched
- * case-insensitively because case-folding filesystems (macOS, Windows) treat `Changes.jsonl` and
- * `changes.jsonl` as one file.
- */
-const RESERVED_STEMS: ReadonlySet<string> = new Set(SIDECAR_NAMES);
-
-/** Whether `AgentOutputManager` must skip `id` because another writer owns `<id>.jsonl` or `<id>/`. */
-export function isReservedArtifactStem(id: string): boolean {
-	return RESERVED_STEMS.has(id.toLowerCase());
-}
-
 /** Whether a transcript scan should descend into the directory `name`. */
 export function isSidecarDir(name: string): boolean {
 	return SIDECAR_DIRS.has(name);

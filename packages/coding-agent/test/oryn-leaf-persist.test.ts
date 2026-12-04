@@ -5,7 +5,11 @@ import * as path from "node:path";
 import type { AgentMessage } from "@oh-my-pi/pi-agent-core";
 import type { UserMessage } from "@oh-my-pi/pi-ai";
 import { ORYN_LEAF_CUSTOM_TYPE, persistRpcLeaf } from "@oh-my-pi/pi-coding-agent/modes/rpc/oryn-leaf";
-import { openRpcSession, type RpcOpenSessionSession } from "@oh-my-pi/pi-coding-agent/modes/rpc/rpc-mode";
+import {
+	findRpcOpenSessionTarget,
+	openRpcSession,
+	type RpcOpenSessionSession,
+} from "@oh-my-pi/pi-coding-agent/modes/rpc/rpc-mode";
 import { buildRpcSessionTree } from "@oh-my-pi/pi-coding-agent/modes/rpc/rpc-session-tree";
 import type { RpcSessionTreeResult } from "@oh-my-pi/pi-coding-agent/modes/rpc/rpc-types";
 import type { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
@@ -24,7 +28,7 @@ async function reopenViaOpenSession(cwd: string, sessionDir: string): Promise<Se
 		get sessionFile() {
 			return fresh.getSessionFile();
 		},
-		sessionManager: { getSessionId: () => fresh.getSessionId() },
+		sessionManager: fresh,
 		get messages(): AgentMessage[] {
 			return fresh.buildSessionContext().messages;
 		},
@@ -41,7 +45,7 @@ async function reopenViaOpenSession(cwd: string, sessionDir: string): Promise<Se
 			return true;
 		},
 	};
-	const result = await openRpcSession(standIn, sessionDir);
+	const result = await openRpcSession(standIn, await findRpcOpenSessionTarget(standIn, { sessionDir }));
 	expect(result.resumed).toBe(true);
 	return fresh;
 }

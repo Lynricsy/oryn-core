@@ -27,7 +27,7 @@ import { type ContextFile, loadCapability, type SystemPrompt as SystemPromptFile
 import { expandAtImports } from "./discovery/at-imports";
 import type { EvalPreludeDefinition } from "./eval/preludes";
 import { renderSkillDescriptions } from "./extensibility/skill-descriptions";
-import { loadSkills, type Skill } from "./extensibility/skills";
+import { isSkillListed, loadSkills, type Skill } from "./extensibility/skills";
 import { InternalUrlRouter } from "./internal-urls/router";
 import type { SchemeHost } from "./internal-urls/types";
 import activeRepoContextTemplate from "./prompts/system/active-repo-context.md" with { type: "text" };
@@ -81,8 +81,7 @@ import {
 } from "./tools/settings";
 
 /**
- * Settings the system prompt renders from (`secrets.enabled` via the obfuscator state it
- * reports). A session rebuilds its prompt once per coalesced change of this value, so a bulk
+ * Settings the system prompt renders from. A session rebuilds its prompt once per coalesced change, so a bulk
  * settings change rebuilds once. Settings that change the tool set, skills, memory, or workspace
  * roots rebuild through their own reconcile instead.
  */
@@ -571,6 +570,8 @@ export interface BuildSystemPromptOptions {
 	excludeAgentsMd?: boolean;
 	/** Skills provided directly to system prompt construction. */
 	skills?: readonly Skill[];
+	/** Skill names extensions hid from the `<skills>` listing (`ctx.hideSkill`); still loadable. */
+	hiddenSkills?: ReadonlySet<string>;
 	/** Pre-loaded rulebook rules (descriptions, excluding TTSR and always-apply). */
 	rules?: Array<{ name: string; description?: string; path: string; globs?: string[] }>;
 	/** Intent field name injected into every tool schema. If set, explains the field in the prompt. */
@@ -592,7 +593,7 @@ export interface BuildSystemPromptOptions {
 
 	/** Rules with alwaysApply=true — their full content is injected into the prompt. */
 	alwaysApplyRules?: AlwaysApplyRule[];
-	/** Whether secret obfuscation is active. When true, explains the redaction format in the prompt. */
+	/** Whether the user can introduce secrets; enables the placeholder rule before the first registration. */
 	secretsEnabled?: boolean;
 	/** Spotlight's result-shaping notice (`SHAPE_RULE`), rendered under Tool I/O; omitted when Spotlight is off. */
 	resultShaping?: string;
@@ -608,6 +609,8 @@ export interface BuildSystemPromptOptions {
 	outReplies?: boolean;
 	/** Advertise cross-instance agent addressing. */
 	crossInstanceAgents?: boolean;
+	/** `agent://` writes (messages) reach other agents; false hides the messaging guidance. Default: true. */
+	agentMessaging?: boolean;
 	/**
 	 * Eval preludes advertised by this prompt. Each prelude's `guidance` is
 	 * appended as its own block after the rendered template, so custom templates
@@ -737,6 +740,7 @@ export async function buildSystemPrompt(options: BuildSystemPromptOptions = {}):
 		noContextFiles = false,
 		excludeAgentsMd = false,
 		skills: providedSkills,
+		hiddenSkills,
 		rules,
 		alwaysApplyRules,
 		intentField,
@@ -755,6 +759,7 @@ export async function buildSystemPrompt(options: BuildSystemPromptOptions = {}):
 		settingsApproval = false,
 		outReplies = false,
 		crossInstanceAgents = false,
+		agentMessaging = true,
 		evalPreludes = [],
 		model,
 		includeModelInPrompt = true,
@@ -1053,7 +1058,8 @@ export async function buildSystemPrompt(options: BuildSystemPromptOptions = {}):
 	// - require an active tool that declares `skill://` read capability (any tool
 	//   name, not just `read`, so custom resolvers count once projected; mounted
 	//   tool commands count too when their metadata is projected);
-	// - drop skills with frontmatter `hide: true` (still loadable via skill:// and /skill:<name>).
+	// - drop skills with frontmatter `hide: true` or hidden by an extension (still loadable via
+	//   skill:// and /skill:<name>).
 	const hasSkillReader =
 		tools === undefined
 			? toolNames.includes("read")
@@ -1069,8 +1075,11 @@ export async function buildSystemPrompt(options: BuildSystemPromptOptions = {}):
 		outReplies,
 		crossInstanceAgents,
 		subagent,
+		agentMessaging,
 	};
-	const filteredSkills = renderSkillDescriptions(hasSkillReader ? skills.filter(skill => skill.hide !== true) : []);
+	const filteredSkills = renderSkillDescriptions(
+		hasSkillReader ? skills.filter(skill => isSkillListed(skill, hiddenSkills)) : [],
+	);
 
 	const effectiveSystemPromptCustomization = dedupePromptSource(systemPromptCustomization, [
 		resolvedCustomPrompt,
