@@ -15,7 +15,7 @@ import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manage
 import * as titleDriftClassifier from "@oh-my-pi/pi-coding-agent/session/title-drift-classifier";
 import type { ToolSession } from "@oh-my-pi/pi-coding-agent/tools";
 import { TodoTool } from "@oh-my-pi/pi-coding-agent/tools";
-import { setInteractiveHost, TempDir } from "@oh-my-pi/pi-utils";
+import { TempDir } from "@oh-my-pi/pi-utils";
 import { createAssistantMessage } from "./helpers/agent-session-setup";
 
 type ObservedPromptCall = {
@@ -65,16 +65,6 @@ function createToolCallAssistantMessage(name: string, args: Record<string, unkno
 		},
 		stopReason: "toolUse",
 		timestamp: Date.now(),
-	};
-}
-
-function createAssistantMessageWithThinking(text: string, thinking: string): AssistantMessage {
-	return {
-		...createAssistantMessage(text),
-		content: [
-			{ type: "thinking", thinking },
-			{ type: "text", text },
-		],
 	};
 }
 
@@ -293,31 +283,15 @@ describe("AgentSession eager todo enforcement", () => {
 		expect(session.getTodoPhases()[0]?.tasks[0]?.content).toBe("List all git worktrees in the current repository");
 	});
 
-	it("refreshes an auto title on todo init from recent user, assistant, and thinking context", async () => {
-		// Boring icons: the plain title would otherwise go on to a card request.
+	it("renames an auto title from the title a todo init gives, without a title model", async () => {
 		await recreateSession({ "title.refreshOnReplan": true, "title.icons": "boring" });
 		await session.setSessionName("Old auto title", "auto");
-		const priorUser: AgentMessage = {
-			role: "user",
-			content: "fix parser recovery",
-			timestamp: Date.now() - 2,
-		};
-		const priorAssistant = createAssistantMessageWithThinking(
-			"I found the parser recovery path.",
-			"The recovery heuristic should drive the replan title.",
-		);
-		session.agent.appendMessage(priorUser);
-		session.sessionManager.appendMessage(priorUser);
-		session.agent.appendMessage(priorAssistant);
-		session.sessionManager.appendMessage(priorAssistant);
-		const completeSimpleMock = vi.spyOn(ai, "completeSimple").mockResolvedValue({
-			stopReason: "stop",
-			content: [{ type: "text", text: "<title>Parser recovery replan</title>" }],
-		} as never);
+		const completeSimpleMock = vi.spyOn(ai, "completeSimple");
 		scriptedResponses = [
 			createToolCallAssistantMessage("todo", {
 				op: "init",
 				list: [{ phase: "Parser", items: ["Rework parser diagnostics around recovery"] }],
+				title: "Parser recovery replan",
 			}),
 			createAssistantMessage("todo initialized"),
 		];
@@ -326,36 +300,36 @@ describe("AgentSession eager todo enforcement", () => {
 		await session.prompt("replan parser diagnostics");
 		await titleApplied;
 
-		expect(completeSimpleMock).toHaveBeenCalledTimes(1);
-		const request = completeSimpleMock.mock.calls[0]?.[1] as { messages?: Array<{ content?: string }> } | undefined;
-		const titleInput = request?.messages?.[0]?.content;
-		expect(titleInput).toContain("fix parser recovery");
-		expect(titleInput).toContain("I found the parser recovery path.");
-		expect(titleInput).toContain("The recovery heuristic should drive the replan title.");
-		expect(titleInput).toContain("replan parser diagnostics");
-		const metadata = completeSimpleMock.mock.calls[0]?.[2]?.metadata;
-		if (!metadata || typeof metadata.user_id !== "string") {
-			throw new Error("Expected title request metadata.user_id");
-		}
-		const userId: unknown = JSON.parse(metadata.user_id);
-		if (!userId || typeof userId !== "object" || !("session_id" in userId) || typeof userId.session_id !== "string") {
-			throw new Error("Expected title request metadata.user_id.session_id");
-		}
-		expect(userId.session_id).not.toBe(session.sessionId);
+		expect(completeSimpleMock).not.toHaveBeenCalled();
 	});
 
-	it("keeps a card title's icon and code when a replan refreshes it", async () => {
-		// Tern indexes parked panes by the card; the title model names none, so the refresh must carry it over.
+	it("keeps the title when a todo init gives none, without a title model", async () => {
+		await recreateSession({ "title.refreshOnReplan": true, "title.icons": "boring" });
+		await session.setSessionName("Fix parser recovery", "auto");
+		const completeSimpleMock = vi.spyOn(ai, "completeSimple");
+		scriptedResponses = [
+			createToolCallAssistantMessage("todo", {
+				op: "init",
+				list: [{ phase: "Ship", items: ["Push the parser recovery branch"] }],
+			}),
+			createAssistantMessage("todo initialized"),
+		];
+
+		await session.prompt("push the code and start the next stage");
+
+		expect(session.sessionManager.getSessionName()).toBe("Fix parser recovery");
+		expect(completeSimpleMock).not.toHaveBeenCalled();
+	});
+
+	it("keeps a card title's icon and code when a todo init renames it", async () => {
+		// Tern indexes parked panes by the card; the session model names none, so the rename must carry it over.
 		await recreateSession({ "title.refreshOnReplan": true });
 		await session.setSessionName("🧪 FLAKY: Fix flaky park tests", "auto");
-		vi.spyOn(ai, "completeSimple").mockResolvedValue({
-			stopReason: "stop",
-			content: [{ type: "text", text: "<title>Stabilize park test timing</title>" }],
-		} as never);
 		scriptedResponses = [
 			createToolCallAssistantMessage("todo", {
 				op: "init",
 				list: [{ phase: "Park", items: ["Stabilize park test timing"] }],
+				title: "Stabilize park test timing",
 			}),
 			createAssistantMessage("todo initialized"),
 		];
@@ -468,44 +442,7 @@ describe("AgentSession eager todo enforcement", () => {
 		});
 	});
 
-	it("forwards the configured title system prompt to the replan refresh path", async () => {
-		// Issue #3734: TITLE_SYSTEM.md must apply on todo-init replan refresh,
-		// not just first-input titling. Without the threaded override, the
-		// bundled prompt silently overwrote auto titles in Plan Mode.
-		const customPrompt = "Generate kebab-case titles prefixed with `plan/`.";
-		await recreateSession({ "title.refreshOnReplan": true });
-		session.setTitleSystemPrompt(customPrompt);
-		await session.setSessionName("Old auto title", "auto");
-		const priorUser: AgentMessage = {
-			role: "user",
-			content: "rework parser diagnostics",
-			timestamp: Date.now() - 1,
-		};
-		session.agent.appendMessage(priorUser);
-		session.sessionManager.appendMessage(priorUser);
-		const completeSimpleMock = vi.spyOn(ai, "completeSimple").mockResolvedValue({
-			stopReason: "stop",
-			content: [{ type: "text", text: "<title>plan/parser-diagnostics</title>" }],
-		} as never);
-		scriptedResponses = [
-			createToolCallAssistantMessage("todo", {
-				op: "init",
-				list: [{ phase: "Parser", items: ["Replan parser diagnostics"] }],
-			}),
-			createAssistantMessage("todo initialized"),
-		];
-
-		const titleApplied = waitForSessionName("plan/parser-diagnostics");
-		await session.prompt("replan parser diagnostics");
-		await titleApplied;
-
-		expect(completeSimpleMock).toHaveBeenCalledTimes(1);
-		const request = completeSimpleMock.mock.calls[0]?.[1] as { systemPrompt?: string[] } | undefined;
-		expect(request?.systemPrompt?.[0]).toBe(customPrompt);
-		expect(request?.systemPrompt?.[1]).toContain("<title>");
-	});
-
-	it("does not refresh todo-init titles when the current title is user-authored", async () => {
+	it("does not rename todo-init titles when the current title is user-authored", async () => {
 		await recreateSession({ "title.refreshOnReplan": true });
 		await session.setSessionName("Manual parser title", "user");
 		const completeSimpleMock = vi.spyOn(ai, "completeSimple");
@@ -513,6 +450,7 @@ describe("AgentSession eager todo enforcement", () => {
 			createToolCallAssistantMessage("todo", {
 				op: "init",
 				list: [{ phase: "Parser", items: ["Replan parser diagnostics"] }],
+				title: "Parser diagnostics replan",
 			}),
 			createAssistantMessage("todo initialized"),
 		];
@@ -523,24 +461,34 @@ describe("AgentSession eager todo enforcement", () => {
 		expect(session.sessionManager.getSessionName()).toBe("Manual parser title");
 	});
 
-	it("does not refresh todo-init titles for headless subagent sessions", async () => {
-		// Issue #5910: a subagent (agentKind "sub") in a non-interactive host has no
-		// operator-visible title, so a todo-init replan refresh only wastes a
-		// tiny-model LLM call. isInteractiveHost() defaults false under bun test.
-		await recreateSession({ "title.refreshOnReplan": true }, { agentKind: "sub" });
+	it("renames a card-less title as plain text under the default fork config, with no model request", async () => {
+		await recreateSession({ "title.refreshOnReplan": true });
 		await session.setSessionName("Old auto title", "auto");
-		const priorUser: AgentMessage = {
-			role: "user",
-			content: "rework parser diagnostics",
-			timestamp: Date.now() - 1,
-		};
-		session.agent.appendMessage(priorUser);
-		session.sessionManager.appendMessage(priorUser);
 		const completeSimpleMock = vi.spyOn(ai, "completeSimple");
 		scriptedResponses = [
 			createToolCallAssistantMessage("todo", {
 				op: "init",
 				list: [{ phase: "Parser", items: ["Replan parser diagnostics"] }],
+				title: "Parser diagnostics replan",
+			}),
+			createAssistantMessage("todo initialized"),
+		];
+
+		const titleApplied = waitForSessionName("Parser diagnostics replan");
+		await session.prompt("replan parser diagnostics");
+		await titleApplied;
+
+		expect(completeSimpleMock).not.toHaveBeenCalled();
+	});
+
+	it("does not rename todo-init titles when title refresh on replan is disabled", async () => {
+		const completeSimpleMock = vi.spyOn(ai, "completeSimple");
+		await session.setSessionName("Old auto title", "auto");
+		scriptedResponses = [
+			createToolCallAssistantMessage("todo", {
+				op: "init",
+				list: [{ phase: "Parser", items: ["Replan parser diagnostics"] }],
+				title: "Parser diagnostics replan",
 			}),
 			createAssistantMessage("todo initialized"),
 		];
@@ -551,68 +499,7 @@ describe("AgentSession eager todo enforcement", () => {
 		expect(session.sessionManager.getSessionName()).toBe("Old auto title");
 	});
 
-	it("refreshes and cards todo-init titles for a subagent focusable in an interactive host", async () => {
-		// A live subagent selected from the Agent Hub renders its session name in
-		// the status line, so the interactive host must keep the replan refresh the
-		// user enabled — only headless hosts skip it (issue #5910 review follow-up).
-		// Subagents never fork a title, so the replan is where a card comes from.
-		const previousInteractiveHost = setInteractiveHost(true);
-		try {
-			await recreateSession({ "title.refreshOnReplan": true }, { agentKind: "sub" });
-			await session.setSessionName("Old auto title", "auto");
-			const priorUser: AgentMessage = {
-				role: "user",
-				content: "rework parser diagnostics",
-				timestamp: Date.now() - 1,
-			};
-			session.agent.appendMessage(priorUser);
-			session.sessionManager.appendMessage(priorUser);
-			const completeSimpleMock = vi
-				.spyOn(ai, "completeSimple")
-				.mockResolvedValueOnce({
-					stopReason: "stop",
-					content: [{ type: "text", text: "<title>Parser diagnostics replan</title>" }],
-				} as never)
-				.mockResolvedValueOnce({
-					stopReason: "stop",
-					content: [{ type: "text", text: "<title>🔍 PARSE</title>" }],
-				} as never);
-			scriptedResponses = [
-				createToolCallAssistantMessage("todo", {
-					op: "init",
-					list: [{ phase: "Parser", items: ["Replan parser diagnostics"] }],
-				}),
-				createAssistantMessage("todo initialized"),
-			];
-
-			const titleApplied = waitForSessionName("🔍 PARSE: Parser diagnostics replan");
-			await session.prompt("replan parser diagnostics");
-			await titleApplied;
-
-			expect(completeSimpleMock).toHaveBeenCalledTimes(2);
-		} finally {
-			setInteractiveHost(previousInteractiveHost);
-		}
-	});
-
-	it("does not refresh todo-init titles when title refresh on replan is disabled", async () => {
-		const completeSimpleMock = vi.spyOn(ai, "completeSimple");
-		await session.setSessionName("Old auto title", "auto");
-		scriptedResponses = [
-			createToolCallAssistantMessage("todo", {
-				op: "init",
-				list: [{ phase: "Parser", items: ["Replan parser diagnostics"] }],
-			}),
-			createAssistantMessage("todo initialized"),
-		];
-
-		await session.prompt("replan parser diagnostics");
-
-		expect(completeSimpleMock).not.toHaveBeenCalled();
-		expect(session.sessionManager.getSessionName()).toBe("Old auto title");
-	});
-
-	it("does not refresh todo-init titles when automatic titles are disabled", async () => {
+	it("does not rename todo-init titles when automatic titles are disabled", async () => {
 		Bun.env.PI_NO_TITLE = "1";
 		await recreateSession({ "title.refreshOnReplan": true });
 		await session.setSessionName("Old auto title", "auto");
@@ -621,6 +508,7 @@ describe("AgentSession eager todo enforcement", () => {
 			createToolCallAssistantMessage("todo", {
 				op: "init",
 				list: [{ phase: "Parser", items: ["Replan parser diagnostics"] }],
+				title: "Parser diagnostics replan",
 			}),
 			createAssistantMessage("todo initialized"),
 		];

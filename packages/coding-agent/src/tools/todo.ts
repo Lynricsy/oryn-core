@@ -66,6 +66,8 @@ const todoSchema = type({
 	// and both enforce non-empty with op-specific errors. A stray `items: []` on
 	// an op that ignores it (e.g. `view`) must not be a hard schema rejection.
 	"items?": type("string").array().describe("tasks for flat init or append"),
+	// Ignored outside `init`, like a stray `items`: a model that fills it on another op must not lose the call.
+	"title?": type("string").describe("init only: new session title, only when the goal changed"),
 });
 
 type TodoParams = TodoSchema;
@@ -732,6 +734,8 @@ export class TodoTool implements AgentTool<typeof todoSchema, TodoToolDetails> {
 		const completedTasks = readOnly || failed ? [] : getCompletionTransitions(previousPhases, updated);
 		if (!readOnly && !failed) this.session.setTodoPhases?.(updated);
 		const details: TodoToolDetails = { op, phases: effective, storage };
+		const title = op === "init" && !failed ? entry.title?.trim() : undefined;
+		if (title) details.title = title;
 		if (completedTasks.length > 0) details.completedTasks = completedTasks;
 
 		return {

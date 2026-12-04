@@ -40,6 +40,8 @@ export interface TodoToolDetails {
 	phases: TodoPhase[];
 	storage: "session" | "memory";
 	completedTasks?: TodoCompletionTransition[];
+	/** Session title a successful `init` asked for: the session model naming a new goal. */
+	title?: string;
 }
 
 /** Minimum overlap (after normalization) required for a substring match.

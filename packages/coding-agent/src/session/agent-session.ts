@@ -263,7 +263,7 @@ import {
 	shouldDisableReasoning,
 	toReasoningEffort,
 } from "../thinking/levels";
-import { isAttachmentOnlyTitleInput, isLowSignalTitleInput } from "../tiny/text";
+import { isAttachmentOnlyTitleInput, isLowSignalTitleInput, normalizeGeneratedTitle } from "../tiny/text";
 import type { ImageAttachmentEntry, ToolSession } from "../tools";
 import { resolveApproval } from "../tools/approval";
 import { type AskToolDetails } from "../tools/details/ask";
@@ -955,7 +955,7 @@ type ActiveAgentContinue = {
 };
 
 type SessionTitleSource = "auto" | "user";
-/** What refreshed an automatic title: a todo-init replan, or a judge finding it stale after `title.refreshAfterPrompts` operator prompts. */
+/** What retitled an automatic title: a todo-init `title` the session model gave, or a judge finding it stale after `title.refreshAfterPrompts` operator prompts. */
 type SessionNameTrigger = "replan" | "drift";
 type SetSessionNameWithTrigger = (
 	name: string,
@@ -5442,7 +5442,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				const semanticResult = semanticToolResult(toolName, event.message);
 				const semanticDetails = isRecord(semanticResult?.details) ? semanticResult.details : undefined;
 				if (toolName === "todo" && !isError && details && this.#todo.onTodoResultDetails(details, toolCallId)) {
-					this.#scheduleTitleRefresh("replan");
+					const title = stringProperty(details, "title");
+					if (title) this.#applyReplanTitle(title);
 				}
 				if (toolName === "todo" && !isError && details?.op !== "view") {
 					const retry = this.#todoCallArguments(toolCallId);
@@ -12730,12 +12731,12 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	}
 
 	/**
-	 * Retitle a generated title from recent conversation: after a todo-init
-	 * replan, or once `title.refreshAfterPrompts` operator prompts have run since
-	 * it was last refreshed and the judge finds it no longer fits. A title the
-	 * user set is never replaced.
+	 * Retitle a generated title from recent conversation once
+	 * `title.refreshAfterPrompts` operator prompts have run since it was last
+	 * checked and the judge finds it no longer fits. A title the user set is
+	 * never replaced.
 	 */
-	#scheduleTitleRefresh(trigger: SessionNameTrigger): void {
+	#scheduleTitleRefresh(): void {
 		if ($env.PI_NO_TITLE) return;
 		// Headless subagent sessions have no operator-visible title, so a refresh
 		// only burns a tiny-model call whose result lands in JSONL and is never
@@ -12749,14 +12750,14 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		// The first title is still being named: a refreshed title landing first would
 		// make that request, which carries the card, drop its reply.
 		if (this.#titleGenerationInFlightFor === sessionId) return;
-		if (!this.#titleRefreshable(sessionId, trigger)) return;
+		if (!this.#titleRefreshable(sessionId, "drift")) return;
 		// A check consumes the prompts that triggered it whatever its verdict; prompts sent while it runs count toward the next.
-		if (trigger === "drift") this.#titleDrift = undefined;
-		const refresh = this.#refreshTitle(sessionId, trigger)
+		this.#titleDrift = undefined;
+		const refresh = this.#refreshTitle(sessionId)
 			.catch(err => {
 				logger.warn("title-generator: title refresh failed", {
 					sessionId,
-					trigger,
+					trigger: "drift",
 					error: err instanceof Error ? err.message : String(err),
 				});
 			})
@@ -12764,6 +12765,30 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				if (this.#titleRefreshInFlight === refresh) this.#titleRefreshInFlight = undefined;
 			});
 		this.#titleRefreshInFlight = refresh;
+	}
+
+	/**
+	 * Apply the title the session model gave a todo-init replan (`todo` `title`, sent only when
+	 * the work moved to a new goal) without any model request: the current title's card stays,
+	 * and a card-less title stays plain. A title the user set, a session its first title has not
+	 * named yet, and `title.refreshOnReplan: false` keep the title; so does one the
+	 * generated-title bounds reject.
+	 */
+	#applyReplanTitle(title: string): void {
+		if ($env.PI_NO_TITLE) return;
+		const current = this.sessionName;
+		const sessionId = this.sessionManager.getSessionId();
+		if (!current || !this.#titleRefreshable(sessionId, "replan")) return;
+		const plain = normalizeGeneratedTitle(title);
+		if (!plain) return;
+		const named = keepTitleCard(current, plain);
+		if (named === current) return;
+		this.setSessionName(named, "auto", "replan").catch(err => {
+			logger.warn("title-generator: replan title failed", {
+				sessionId,
+				error: err instanceof Error ? err.message : String(err),
+			});
+		});
 	}
 
 	/** Whether a `trigger` refresh may still replace the title of `sessionId`. */
@@ -12795,7 +12820,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		const drift = this.#titleDrift;
 		if (drift?.sessionId !== this.sessionManager.getSessionId()) return;
 		if (drift.prompts < cfgTitleRefreshAfterPrompts.get(this.settings)) return;
-		this.#scheduleTitleRefresh("drift");
+		this.#scheduleTitleRefresh();
 	}
 
 	/**
@@ -13210,22 +13235,19 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		return title && keepTitleCard(this.sessionName, title);
 	}
 
-	/**
-	 * Regenerate the title from recent conversation. A prompt-count check first
-	 * asks the judge, and regenerates only a title it finds stale.
-	 */
-	async #refreshTitle(sessionId: string, trigger: SessionNameTrigger): Promise<void> {
+	/** Regenerate a title the judge finds stale from recent conversation. */
+	async #refreshTitle(sessionId: string): Promise<void> {
 		// A fitting title, one no judge could rate, or a session renamed or switched meanwhile keeps its title.
-		if (trigger === "drift" && !((await this.#titleDrifted()) && this.#titleRefreshable(sessionId, trigger))) return;
+		if (!((await this.#titleDrifted()) && this.#titleRefreshable(sessionId, "drift"))) return;
 		const context = this.#buildReplanTitleContext();
 		if (!context) return;
 		const retitled = await this.#retitle(context);
 		if (!retitled) return;
 		// A session first named without a card (a subagent, a title-model title) gets one here.
 		const title = this.#cardsAutoTitles() ? await this.#cardTitle(retitled) : retitled;
-		if (!this.#titleRefreshable(sessionId, trigger) || title === this.sessionName) return;
+		if (!this.#titleRefreshable(sessionId, "drift") || title === this.sessionName) return;
 		const setSessionName = this.sessionManager.setSessionName as SetSessionNameWithTrigger;
-		await setSessionName.call(this.sessionManager, title, "auto", trigger);
+		await setSessionName.call(this.sessionManager, title, "auto", "drift");
 	}
 
 	/**

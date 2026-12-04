@@ -62,7 +62,8 @@ export const cfgTitleRefreshOnReplan = register({
 		tab: "tasks",
 		group: "Modes",
 		label: "Refresh Title on Replan",
-		description: "Refresh generated session titles after todo init replans unless the title was set by the user",
+		description:
+			"Let todo init rename generated session titles when the session model names a new goal; titles the user set are never replaced",
 	},
 });
 
