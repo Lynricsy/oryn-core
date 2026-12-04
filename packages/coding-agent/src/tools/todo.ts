@@ -391,7 +391,8 @@ function rejectNonTextTasks(items: readonly string[], errors: string[]): boolean
 const INIT_SHAPE_HINT =
 	'init wants list: [{"phase": "Name", "items": ["task", ...]}] or flat items: ["task", ...] (JSON arrays, not strings)';
 
-const TODO_FIELDS = new Set(["op", "list", "task", "phase", "items"]);
+// Oryn：`title`（仅 init）让会话模型在换到新目标时重设会话标题，见 ORYN.md。
+const TODO_FIELDS = new Set(["op", "list", "task", "phase", "items", "title"]);
 
 /** Default phase name for flat `init` and `append` to an empty list. */
 const DEFAULT_INIT_PHASE = "Tasks";

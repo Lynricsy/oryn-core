@@ -14,7 +14,7 @@ import { convertToLlm } from "@oh-my-pi/pi-coding-agent/session/messages";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import { createTools, type ToolSession } from "@oh-my-pi/pi-coding-agent/tools";
 import { orynRemoteOnlyRefusal } from "@oh-my-pi/pi-coding-agent/tools/oryn-restrict";
-import * as scrapers from "@oh-my-pi/pi-coding-agent/web/scrapers/types";
+import * as reader from "@oh-my-pi/pi-coding-agent/web/read";
 import { removeWithRetries } from "@oh-my-pi/pi-utils";
 
 const REFUSAL = "This session can only read public web pages (http/https URLs).";
@@ -44,13 +44,15 @@ function resultText(result: { content: Array<{ type: string; text?: string }> })
 		.join("\n");
 }
 
-function stubLoadPage() {
-	return vi.spyOn(scrapers, "loadPage").mockImplementation(async requestedUrl => ({
-		ok: true,
-		status: 200,
-		finalUrl: requestedUrl,
-		contentType: "text/plain",
+/** 桩住网页读取（`read` 的 URL 路径经原生 reader 的 `readUrl`），不发真实请求。 */
+function stubReader() {
+	return vi.spyOn(reader, "readUrl").mockImplementation(async url => ({
+		kind: "page",
+		url,
 		content: "Example Domain\n",
+		contentType: "text/plain",
+		notes: [],
+		responseHeaders: [],
 	}));
 }
 
@@ -78,10 +80,10 @@ describe("read.remoteOnly", () => {
 	});
 
 	it("reads public web pages", async () => {
-		const loadPage = stubLoadPage();
+		const readUrl = stubReader();
 		const tool = await readTool(testDir, true);
 		const result = await tool.execute("read-web", { path: "https://example.com/" });
-		expect(loadPage).toHaveBeenCalled();
+		expect(readUrl).toHaveBeenCalled();
 		expect(resultText(result)).toContain("Example Domain");
 	});
 
@@ -93,10 +95,10 @@ describe("read.remoteOnly", () => {
 		"http://localhost/",
 		"http://[::ffff:127.0.0.1]/",
 	])("refuses %s", async readPath => {
-		const loadPage = stubLoadPage();
+		const readUrl = stubReader();
 		const tool = await readTool(testDir, true);
 		await expect(tool.execute("read-refused", { path: readPath })).rejects.toThrow(REFUSAL);
-		expect(loadPage).not.toHaveBeenCalled();
+		expect(readUrl).not.toHaveBeenCalled();
 	});
 
 	it("refuses a file in the working directory", async () => {
@@ -105,7 +107,7 @@ describe("read.remoteOnly", () => {
 	});
 
 	it("refuses the local half of a ; list", async () => {
-		stubLoadPage();
+		stubReader();
 		const tool = await readTool(testDir, true);
 		let text = "";
 		try {

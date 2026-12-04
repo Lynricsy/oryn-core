@@ -15,11 +15,7 @@
  * 两处的数据格式必须一致：`{ v: 1, rows, omittedRows?, message?, running? }`。
  */
 import { isRecord, logger } from "@oh-my-pi/pi-utils";
-import {
-	attachedShellVisualization,
-	defaultShellVizPreferences,
-	readShellPresentation,
-} from "../../tools/shell-viz";
+import { attachedShellVisualization, defaultShellVizPreferences, readShellPresentation } from "../../tools/shell-viz";
 import { isShellTrace, type ShellTrace, type ShellVizPresentation } from "@oh-my-pi/pi-wire";
 import type { AgentSessionEvent } from "../../session/agent-session";
 

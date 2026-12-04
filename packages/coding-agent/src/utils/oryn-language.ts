@@ -10,8 +10,7 @@ import { $env } from "@oh-my-pi/pi-utils/env";
 /** Environment variable carrying the user's configured language (BCP 47 tag or name). */
 export const ORYN_LANGUAGE_ENV = "ORYN_LANGUAGE";
 
-const DEFAULT_INTENT_GUIDANCE =
-	'capitalized 2–6-word present-participle intent (e.g. "Reading model role settings").';
+const DEFAULT_INTENT_GUIDANCE = 'capitalized 2–6-word present-participle intent (e.g. "Reading model role settings").';
 const DEFAULT_INTENT_DESCRIPTION = "concise intent";
 const TITLE_REQUEST_CLOSE = "</title-request>";
 
