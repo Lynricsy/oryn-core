@@ -1,12 +1,14 @@
 //! Oryn: terminal image control strings are not visible output.
 //!
-//! Kitty APC (`ESC _ G … ESC \`) and sixel DCS (`ESC P … q … ESC \`) frames
-//! carry an image's base64 or pixel payload. The bash tool removes them from
-//! what it shows (`TerminalGraphicsDecoder`), and tool commands such as
-//! `generate_image` deliver their images to the bash result through them. Kept
-//! in the replay journal, one inline image (megabytes) fills its output budget,
-//! evicts the real output, and rides along in every trace snapshot (tool
-//! update frames, the persisted `details.trace`). See `ORYN.md`.
+//! Kitty APC (`ESC _ G …`) and sixel DCS (`ESC P … q …`) frames, ended by ST
+//! (`ESC \` or C1 U+009C), carry an image's base64 or pixel payload. The bash
+//! tool removes them from what it shows (`TerminalGraphicsDecoder`, whose rules
+//! this mirrors, C1 forms U+009F / U+0090 / U+009C included), and tool
+//! commands such as `generate_image` deliver their images to the bash result
+//! through them. Kept in the replay journal, one inline image (megabytes)
+//! fills its output budget, evicts the real output, and rides along in every
+//! trace snapshot (tool update frames, the persisted `details.trace`). See
+//! `ORYN.md`.
 
 use std::ops::Range;
 
@@ -16,15 +18,23 @@ use bstr::ByteSlice;
 /// `q`; anything longer is plain text (the bash tool's decoder uses the same
 /// bound).
 const INTRODUCER_HOLD: usize = 64;
+/// UTF-8 lead byte of the C1 controls U+0080..U+00BF; the journal sees text as
+/// UTF-8, so C1 APC / DCS / ST arrive as `C2 9F`, `C2 90`, `C2 9C`.
+const C1_LEAD: u8 = 0xc2;
+const C1_APC: u8 = 0x9f;
+const C1_DCS: u8 = 0x90;
+const C1_ST: u8 = 0x9c;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 enum State {
 	#[default]
 	Ground,
-	/// Inside a frame: bytes are dropped through ST (`ESC \`).
+	/// Inside a frame: bytes are dropped through ST (`ESC \` or U+009C).
 	Frame,
 	/// Inside a frame, right after an `ESC` that ended the previous write.
 	FrameEsc,
+	/// Inside a frame, right after a C1 lead byte that ended the previous write.
+	FrameC1,
 }
 
 /// Strips image control strings from one visible stream across write
@@ -54,17 +64,27 @@ enum Introducer {
 	Other,
 }
 
-/// Classify the escape sequence at `buf[at] == ESC`.
+/// Classify the sequence at `buf[at]`, an `ESC` or a C1 lead byte.
 fn introducer(buf: &[u8], at: usize) -> Introducer {
-	match buf.get(at + 1) {
-		None => Introducer::Partial,
-		Some(b'_') => match buf.get(at + 2) {
+	enum Kind {
+		Apc,
+		Dcs,
+	}
+	let kind = match (buf[at], buf.get(at + 1)) {
+		(_, None) => return Introducer::Partial,
+		(0x1b, Some(b'_')) | (C1_LEAD, Some(&C1_APC)) => Kind::Apc,
+		(0x1b, Some(b'P')) | (C1_LEAD, Some(&C1_DCS)) => Kind::Dcs,
+		_ => return Introducer::Other,
+	};
+	let body = at + 2;
+	match kind {
+		Kind::Apc => match buf.get(body) {
 			None => Introducer::Partial,
-			Some(b'G') => Introducer::Frame(at + 3),
+			Some(b'G') => Introducer::Frame(body + 1),
 			Some(_) => Introducer::Other,
 		},
-		Some(b'P') => {
-			let mut cursor = at + 2;
+		Kind::Dcs => {
+			let mut cursor = body;
 			while buf
 				.get(cursor)
 				.is_some_and(|&byte| byte.is_ascii_digit() || byte == b';')
@@ -77,7 +97,6 @@ fn introducer(buf: &[u8], at: usize) -> Introducer {
 				_ => Introducer::Other,
 			}
 		},
-		Some(_) => Introducer::Other,
 	}
 }
 
@@ -85,12 +104,17 @@ fn introducer(buf: &[u8], at: usize) -> Introducer {
 /// without one, colored output included, skips the filter without copying.
 pub(super) fn may_hold_graphics(bytes: &[u8]) -> bool {
 	let mut from = 0;
-	while let Some(offset) = bytes[from..].find_byte(0x1b) {
-		let esc = from + offset;
-		if matches!(bytes.get(esc + 1), None | Some(b'_' | b'P')) {
+	while let Some(offset) = bytes[from..].find_byteset([0x1b, C1_LEAD]) {
+		let at = from + offset;
+		let next = bytes.get(at + 1).copied();
+		let candidate = match bytes[at] {
+			0x1b => matches!(next, None | Some(b'_' | b'P')),
+			_ => matches!(next, None | Some(C1_APC | C1_DCS)),
+		};
+		if candidate {
 			return true;
 		}
-		from = esc + 1;
+		from = at + 1;
 	}
 	false
 }
@@ -133,50 +157,60 @@ impl<W: Copy> GraphicsFilter<W> {
 		let mut cursor = 0;
 		while cursor < buf.len() {
 			match self.state {
-				State::FrameEsc => {
+				State::FrameEsc | State::FrameC1 => {
+					let terminator = if self.state == State::FrameEsc {
+						b'\\'
+					} else {
+						C1_ST
+					};
 					self.state = State::Frame;
-					if buf[cursor] == b'\\' {
+					if buf[cursor] == terminator {
 						self.state = State::Ground;
 						cursor += 1;
 						visible = cursor;
 					}
 				},
-				State::Frame => match buf[cursor..].find_byte(0x1b) {
+				State::Frame => match buf[cursor..].find_byteset([0x1b, C1_LEAD]) {
 					None => cursor = buf.len(),
 					Some(offset) => {
-						let esc = cursor + offset;
-						match buf.get(esc + 1) {
+						let at = cursor + offset;
+						let terminator = if buf[at] == 0x1b { b'\\' } else { C1_ST };
+						match buf.get(at + 1) {
 							None => {
-								self.state = State::FrameEsc;
+								self.state = if buf[at] == 0x1b {
+									State::FrameEsc
+								} else {
+									State::FrameC1
+								};
 								cursor = buf.len();
 							},
-							Some(b'\\') => {
+							Some(&byte) if byte == terminator => {
 								self.state = State::Ground;
-								cursor = esc + 2;
+								cursor = at + 2;
 								visible = cursor;
 							},
-							Some(_) => cursor = esc + 1,
+							Some(_) => cursor = at + 1,
 						}
 					},
 				},
-				State::Ground => match buf[cursor..].find_byte(0x1b) {
+				State::Ground => match buf[cursor..].find_byteset([0x1b, C1_LEAD]) {
 					None => cursor = buf.len(),
 					Some(offset) => {
-						let esc = cursor + offset;
-						match introducer(buf, esc) {
-							Introducer::Other => cursor = esc + 1,
+						let at = cursor + offset;
+						match introducer(buf, at) {
+							Introducer::Other => cursor = at + 1,
 							Introducer::Partial => {
-								visible_run(visible..esc);
-								self.held = buf[esc..].to_vec();
+								visible_run(visible..at);
+								self.held = buf[at..].to_vec();
 								self.held_writer = Some(match held_writer {
-									Some(held) if esc < split => held,
+									Some(held) if at < split => held,
 									_ => writer,
 								});
 								visible = buf.len();
 								cursor = buf.len();
 							},
 							Introducer::Frame(payload) => {
-								visible_run(visible..esc);
+								visible_run(visible..at);
 								self.state = State::Frame;
 								cursor = payload;
 							},
@@ -232,6 +266,27 @@ mod tests {
 			let mut journal = Journal::default();
 			write_in_chunks(&mut journal, stream.as_bytes(), size);
 			assert!(!journal.finish_output(u64::MAX, 0, 1), "chunk size {size}");
+			assert_eq!(
+				journaled(&journal).as_bstr(),
+				visible.as_bytes().as_bstr(),
+				"chunk size {size}"
+			);
+			assert!(journal.graphics.is_empty(), "chunk size {size}");
+		}
+	}
+
+	/// The bash tool's decoder also ends a frame at C1 ST (U+009C) and opens
+	/// one at C1 APC / DCS (U+009F `G`, U+0090 … `q`); text after a C1 ST must
+	/// survive, and other Latin-1 text sharing the `C2` lead byte stays visible.
+	#[test]
+	fn c1_forms_match_the_bash_tool_decoder() {
+		let stream = "a\u{a9}\u{a0}b\n\x1b_Ga=T,f=100;QUFB\u{9c}tail after C1 \
+		              ST\n\u{9f}Ga=T;QkJC\u{9c}x\n\u{90}1;1q#0~\x1b\\y\n\u{9f}Xkept\u{9c}\n";
+		let visible = "a\u{a9}\u{a0}b\ntail after C1 ST\nx\ny\n\u{9f}Xkept\u{9c}\n";
+		for size in [1, 2, 3, 5, stream.len()] {
+			let mut journal = Journal::default();
+			write_in_chunks(&mut journal, stream.as_bytes(), size);
+			journal.finish_output(u64::MAX, 0, 1);
 			assert_eq!(
 				journaled(&journal).as_bstr(),
 				visible.as_bytes().as_bstr(),
