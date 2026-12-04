@@ -33,6 +33,30 @@ const IMAGES = doc("ImageContent[]", "Images attached to the message.");
 
 export const rpcCommands: readonly RpcCommandSpec[] = [
 	{
+		name: "get_gitlab_diff_slice",
+		doc: "Preview one changed file from a GitLab merge request.",
+		params: { url: "string" },
+		result: { text: "string" },
+	},
+	{
+		name: "get_workspace_presets",
+		doc: "List effective saved model presets for a workspace without activating it.",
+		params: { cwd: "string" },
+		result: { names: "string[]" },
+	},
+	{
+		name: "get_mention_candidates",
+		doc: "Complete a composer mention in the current session.",
+		params: { token: "string" },
+		result: { items: "MentionCandidate[]" },
+	},
+	{
+		name: "review_foreign_config",
+		doc: "Inspect previously inherited configuration, or apply one explicit choice per detected tool.",
+		params: { "choices?": "Record<string, MigrationChoice>" },
+		result: { sources: "MigrationSource[]", kept: "number.integer", skipped: "string[]" },
+	},
+	{
 		name: "negotiate_protocol",
 		doc: "Switch the connection to a protocol version advertised by `ready`.",
 		params: { protocolVersion: "number.integer" },
@@ -85,6 +109,11 @@ export const rpcCommands: readonly RpcCommandSpec[] = [
 		doc: "Start a new session.",
 		params: { "parentSession?": "string" },
 		result: "CancellationResult",
+	},
+	{
+		name: "clear_context",
+		doc: "Clear the conversation in place, as the TUI's `/clear` does: the session id, title, model, settings and transcript file survive. Fails with `session_busy` while a response streams or a foreground bash/eval runs.",
+		result: { droppedCount: "number" },
 	},
 	{
 		name: "open_session",
@@ -230,6 +259,22 @@ export const rpcCommands: readonly RpcCommandSpec[] = [
 		unwrap: "cancelled",
 	},
 	{
+		name: "inspect_job_output",
+		doc: "Read a bounded tail for a background job and list its available output streams.",
+		params: { jobId: "string", "streamId?": "string" },
+		result: {
+			streams: "JobOutputStream[]",
+			"text?": "string",
+			truncated: "boolean",
+		},
+	},
+	{
+		name: "set_subagent_selection",
+		doc: "Change a live child agent's model via a permitted agent kind, or set its effort.",
+		params: { subagentId: "string", field: "'model' | 'effort'", value: "string" },
+		result: { model: "string", "effort?": "ConfiguredThinkingLevel" },
+	},
+	{
 		name: "steer_subagent",
 		doc: "Send a message to a running subagent as its user.",
 		params: { subagentId: "string", message: "string" },
@@ -338,7 +383,7 @@ export const rpcCommands: readonly RpcCommandSpec[] = [
 			"authHeader?": "boolean",
 			"headers?": "Record<string, string>",
 			"discoveryType?": doc(
-				"'ollama' | 'llama.cpp' | 'lm-studio' | 'openai-models-list' | 'proxy' | 'litellm'",
+				"'ollama' | 'llama.cpp' | 'lm-studio' | 'openai-models-list' | 'proxy' | 'litellm' | 'openrouter'",
 				"The server's model-list protocol; `openai-models-list` by default.",
 			),
 			"timeoutMs?": "number.integer",
@@ -402,6 +447,16 @@ export const rpcCommands: readonly RpcCommandSpec[] = [
 
 	{ name: "get_session_stats", doc: "Session statistics.", result: "SessionStats" },
 	{
+		name: "ensure_local_directory",
+		doc: "Create the host session's local artifact directory if needed.",
+		result: { directory: "string" },
+	},
+	{
+		name: "sync_editor_draft",
+		doc: "Set the current session's in-memory host editor snapshot for extensions.",
+		params: { sessionId: "string", text: "string" },
+	},
+	{
 		name: "get_session_lease",
 		doc: "Which of these sessions a running process (this one included) owns, probed without taking ownership. Ids in neither list are free; `unknown` could not be probed.",
 		params: { sessionIds: "string[]" },
@@ -423,7 +478,10 @@ export const rpcCommands: readonly RpcCommandSpec[] = [
 	{
 		name: "branch",
 		doc: "Branch the session at an entry.",
-		params: { entryId: "string" },
+		params: {
+			entryId: "string",
+			"interrupt?": doc("boolean", "Stop the active turn and discard queued input before branching."),
+		},
 		result: "BranchResult",
 	},
 	{
@@ -513,9 +571,9 @@ export const rpcCommands: readonly RpcCommandSpec[] = [
 	},
 	{
 		name: "logout",
-		doc: "Remove one stored credential; fails when it is no longer stored. `remainingSource` names auth that still applies.",
-		params: { providerId: "string", credentialId: "number.integer" },
-		result: { "remainingSource?": "string" },
+		doc: "Remove one stored credential. The default disconnect also requests provider revocation when supported. Use sign-out-local to remove it only on this device. remainingSource names auth that still applies; signOutError reports a provider revocation failure.",
+		params: { providerId: "string", credentialId: "number.integer", "action?": "'sign-out-local' | 'disconnect'" },
+		result: { "remainingSource?": "string", "signOutError?": "string" },
 	},
 
 	{

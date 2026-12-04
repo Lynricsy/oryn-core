@@ -16,8 +16,9 @@ import { THINKING_EFFORTS } from "@oh-my-pi/pi-catalog/effort";
 import { AUTO_THINKING, parseConfiguredThinkingLevel } from "../thinking/levels";
 import { type ConfiguredThinkingLevel } from "../utils/render-utils";
 import type { ModelRoleLookup } from "../modes/view-model/overlays/model-browser";
-import { isRecord } from "@oh-my-pi/pi-utils";
+import { errorMessage, isRecord } from "@oh-my-pi/pi-utils";
 import type { AgentSession } from "../session/agent-session";
+import type { SessionManager } from "../session/session-manager";
 import { cfgDefaultThinkingLevel } from "../session/settings";
 import { pickDefaultAvailableModel, resolveModelRoleValue, scopeAllowList } from "./model-resolver";
 import { cfgModelPresets, type ModelPreset } from "./model-settings";
@@ -64,6 +65,73 @@ export function getModelPreset(settings: Settings, name: string): PresetLookup {
 	if (!owned) return { kind: "missing" };
 	const parsed = parseModelPreset(owned.entry);
 	return typeof parsed === "string" ? { kind: "invalid", reason: parsed } : { kind: "found", preset: parsed };
+}
+
+/**
+ * Preset `name` for this process only. `--preset` seeds the runtime
+ * `modelRoles` and `defaultThinkingLevel` before a session resolves its models,
+ * writes nothing to config, and leaves the per-role flags to layer on top.
+ * The roles replace the whole record, as a switch does. A preset a project
+ * config owns routes the run but is marked untrusted, so its roles never
+ * widen the operator's model grants.
+ */
+export function applyModelPresetOverrides(
+	settings: Settings,
+	name: string,
+):
+	| { kind: "applied"; preset: ModelPreset; defaultThinkingLevel: ModelPreset["defaultThinkingLevel"] }
+	| Exclude<PresetLookup, { kind: "found" }> {
+	const owned = settings.getOwnedModelPreset(name);
+	if (!owned) return { kind: "missing" };
+	const preset = parseModelPreset(owned.entry);
+	if (typeof preset === "string") return { kind: "invalid", reason: preset };
+	applyPresetSnapshot(settings, preset, owned.source === "project");
+	return { kind: "applied", preset, defaultThinkingLevel: preset.defaultThinkingLevel };
+}
+
+function applyPresetSnapshot(settings: Settings, preset: ModelPreset, untrusted: boolean): void {
+	// `null` tombstones hide roles from lower layers. The preset's record wins whole.
+	const roles: Record<string, string | null> = {};
+	for (const role of Object.keys(settings.getModelRoles())) {
+		if (!Object.hasOwn(preset.modelRoles, role)) roles[role] = null;
+	}
+	Object.assign(roles, preset.modelRoles);
+	settings.overrideModelRolesWhole(roles, { untrusted });
+	if (preset.defaultThinkingLevel !== undefined) {
+		cfgDefaultThinkingLevel.override(settings, preset.defaultThinkingLevel);
+	}
+}
+
+const SESSION_PRESET = "desktop-launch-model-preset";
+
+export function recordSessionPreset(manager: SessionManager, preset: ModelPreset): void {
+	manager.appendCustomEntry(SESSION_PRESET, preset);
+}
+
+export function restoreSessionPreset(settings: Settings, manager: SessionManager): ModelPreset | undefined {
+	const entry = manager
+		.getBranchView()
+		.findLast(entry => entry.type === "custom" && entry.customType === SESSION_PRESET);
+	if (entry?.type !== "custom") return undefined;
+	const preset = parseModelPreset(entry.data);
+	if (typeof preset === "string") return undefined;
+	applyPresetSnapshot(settings, preset, true);
+	return preset;
+}
+
+/**
+ * Launch-side seeding for `--preset`: the preset's `defaultThinkingLevel`
+ * outranks the model's own default, matching `/modelpreset switch`, but an
+ * explicit `--thinking` or selector level still wins, and a restored session
+ * keeps the effort it saved.
+ */
+export function applyPresetLaunchThinkingLevel(
+	session: Pick<AgentSession, "setThinkingLevel">,
+	presetLevel: ConfiguredThinkingLevel | undefined,
+	explicitLevel: ConfiguredThinkingLevel | undefined,
+): void {
+	if (presetLevel === undefined || explicitLevel !== undefined || presetLevel === ThinkingLevel.Inherit) return;
+	session.setThinkingLevel(presetLevel);
 }
 
 /** Saved preset names, sorted; names a `--config`/runtime `null` tombstone hides are left out. */
@@ -233,16 +301,26 @@ export function roleModelCandidates(
 	return session.getAvailableModels(roleLookup);
 }
 
-function errorMessage(error: unknown): string {
-	return error instanceof Error ? error.message : String(error);
-}
-
 /** First authed model for a preset with no `default`, mirroring startup's automatic pick. */
 function pickAutomaticDefault(session: ModelPresetSession, candidates: Model[]): Model | undefined {
 	return pickDefaultAvailableModel(
 		candidates.filter(candidate => session.modelRegistry.hasConfiguredAuth(candidate)),
 		provider => session.modelRegistry.hasConcreteAuth(provider),
 	);
+}
+
+export function sessionPresetDefault(session: ModelPresetSession, settings: Settings) {
+	const candidates = roleModelCandidates(session);
+	const resolved = resolveModelRoleValue(settings.getModelRole("default"), candidates, { settings });
+	return {
+		model:
+			resolved.model && session.modelRegistry.hasConfiguredAuth(resolved.model)
+				? resolved.model
+				: pickAutomaticDefault(session, candidates),
+		thinking: resolved.explicitThinkingLevel
+			? resolved.thinkingLevel
+			: parseConfiguredThinkingLevel(cfgDefaultThinkingLevel.get(settings)),
+	};
 }
 
 /**

@@ -87,8 +87,11 @@ type ThinkingContent struct {
 	Thinking          string  `json:"thinking"`
 	ThinkingSignature *string `json:"thinkingSignature,omitempty"`
 	ItemID            *string `json:"itemId,omitempty"`
+	Summary           *bool   `json:"summary,omitempty"`
 	// Prose the model addressed to the user, returned by the provider as thinking; present it as answer text.
 	Narration *bool `json:"narration,omitempty"`
+	// Wall-clock duration of this thinking block in milliseconds.
+	Duration *float64 `json:"duration,omitempty"`
 	// Extra holds undeclared keys and declared keys whose value did not decode (that field stays zero).
 	// Encoding writes them back, over a declared field with the same key.
 	Extra map[string]json.RawMessage `json:"-"`
@@ -105,7 +108,9 @@ func (v *ThinkingContent) decodeFrom(raw map[string]json.RawMessage) error {
 	d.required("thinking", &out.Thinking)
 	d.optional("thinkingSignature", &out.ThinkingSignature)
 	d.optional("itemId", &out.ItemID)
+	d.optional("summary", &out.Summary)
 	d.optional("narration", &out.Narration)
+	d.optional("duration", &out.Duration)
 	out.Extra = d.rest()
 	if d.err != nil {
 		return d.err
@@ -497,6 +502,9 @@ type Usage struct {
 	Cttl            map[string]json.RawMessage `json:"cttl,omitempty"`
 	Server          map[string]json.RawMessage `json:"server,omitempty"`
 	Credits         map[string]json.RawMessage `json:"credits,omitempty"`
+	Aiu             map[string]json.RawMessage `json:"aiu,omitempty"`
+	// The model reports AI credits and this call's billing frame never arrived.
+	AiuMissing *bool `json:"aiuMissing,omitempty"`
 	// Extra holds undeclared keys and declared keys whose value did not decode (that field stays zero).
 	// Encoding writes them back, over a declared field with the same key.
 	Extra map[string]json.RawMessage `json:"-"`
@@ -522,6 +530,8 @@ func (v *Usage) decodeFrom(raw map[string]json.RawMessage) error {
 	d.optional("cttl", &out.Cttl)
 	d.optional("server", &out.Server)
 	d.optional("credits", &out.Credits)
+	d.optional("aiu", &out.Aiu)
+	d.optional("aiuMissing", &out.AiuMissing)
 	out.Extra = d.rest()
 	if d.err != nil {
 		return d.err
@@ -723,6 +733,7 @@ type ToolResultMessage struct {
 	Attribution *Attribution    `json:"attribution,omitempty"`
 	PrunedAt    *float64        `json:"prunedAt,omitempty"`
 	Useless     *bool           `json:"useless,omitempty"`
+	Noop        *bool           `json:"noop,omitempty"`
 	// Extra holds undeclared keys and declared keys whose value did not decode (that field stays zero).
 	// Encoding writes them back, over a declared field with the same key.
 	Extra map[string]json.RawMessage `json:"-"`
@@ -745,6 +756,7 @@ func (v *ToolResultMessage) decodeFrom(raw map[string]json.RawMessage) error {
 	d.optional("attribution", &out.Attribution)
 	d.optional("prunedAt", &out.PrunedAt)
 	d.optional("useless", &out.Useless)
+	d.optional("noop", &out.Noop)
 	out.Extra = d.rest()
 	if d.err != nil {
 		return d.err
@@ -1892,6 +1904,96 @@ func (v *ModelInfo) decodeFrom(raw map[string]json.RawMessage) error {
 	return nil
 }
 
+type MigrationChoice string
+
+const (
+	MigrationChoiceCopy    MigrationChoice = "copy"
+	MigrationChoiceSymlink MigrationChoice = "symlink"
+	MigrationChoiceSkip    MigrationChoice = "skip"
+)
+
+func (v *MigrationChoice) UnmarshalJSON(data []byte) error {
+	s, err := decodeString(data, "MigrationChoice")
+	if err != nil {
+		return err
+	}
+	switch value := MigrationChoice(s); value {
+	case MigrationChoiceCopy, MigrationChoiceSymlink, MigrationChoiceSkip:
+		*v = value
+		return nil
+	}
+	return unknownValue("MigrationChoice", s)
+}
+
+type MigrationItem struct {
+	Name string `json:"name"`
+	Kind string `json:"kind"`
+}
+
+func (v *MigrationItem) UnmarshalJSON(data []byte) error {
+	return decodeWith(data, "MigrationItem", v.decodeFrom)
+}
+
+func (v *MigrationItem) decodeFrom(raw map[string]json.RawMessage) error {
+	var out MigrationItem
+	d := fieldDecoder{raw: raw, owner: "MigrationItem"}
+	d.required("name", &out.Name)
+	d.required("kind", &out.Kind)
+	if d.err != nil {
+		return d.err
+	}
+	*v = out
+	return nil
+}
+
+type MigrationSource struct {
+	Name  string          `json:"name"`
+	Items []MigrationItem `json:"items"`
+	Notes []string        `json:"notes"`
+}
+
+func (v *MigrationSource) UnmarshalJSON(data []byte) error {
+	return decodeWith(data, "MigrationSource", v.decodeFrom)
+}
+
+func (v *MigrationSource) decodeFrom(raw map[string]json.RawMessage) error {
+	var out MigrationSource
+	d := fieldDecoder{raw: raw, owner: "MigrationSource"}
+	d.required("name", &out.Name)
+	d.required("items", &out.Items)
+	d.required("notes", &out.Notes)
+	if d.err != nil {
+		return d.err
+	}
+	*v = out
+	return nil
+}
+
+type MentionCandidate struct {
+	Value       string  `json:"value"`
+	Label       string  `json:"label"`
+	Group       string  `json:"group"`
+	Description *string `json:"description,omitempty"`
+}
+
+func (v *MentionCandidate) UnmarshalJSON(data []byte) error {
+	return decodeWith(data, "MentionCandidate", v.decodeFrom)
+}
+
+func (v *MentionCandidate) decodeFrom(raw map[string]json.RawMessage) error {
+	var out MentionCandidate
+	d := fieldDecoder{raw: raw, owner: "MentionCandidate"}
+	d.required("value", &out.Value)
+	d.required("label", &out.Label)
+	d.required("group", &out.Group)
+	d.optional("description", &out.Description)
+	if d.err != nil {
+		return d.err
+	}
+	*v = out
+	return nil
+}
+
 type QueueMode string
 
 const (
@@ -2241,11 +2343,11 @@ func (v *ContextUsage) decodeFrom(raw map[string]json.RawMessage) error {
 	return nil
 }
 
-// Displayable queue-chip text for pending user-authored messages; accepted verbatim by `remove_queued_message`.
+// Displayable queue-chip text for pending user-authored messages; accepted verbatim by `remove_queued_message`. Input the agent already took leads its list until the transcript records it.
 type QueuedMessagesState struct {
 	Steering []string `json:"steering"`
 	FollowUp []string `json:"followUp"`
-	// Leading `steering` entries are live steering already sent into the streaming response; `remove_queued_message` cannot reach them.
+	// Leading `steering` entries the agent already took (live steering inside the streaming response, or steering on its way into the next request); `remove_queued_message` cannot reach them.
 	LiveSteered int64 `json:"liveSteered"`
 }
 
@@ -2667,8 +2769,10 @@ type BashResult struct {
 	// The command ended in another directory than it started in; the next command starts in its own cwd.
 	MovedCwd *bool `json:"movedCwd,omitempty"`
 	// The command ended with `set -e` on; the next command starts with it off.
-	Errexit *bool          `json:"errexit,omitempty"`
-	Images  []ImageContent `json:"images,omitempty"`
+	Errexit *bool `json:"errexit,omitempty"`
+	// The command ended through `exit` or `set -e`: the termination path, not a claim about what was left; a trailing `exit` sets it too.
+	Exited *bool          `json:"exited,omitempty"`
+	Images []ImageContent `json:"images,omitempty"`
 	// The embedded shell's final `ShellTrace` of the run; only when the caller asked for one.
 	Trace map[string]json.RawMessage `json:"trace,omitempty"`
 	// Set when the command overlapped another one on the session's persistent shell and ran in a fork of it.
@@ -2704,6 +2808,7 @@ func (v *BashResult) decodeFrom(raw map[string]json.RawMessage) error {
 	d.optional("workingDir", &out.WorkingDir)
 	d.optional("movedCwd", &out.MovedCwd)
 	d.optional("errexit", &out.Errexit)
+	d.optional("exited", &out.Exited)
 	d.optional("images", &out.Images)
 	d.optional("trace", &out.Trace)
 	d.optional("fork", &out.Fork)
@@ -3140,6 +3245,51 @@ func (v *BranchMessage) decodeFrom(raw map[string]json.RawMessage) error {
 	return nil
 }
 
+type JobOutputStream struct {
+	ID       string              `json:"id"`
+	Kind     JobOutputStreamKind `json:"kind"`
+	Producer string              `json:"producer"`
+	Consumer string              `json:"consumer"`
+}
+
+func (v *JobOutputStream) UnmarshalJSON(data []byte) error {
+	return decodeWith(data, "JobOutputStream", v.decodeFrom)
+}
+
+func (v *JobOutputStream) decodeFrom(raw map[string]json.RawMessage) error {
+	var out JobOutputStream
+	d := fieldDecoder{raw: raw, owner: "JobOutputStream"}
+	d.required("id", &out.ID)
+	d.required("kind", &out.Kind)
+	d.required("producer", &out.Producer)
+	d.required("consumer", &out.Consumer)
+	if d.err != nil {
+		return d.err
+	}
+	*v = out
+	return nil
+}
+
+type JobOutputStreamKind string
+
+const (
+	JobOutputStreamKindPipe JobOutputStreamKind = "pipe"
+	JobOutputStreamKindFile JobOutputStreamKind = "file"
+)
+
+func (v *JobOutputStreamKind) UnmarshalJSON(data []byte) error {
+	s, err := decodeString(data, "JobOutputStreamKind")
+	if err != nil {
+		return err
+	}
+	switch value := JobOutputStreamKind(s); value {
+	case JobOutputStreamKindPipe, JobOutputStreamKindFile:
+		*v = value
+		return nil
+	}
+	return unknownValue("JobOutputStreamKind", s)
+}
+
 type BranchResult struct {
 	Text      string `json:"text"`
 	Cancelled bool   `json:"cancelled"`
@@ -3427,19 +3577,45 @@ func (v *PromptCacheStatusTier) UnmarshalJSON(data []byte) error {
 	return unknownValue("PromptCacheStatusTier", s)
 }
 
+type SessionAiu struct {
+	// Reported charge in nano-AIU (1e9 = 1 AI credit).
+	Nano float64 `json:"nano"`
+	// Calls whose billing frame never arrived; positive makes `nano` a lower bound.
+	UnknownCalls int64 `json:"unknownCalls"`
+}
+
+func (v *SessionAiu) UnmarshalJSON(data []byte) error {
+	return decodeWith(data, "SessionAiu", v.decodeFrom)
+}
+
+func (v *SessionAiu) decodeFrom(raw map[string]json.RawMessage) error {
+	var out SessionAiu
+	d := fieldDecoder{raw: raw, owner: "SessionAiu"}
+	d.required("nano", &out.Nano)
+	d.required("unknownCalls", &out.UnknownCalls)
+	if d.err != nil {
+		return d.err
+	}
+	*v = out
+	return nil
+}
+
 type SessionStats struct {
-	SessionID         string             `json:"sessionId"`
-	UserMessages      int64              `json:"userMessages"`
-	AssistantMessages int64              `json:"assistantMessages"`
-	ToolCalls         int64              `json:"toolCalls"`
-	ToolResults       int64              `json:"toolResults"`
-	TotalMessages     int64              `json:"totalMessages"`
-	Tokens            TokenUsage         `json:"tokens"`
-	PremiumRequests   float64            `json:"premiumRequests"`
-	Cost              float64            `json:"cost"`
-	SessionFile       *string            `json:"sessionFile,omitempty"`
-	Credits           *SessionCredits    `json:"credits,omitempty"`
-	RoutedModels      map[string]float64 `json:"routedModels,omitempty"`
+	SessionID         string          `json:"sessionId"`
+	UserMessages      int64           `json:"userMessages"`
+	AssistantMessages int64           `json:"assistantMessages"`
+	ToolCalls         int64           `json:"toolCalls"`
+	ToolResults       int64           `json:"toolResults"`
+	TotalMessages     int64           `json:"totalMessages"`
+	Tokens            TokenUsage      `json:"tokens"`
+	PremiumRequests   float64         `json:"premiumRequests"`
+	Cost              float64         `json:"cost"`
+	LocalDirectory    *string         `json:"localDirectory,omitempty"`
+	SessionFile       *string         `json:"sessionFile,omitempty"`
+	Credits           *SessionCredits `json:"credits,omitempty"`
+	// Server-reported AI credits of the session and its subagent tree.
+	Aiu          *SessionAiu        `json:"aiu,omitempty"`
+	RoutedModels map[string]float64 `json:"routedModels,omitempty"`
 	// Failed edits by the engine's `errorKind`.
 	EditRejections map[string]float64 `json:"editRejections,omitempty"`
 	ContextUsage   *ContextUsage      `json:"contextUsage,omitempty"`
@@ -3463,8 +3639,10 @@ func (v *SessionStats) decodeFrom(raw map[string]json.RawMessage) error {
 	d.required("tokens", &out.Tokens)
 	d.required("premiumRequests", &out.PremiumRequests)
 	d.required("cost", &out.Cost)
+	d.optional("localDirectory", &out.LocalDirectory)
 	d.optional("sessionFile", &out.SessionFile)
 	d.optional("credits", &out.Credits)
+	d.optional("aiu", &out.Aiu)
 	d.optional("routedModels", &out.RoutedModels)
 	d.optional("editRejections", &out.EditRejections)
 	d.optional("contextUsage", &out.ContextUsage)
@@ -3818,6 +3996,8 @@ type LogoutAccount struct {
 	Detail       string            `json:"detail"`
 	Type         LogoutAccountType `json:"type"`
 	Active       bool              `json:"active"`
+	// Present when signing out can also disconnect the account at the provider.
+	Connection *LogoutAccountConnection `json:"connection,omitempty"`
 }
 
 func (v *LogoutAccount) UnmarshalJSON(data []byte) error {
@@ -3833,6 +4013,7 @@ func (v *LogoutAccount) decodeFrom(raw map[string]json.RawMessage) error {
 	d.required("detail", &out.Detail)
 	d.required("type", &out.Type)
 	d.required("active", &out.Active)
+	d.optional("connection", &out.Connection)
 	if d.err != nil {
 		return d.err
 	}
@@ -3858,6 +4039,50 @@ func (v *LogoutAccountType) UnmarshalJSON(data []byte) error {
 		return nil
 	}
 	return unknownValue("LogoutAccountType", s)
+}
+
+type LogoutAccountConnection struct {
+	// Label for the action that disconnects the account at the provider.
+	DisconnectLabel string `json:"disconnectLabel"`
+	// Provider page where the connection can be managed.
+	Manage *LogoutAccountLink `json:"manage,omitempty"`
+}
+
+func (v *LogoutAccountConnection) UnmarshalJSON(data []byte) error {
+	return decodeWith(data, "LogoutAccountConnection", v.decodeFrom)
+}
+
+func (v *LogoutAccountConnection) decodeFrom(raw map[string]json.RawMessage) error {
+	var out LogoutAccountConnection
+	d := fieldDecoder{raw: raw, owner: "LogoutAccountConnection"}
+	d.required("disconnectLabel", &out.DisconnectLabel)
+	d.optional("manage", &out.Manage)
+	if d.err != nil {
+		return d.err
+	}
+	*v = out
+	return nil
+}
+
+type LogoutAccountLink struct {
+	Label string `json:"label"`
+	URL   string `json:"url"`
+}
+
+func (v *LogoutAccountLink) UnmarshalJSON(data []byte) error {
+	return decodeWith(data, "LogoutAccountLink", v.decodeFrom)
+}
+
+func (v *LogoutAccountLink) decodeFrom(raw map[string]json.RawMessage) error {
+	var out LogoutAccountLink
+	d := fieldDecoder{raw: raw, owner: "LogoutAccountLink"}
+	d.required("label", &out.Label)
+	d.required("url", &out.URL)
+	if d.err != nil {
+		return d.err
+	}
+	*v = out
+	return nil
 }
 
 type HandoffResult struct {
@@ -4955,7 +5180,7 @@ func (v GoalUpdatedEvent) MarshalJSON() ([]byte, error) {
 type QueueUpdateEvent struct {
 	Steering []string `json:"steering"`
 	FollowUp []string `json:"followUp"`
-	// Leading `steering` entries are live steering already sent into the streaming response; `remove_queued_message` cannot reach them.
+	// Leading `steering` entries the agent already took (live steering inside the streaming response, or steering on its way into the next request); `remove_queued_message` cannot reach them.
 	LiveSteered int64 `json:"liveSteered"`
 }
 
@@ -6298,6 +6523,7 @@ const (
 	FormSpanStyleCode   FormSpanStyle = "code"
 	FormSpanStyleStrong FormSpanStyle = "strong"
 	FormSpanStyleEm     FormSpanStyle = "em"
+	FormSpanStyleMark   FormSpanStyle = "mark"
 )
 
 func (v *FormSpanStyle) UnmarshalJSON(data []byte) error {
@@ -6306,7 +6532,7 @@ func (v *FormSpanStyle) UnmarshalJSON(data []byte) error {
 		return err
 	}
 	switch value := FormSpanStyle(s); value {
-	case FormSpanStyleCode, FormSpanStyleStrong, FormSpanStyleEm:
+	case FormSpanStyleCode, FormSpanStyleStrong, FormSpanStyleEm, FormSpanStyleMark:
 		*v = value
 		return nil
 	}
@@ -6854,9 +7080,213 @@ func (v SetTitleUiRequest) MarshalJSON() ([]byte, error) {
 	return encodeObject(plain(v), `"type":"extension_ui_request","method":"setTitle"`, nil)
 }
 
-type SetEditorTextUiRequest struct {
-	ID   string `json:"id"`
+type SetWorkingMessageUiRequest struct {
+	ID      string  `json:"id"`
+	Message *string `json:"message,omitempty"`
+}
+
+func (v *SetWorkingMessageUiRequest) UnmarshalJSON(data []byte) error {
+	return decodeWith(data, "SetWorkingMessageUiRequest", v.decodeFrom)
+}
+
+func (v *SetWorkingMessageUiRequest) decodeFrom(raw map[string]json.RawMessage) error {
+	var out SetWorkingMessageUiRequest
+	d := fieldDecoder{raw: raw, owner: "SetWorkingMessageUiRequest"}
+	d.constant("type", "extension_ui_request")
+	d.required("id", &out.ID)
+	d.constant("method", "setWorkingMessage")
+	d.optional("message", &out.Message)
+	if d.err != nil {
+		return d.err
+	}
+	*v = out
+	return nil
+}
+
+func (v SetWorkingMessageUiRequest) MarshalJSON() ([]byte, error) {
+	type plain SetWorkingMessageUiRequest
+	return encodeObject(plain(v), `"type":"extension_ui_request","method":"setWorkingMessage"`, nil)
+}
+
+type SetPanelUiRequest struct {
+	ID       string                    `json:"id"`
+	Position SetPanelUiRequestPosition `json:"position"`
+	Lines    []string                  `json:"lines,omitempty"`
+}
+
+func (v *SetPanelUiRequest) UnmarshalJSON(data []byte) error {
+	return decodeWith(data, "SetPanelUiRequest", v.decodeFrom)
+}
+
+func (v *SetPanelUiRequest) decodeFrom(raw map[string]json.RawMessage) error {
+	var out SetPanelUiRequest
+	d := fieldDecoder{raw: raw, owner: "SetPanelUiRequest"}
+	d.constant("type", "extension_ui_request")
+	d.required("id", &out.ID)
+	d.constant("method", "setPanel")
+	d.required("position", &out.Position)
+	d.optional("lines", &out.Lines)
+	if d.err != nil {
+		return d.err
+	}
+	*v = out
+	return nil
+}
+
+func (v SetPanelUiRequest) MarshalJSON() ([]byte, error) {
+	type plain SetPanelUiRequest
+	return encodeObject(plain(v), `"type":"extension_ui_request","method":"setPanel"`, nil)
+}
+
+type SetPanelUiRequestPosition string
+
+const (
+	SetPanelUiRequestPositionHeader SetPanelUiRequestPosition = "header"
+	SetPanelUiRequestPositionFooter SetPanelUiRequestPosition = "footer"
+)
+
+func (v *SetPanelUiRequestPosition) UnmarshalJSON(data []byte) error {
+	s, err := decodeString(data, "SetPanelUiRequestPosition")
+	if err != nil {
+		return err
+	}
+	switch value := SetPanelUiRequestPosition(s); value {
+	case SetPanelUiRequestPositionHeader, SetPanelUiRequestPositionFooter:
+		*v = value
+		return nil
+	}
+	return unknownValue("SetPanelUiRequestPosition", s)
+}
+
+type CustomTextRow struct {
 	Text string `json:"text"`
+}
+
+func (v *CustomTextRow) UnmarshalJSON(data []byte) error {
+	return decodeWith(data, "CustomTextRow", v.decodeFrom)
+}
+
+func (v *CustomTextRow) decodeFrom(raw map[string]json.RawMessage) error {
+	var out CustomTextRow
+	d := fieldDecoder{raw: raw, owner: "CustomTextRow"}
+	d.constant("kind", "text")
+	d.required("text", &out.Text)
+	if d.err != nil {
+		return d.err
+	}
+	*v = out
+	return nil
+}
+
+func (v CustomTextRow) MarshalJSON() ([]byte, error) {
+	type plain CustomTextRow
+	return encodeObject(plain(v), `"kind":"text"`, nil)
+}
+
+type CustomButtonRow struct {
+	ID       string `json:"id"`
+	Text     string `json:"text"`
+	Disabled bool   `json:"disabled"`
+}
+
+func (v *CustomButtonRow) UnmarshalJSON(data []byte) error {
+	return decodeWith(data, "CustomButtonRow", v.decodeFrom)
+}
+
+func (v *CustomButtonRow) decodeFrom(raw map[string]json.RawMessage) error {
+	var out CustomButtonRow
+	d := fieldDecoder{raw: raw, owner: "CustomButtonRow"}
+	d.constant("kind", "button")
+	d.required("id", &out.ID)
+	d.required("text", &out.Text)
+	d.required("disabled", &out.Disabled)
+	if d.err != nil {
+		return d.err
+	}
+	*v = out
+	return nil
+}
+
+func (v CustomButtonRow) MarshalJSON() ([]byte, error) {
+	type plain CustomButtonRow
+	return encodeObject(plain(v), `"kind":"button"`, nil)
+}
+
+type CustomViewRow struct {
+	// Value holds one variant, chosen by "kind" on decode.
+	Value CustomViewRowVariant
+}
+
+// CustomViewRowVariant is implemented by the types CustomViewRow can hold.
+type CustomViewRowVariant interface {
+	isCustomViewRow()
+}
+
+func (CustomTextRow) isCustomViewRow()   {}
+func (CustomButtonRow) isCustomViewRow() {}
+
+func (v CustomViewRow) MarshalJSON() ([]byte, error) {
+	return encodeVariant("CustomViewRow", v.Value)
+}
+
+func (v *CustomViewRow) UnmarshalJSON(data []byte) error {
+	return decodeWith(data, "CustomViewRow", v.decodeFrom)
+}
+
+func (v *CustomViewRow) decodeFrom(raw map[string]json.RawMessage) error {
+	tag, err := unionTag(raw, "CustomViewRow", "kind")
+	if err != nil {
+		return err
+	}
+	var value CustomViewRowVariant
+	switch tag {
+	case "text":
+		value, err = decodeVariant[CustomTextRow](raw)
+	case "button":
+		value, err = decodeVariant[CustomButtonRow](raw)
+	default:
+		return unknownValue("CustomViewRow.kind", tag)
+	}
+	if err != nil {
+		return err
+	}
+	v.Value = value
+	return nil
+}
+
+type CustomViewUiRequest struct {
+	ID   string          `json:"id"`
+	Rows []CustomViewRow `json:"rows"`
+}
+
+func (v *CustomViewUiRequest) UnmarshalJSON(data []byte) error {
+	return decodeWith(data, "CustomViewUiRequest", v.decodeFrom)
+}
+
+func (v *CustomViewUiRequest) decodeFrom(raw map[string]json.RawMessage) error {
+	var out CustomViewUiRequest
+	d := fieldDecoder{raw: raw, owner: "CustomViewUiRequest"}
+	d.constant("type", "extension_ui_request")
+	d.required("id", &out.ID)
+	d.constant("method", "customView")
+	d.required("rows", &out.Rows)
+	if d.err != nil {
+		return d.err
+	}
+	*v = out
+	return nil
+}
+
+func (v CustomViewUiRequest) MarshalJSON() ([]byte, error) {
+	type plain CustomViewUiRequest
+	return encodeObject(plain(v), `"type":"extension_ui_request","method":"customView"`, nil)
+}
+
+type SetEditorTextUiRequest struct {
+	ID        string                           `json:"id"`
+	Text      string                           `json:"text"`
+	Operation *SetEditorTextUiRequestOperation `json:"operation,omitempty"`
+	SessionID *string                          `json:"sessionId,omitempty"`
 }
 
 func (v *SetEditorTextUiRequest) UnmarshalJSON(data []byte) error {
@@ -6870,6 +7300,8 @@ func (v *SetEditorTextUiRequest) decodeFrom(raw map[string]json.RawMessage) erro
 	d.required("id", &out.ID)
 	d.constant("method", "set_editor_text")
 	d.required("text", &out.Text)
+	d.optional("operation", &out.Operation)
+	d.optional("sessionId", &out.SessionID)
 	if d.err != nil {
 		return d.err
 	}
@@ -6880,6 +7312,26 @@ func (v *SetEditorTextUiRequest) decodeFrom(raw map[string]json.RawMessage) erro
 func (v SetEditorTextUiRequest) MarshalJSON() ([]byte, error) {
 	type plain SetEditorTextUiRequest
 	return encodeObject(plain(v), `"type":"extension_ui_request","method":"set_editor_text"`, nil)
+}
+
+type SetEditorTextUiRequestOperation string
+
+const (
+	SetEditorTextUiRequestOperationInsert  SetEditorTextUiRequestOperation = "insert"
+	SetEditorTextUiRequestOperationReplace SetEditorTextUiRequestOperation = "replace"
+)
+
+func (v *SetEditorTextUiRequestOperation) UnmarshalJSON(data []byte) error {
+	s, err := decodeString(data, "SetEditorTextUiRequestOperation")
+	if err != nil {
+		return err
+	}
+	switch value := SetEditorTextUiRequestOperation(s); value {
+	case SetEditorTextUiRequestOperationInsert, SetEditorTextUiRequestOperationReplace:
+		*v = value
+		return nil
+	}
+	return unknownValue("SetEditorTextUiRequestOperation", s)
 }
 
 type OpenUrlUiRequest struct {
@@ -6926,19 +7378,22 @@ type ExtensionUiRequestVariant interface {
 	isExtensionUiRequest()
 }
 
-func (SelectUiRequest) isExtensionUiRequest()        {}
-func (ConfirmUiRequest) isExtensionUiRequest()       {}
-func (InputUiRequest) isExtensionUiRequest()         {}
-func (EditorUiRequest) isExtensionUiRequest()        {}
-func (AskUiRequest) isExtensionUiRequest()           {}
-func (FormUiRequest) isExtensionUiRequest()          {}
-func (CancelUiRequest) isExtensionUiRequest()        {}
-func (NotifyUiRequest) isExtensionUiRequest()        {}
-func (SetStatusUiRequest) isExtensionUiRequest()     {}
-func (SetWidgetUiRequest) isExtensionUiRequest()     {}
-func (SetTitleUiRequest) isExtensionUiRequest()      {}
-func (SetEditorTextUiRequest) isExtensionUiRequest() {}
-func (OpenUrlUiRequest) isExtensionUiRequest()       {}
+func (SelectUiRequest) isExtensionUiRequest()            {}
+func (ConfirmUiRequest) isExtensionUiRequest()           {}
+func (InputUiRequest) isExtensionUiRequest()             {}
+func (EditorUiRequest) isExtensionUiRequest()            {}
+func (AskUiRequest) isExtensionUiRequest()               {}
+func (FormUiRequest) isExtensionUiRequest()              {}
+func (CancelUiRequest) isExtensionUiRequest()            {}
+func (NotifyUiRequest) isExtensionUiRequest()            {}
+func (SetStatusUiRequest) isExtensionUiRequest()         {}
+func (SetWidgetUiRequest) isExtensionUiRequest()         {}
+func (SetTitleUiRequest) isExtensionUiRequest()          {}
+func (SetWorkingMessageUiRequest) isExtensionUiRequest() {}
+func (SetPanelUiRequest) isExtensionUiRequest()          {}
+func (CustomViewUiRequest) isExtensionUiRequest()        {}
+func (SetEditorTextUiRequest) isExtensionUiRequest()     {}
+func (OpenUrlUiRequest) isExtensionUiRequest()           {}
 
 func (v ExtensionUiRequest) MarshalJSON() ([]byte, error) {
 	return encodeVariant("ExtensionUiRequest", v.Value)
@@ -6977,6 +7432,12 @@ func (v *ExtensionUiRequest) decodeFrom(raw map[string]json.RawMessage) error {
 		value, err = decodeVariant[SetWidgetUiRequest](raw)
 	case "setTitle":
 		value, err = decodeVariant[SetTitleUiRequest](raw)
+	case "setWorkingMessage":
+		value, err = decodeVariant[SetWorkingMessageUiRequest](raw)
+	case "setPanel":
+		value, err = decodeVariant[SetPanelUiRequest](raw)
+	case "customView":
+		value, err = decodeVariant[CustomViewUiRequest](raw)
 	case "set_editor_text":
 		value, err = decodeVariant[SetEditorTextUiRequest](raw)
 	case "open_url":
@@ -7040,6 +7501,33 @@ func (v *ValueUiResponse) decodeFrom(raw map[string]json.RawMessage) error {
 
 func (v ValueUiResponse) MarshalJSON() ([]byte, error) {
 	type plain ValueUiResponse
+	return encodeObject(plain(v), `"type":"extension_ui_response"`, nil)
+}
+
+type ActionUiResponse struct {
+	ID       string `json:"id"`
+	ActionID string `json:"actionId"`
+}
+
+func (v *ActionUiResponse) UnmarshalJSON(data []byte) error {
+	return decodeWith(data, "ActionUiResponse", v.decodeFrom)
+}
+
+func (v *ActionUiResponse) decodeFrom(raw map[string]json.RawMessage) error {
+	var out ActionUiResponse
+	d := fieldDecoder{raw: raw, owner: "ActionUiResponse"}
+	d.constant("type", "extension_ui_response")
+	d.required("id", &out.ID)
+	d.required("actionId", &out.ActionID)
+	if d.err != nil {
+		return d.err
+	}
+	*v = out
+	return nil
+}
+
+func (v ActionUiResponse) MarshalJSON() ([]byte, error) {
+	type plain ActionUiResponse
 	return encodeObject(plain(v), `"type":"extension_ui_response"`, nil)
 }
 
@@ -7159,7 +7647,7 @@ func (v FormUiResponse) MarshalJSON() ([]byte, error) {
 // Answers a `form` request with the submitted form data.
 type DataUiResponse struct {
 	ID string `json:"id"`
-	// Submitted values by control `name`: a string, a number, or a string array.
+	// Submitted values by control `name`: a string, a number, a string array, or a `<booldeck>` card's boolean (skipped cards omitted).
 	Data map[string]json.RawMessage `json:"data"`
 }
 
@@ -7197,6 +7685,7 @@ type ExtensionUiResponseVariant interface {
 }
 
 func (ValueUiResponse) isExtensionUiResponse()   {}
+func (ActionUiResponse) isExtensionUiResponse()  {}
 func (ConfirmUiResponse) isExtensionUiResponse() {}
 func (CancelUiResponse) isExtensionUiResponse()  {}
 func (AnswersUiResponse) isExtensionUiResponse() {}
@@ -7271,6 +7760,7 @@ type HostToolResultPayload struct {
 	Details          json.RawMessage            `json:"details,omitempty"`
 	IsError          *bool                      `json:"isError,omitempty"`
 	Useless          *bool                      `json:"useless,omitempty"`
+	Noop             *bool                      `json:"noop,omitempty"`
 	ProviderMetadata map[string]json.RawMessage `json:"providerMetadata,omitempty"`
 }
 
@@ -7285,6 +7775,7 @@ func (v *HostToolResultPayload) decodeFrom(raw map[string]json.RawMessage) error
 	d.optional("details", &out.Details)
 	d.optional("isError", &out.IsError)
 	d.optional("useless", &out.Useless)
+	d.optional("noop", &out.Noop)
 	d.optional("providerMetadata", &out.ProviderMetadata)
 	if d.err != nil {
 		return d.err
@@ -7551,6 +8042,7 @@ type RpcInboundVariant interface {
 }
 
 func (ValueUiResponse) isRpcInbound()   {}
+func (ActionUiResponse) isRpcInbound()  {}
 func (ConfirmUiResponse) isRpcInbound() {}
 func (CancelUiResponse) isRpcInbound()  {}
 func (AnswersUiResponse) isRpcInbound() {}
@@ -8095,6 +8587,86 @@ func (v *RpcServerFrame) UnmarshalJSON(data []byte) error {
 	return nil
 }
 
+type GetGitlabDiffSliceResult struct {
+	Text string `json:"text"`
+}
+
+func (v *GetGitlabDiffSliceResult) UnmarshalJSON(data []byte) error {
+	return decodeWith(data, "GetGitlabDiffSliceResult", v.decodeFrom)
+}
+
+func (v *GetGitlabDiffSliceResult) decodeFrom(raw map[string]json.RawMessage) error {
+	var out GetGitlabDiffSliceResult
+	d := fieldDecoder{raw: raw, owner: "GetGitlabDiffSliceResult"}
+	d.required("text", &out.Text)
+	if d.err != nil {
+		return d.err
+	}
+	*v = out
+	return nil
+}
+
+type GetWorkspacePresetsResult struct {
+	Names []string `json:"names"`
+}
+
+func (v *GetWorkspacePresetsResult) UnmarshalJSON(data []byte) error {
+	return decodeWith(data, "GetWorkspacePresetsResult", v.decodeFrom)
+}
+
+func (v *GetWorkspacePresetsResult) decodeFrom(raw map[string]json.RawMessage) error {
+	var out GetWorkspacePresetsResult
+	d := fieldDecoder{raw: raw, owner: "GetWorkspacePresetsResult"}
+	d.required("names", &out.Names)
+	if d.err != nil {
+		return d.err
+	}
+	*v = out
+	return nil
+}
+
+type GetMentionCandidatesResult struct {
+	Items []MentionCandidate `json:"items"`
+}
+
+func (v *GetMentionCandidatesResult) UnmarshalJSON(data []byte) error {
+	return decodeWith(data, "GetMentionCandidatesResult", v.decodeFrom)
+}
+
+func (v *GetMentionCandidatesResult) decodeFrom(raw map[string]json.RawMessage) error {
+	var out GetMentionCandidatesResult
+	d := fieldDecoder{raw: raw, owner: "GetMentionCandidatesResult"}
+	d.required("items", &out.Items)
+	if d.err != nil {
+		return d.err
+	}
+	*v = out
+	return nil
+}
+
+type ReviewForeignConfigResult struct {
+	Sources []MigrationSource `json:"sources"`
+	Kept    int64             `json:"kept"`
+	Skipped []string          `json:"skipped"`
+}
+
+func (v *ReviewForeignConfigResult) UnmarshalJSON(data []byte) error {
+	return decodeWith(data, "ReviewForeignConfigResult", v.decodeFrom)
+}
+
+func (v *ReviewForeignConfigResult) decodeFrom(raw map[string]json.RawMessage) error {
+	var out ReviewForeignConfigResult
+	d := fieldDecoder{raw: raw, owner: "ReviewForeignConfigResult"}
+	d.required("sources", &out.Sources)
+	d.required("kept", &out.Kept)
+	d.required("skipped", &out.Skipped)
+	if d.err != nil {
+		return d.err
+	}
+	*v = out
+	return nil
+}
+
 type NegotiateProtocolResult struct {
 	ProtocolVersion int64 `json:"protocolVersion"`
 }
@@ -8126,6 +8698,25 @@ func (v *AbortAndDeliverQueueResult) decodeFrom(raw map[string]json.RawMessage) 
 	var out AbortAndDeliverQueueResult
 	d := fieldDecoder{raw: raw, owner: "AbortAndDeliverQueueResult"}
 	d.required("aborted", &out.Aborted)
+	if d.err != nil {
+		return d.err
+	}
+	*v = out
+	return nil
+}
+
+type ClearContextResult struct {
+	DroppedCount float64 `json:"droppedCount"`
+}
+
+func (v *ClearContextResult) UnmarshalJSON(data []byte) error {
+	return decodeWith(data, "ClearContextResult", v.decodeFrom)
+}
+
+func (v *ClearContextResult) decodeFrom(raw map[string]json.RawMessage) error {
+	var out ClearContextResult
+	d := fieldDecoder{raw: raw, owner: "ClearContextResult"}
+	d.required("droppedCount", &out.DroppedCount)
 	if d.err != nil {
 		return d.err
 	}
@@ -8401,6 +8992,50 @@ func (v *OrynToolCancelResult) decodeFrom(raw map[string]json.RawMessage) error 
 	return nil
 }
 
+type InspectJobOutputResult struct {
+	Streams   []JobOutputStream `json:"streams"`
+	Truncated bool              `json:"truncated"`
+	Text      *string           `json:"text,omitempty"`
+}
+
+func (v *InspectJobOutputResult) UnmarshalJSON(data []byte) error {
+	return decodeWith(data, "InspectJobOutputResult", v.decodeFrom)
+}
+
+func (v *InspectJobOutputResult) decodeFrom(raw map[string]json.RawMessage) error {
+	var out InspectJobOutputResult
+	d := fieldDecoder{raw: raw, owner: "InspectJobOutputResult"}
+	d.required("streams", &out.Streams)
+	d.required("truncated", &out.Truncated)
+	d.optional("text", &out.Text)
+	if d.err != nil {
+		return d.err
+	}
+	*v = out
+	return nil
+}
+
+type SetSubagentSelectionResult struct {
+	Model  string                   `json:"model"`
+	Effort *ConfiguredThinkingLevel `json:"effort,omitempty"`
+}
+
+func (v *SetSubagentSelectionResult) UnmarshalJSON(data []byte) error {
+	return decodeWith(data, "SetSubagentSelectionResult", v.decodeFrom)
+}
+
+func (v *SetSubagentSelectionResult) decodeFrom(raw map[string]json.RawMessage) error {
+	var out SetSubagentSelectionResult
+	d := fieldDecoder{raw: raw, owner: "SetSubagentSelectionResult"}
+	d.required("model", &out.Model)
+	d.optional("effort", &out.Effort)
+	if d.err != nil {
+		return d.err
+	}
+	*v = out
+	return nil
+}
+
 type LiveStartResult struct {
 	Voice string `json:"voice"`
 }
@@ -8651,6 +9286,25 @@ func (v *SetCacheWarmingResult) decodeFrom(raw map[string]json.RawMessage) error
 	return nil
 }
 
+type EnsureLocalDirectoryResult struct {
+	Directory string `json:"directory"`
+}
+
+func (v *EnsureLocalDirectoryResult) UnmarshalJSON(data []byte) error {
+	return decodeWith(data, "EnsureLocalDirectoryResult", v.decodeFrom)
+}
+
+func (v *EnsureLocalDirectoryResult) decodeFrom(raw map[string]json.RawMessage) error {
+	var out EnsureLocalDirectoryResult
+	d := fieldDecoder{raw: raw, owner: "EnsureLocalDirectoryResult"}
+	d.required("directory", &out.Directory)
+	if d.err != nil {
+		return d.err
+	}
+	*v = out
+	return nil
+}
+
 type GetSessionLeaseResult struct {
 	Held    []string `json:"held"`
 	Unknown []string `json:"unknown"`
@@ -8826,6 +9480,7 @@ func (v *GetLogoutAccountsResult) decodeFrom(raw map[string]json.RawMessage) err
 
 type LogoutResult struct {
 	RemainingSource *string `json:"remainingSource,omitempty"`
+	SignOutError    *string `json:"signOutError,omitempty"`
 }
 
 func (v *LogoutResult) UnmarshalJSON(data []byte) error {
@@ -8836,6 +9491,7 @@ func (v *LogoutResult) decodeFrom(raw map[string]json.RawMessage) error {
 	var out LogoutResult
 	d := fieldDecoder{raw: raw, owner: "LogoutResult"}
 	d.optional("remainingSource", &out.RemainingSource)
+	d.optional("signOutError", &out.SignOutError)
 	if d.err != nil {
 		return d.err
 	}
@@ -8936,6 +9592,54 @@ func (v *AbortCompactionResult) decodeFrom(raw map[string]json.RawMessage) error
 	}
 	*v = out
 	return nil
+}
+
+// GetGitlabDiffSliceCommand holds the parameters of "get_gitlab_diff_slice".
+type GetGitlabDiffSliceCommand struct {
+	URL string `json:"url"`
+}
+
+// GetGitlabDiffSlice sends "get_gitlab_diff_slice": Preview one changed file from a GitLab merge request.
+func (c Commands) GetGitlabDiffSlice(ctx context.Context, p GetGitlabDiffSliceCommand) (GetGitlabDiffSliceResult, error) {
+	var out GetGitlabDiffSliceResult
+	err := c.call(ctx, "get_gitlab_diff_slice", p, 0, &out)
+	return out, err
+}
+
+// GetWorkspacePresetsCommand holds the parameters of "get_workspace_presets".
+type GetWorkspacePresetsCommand struct {
+	Cwd string `json:"cwd"`
+}
+
+// GetWorkspacePresets sends "get_workspace_presets": List effective saved model presets for a workspace without activating it.
+func (c Commands) GetWorkspacePresets(ctx context.Context, p GetWorkspacePresetsCommand) (GetWorkspacePresetsResult, error) {
+	var out GetWorkspacePresetsResult
+	err := c.call(ctx, "get_workspace_presets", p, 0, &out)
+	return out, err
+}
+
+// GetMentionCandidatesCommand holds the parameters of "get_mention_candidates".
+type GetMentionCandidatesCommand struct {
+	Token string `json:"token"`
+}
+
+// GetMentionCandidates sends "get_mention_candidates": Complete a composer mention in the current session.
+func (c Commands) GetMentionCandidates(ctx context.Context, p GetMentionCandidatesCommand) (GetMentionCandidatesResult, error) {
+	var out GetMentionCandidatesResult
+	err := c.call(ctx, "get_mention_candidates", p, 0, &out)
+	return out, err
+}
+
+// ReviewForeignConfigCommand holds the parameters of "review_foreign_config".
+type ReviewForeignConfigCommand struct {
+	Choices map[string]MigrationChoice `json:"choices,omitempty"`
+}
+
+// ReviewForeignConfig sends "review_foreign_config": Inspect previously inherited configuration, or apply one explicit choice per detected tool.
+func (c Commands) ReviewForeignConfig(ctx context.Context, p ReviewForeignConfigCommand) (ReviewForeignConfigResult, error) {
+	var out ReviewForeignConfigResult
+	err := c.call(ctx, "review_foreign_config", p, 0, &out)
+	return out, err
 }
 
 // NegotiateProtocolCommand holds the parameters of "negotiate_protocol".
@@ -9061,6 +9765,13 @@ type NewSessionCommand struct {
 func (c Commands) NewSession(ctx context.Context, p NewSessionCommand) (CancellationResult, error) {
 	var out CancellationResult
 	err := c.call(ctx, "new_session", p, 0, &out)
+	return out, err
+}
+
+// ClearContext sends "clear_context": Clear the conversation in place, as the TUI's `/clear` does: the session id, title, model, settings and transcript file survive. Fails with `session_busy` while a response streams or a foreground bash/eval runs.
+func (c Commands) ClearContext(ctx context.Context) (ClearContextResult, error) {
+	var out ClearContextResult
+	err := c.call(ctx, "clear_context", nil, 0, &out)
 	return out, err
 }
 
@@ -9320,6 +10031,53 @@ func (c Commands) OrynToolCancel(ctx context.Context, p OrynToolCancelCommand) (
 	return out.Cancelled, err
 }
 
+// InspectJobOutputCommand holds the parameters of "inspect_job_output".
+type InspectJobOutputCommand struct {
+	JobID    string  `json:"jobId"`
+	StreamID *string `json:"streamId,omitempty"`
+}
+
+// InspectJobOutput sends "inspect_job_output": Read a bounded tail for a background job and list its available output streams.
+func (c Commands) InspectJobOutput(ctx context.Context, p InspectJobOutputCommand) (InspectJobOutputResult, error) {
+	var out InspectJobOutputResult
+	err := c.call(ctx, "inspect_job_output", p, 0, &out)
+	return out, err
+}
+
+// SetSubagentSelectionCommand holds the parameters of "set_subagent_selection".
+type SetSubagentSelectionCommand struct {
+	SubagentID string                           `json:"subagentId"`
+	Field      SetSubagentSelectionCommandField `json:"field"`
+	Value      string                           `json:"value"`
+}
+
+// SetSubagentSelection sends "set_subagent_selection": Change a live child agent's model via a permitted agent kind, or set its effort.
+func (c Commands) SetSubagentSelection(ctx context.Context, p SetSubagentSelectionCommand) (SetSubagentSelectionResult, error) {
+	var out SetSubagentSelectionResult
+	err := c.call(ctx, "set_subagent_selection", p, 0, &out)
+	return out, err
+}
+
+type SetSubagentSelectionCommandField string
+
+const (
+	SetSubagentSelectionCommandFieldModel  SetSubagentSelectionCommandField = "model"
+	SetSubagentSelectionCommandFieldEffort SetSubagentSelectionCommandField = "effort"
+)
+
+func (v *SetSubagentSelectionCommandField) UnmarshalJSON(data []byte) error {
+	s, err := decodeString(data, "SetSubagentSelectionCommandField")
+	if err != nil {
+		return err
+	}
+	switch value := SetSubagentSelectionCommandField(s); value {
+	case SetSubagentSelectionCommandFieldModel, SetSubagentSelectionCommandFieldEffort:
+		*v = value
+		return nil
+	}
+	return unknownValue("SetSubagentSelectionCommandField", s)
+}
+
 // SteerSubagentCommand holds the parameters of "steer_subagent".
 type SteerSubagentCommand struct {
 	SubagentID string `json:"subagentId"`
@@ -9481,6 +10239,7 @@ const (
 	DiscoverProviderModelsCommandDiscoveryTypeOpenaiModelsList DiscoverProviderModelsCommandDiscoveryType = "openai-models-list"
 	DiscoverProviderModelsCommandDiscoveryTypeProxy            DiscoverProviderModelsCommandDiscoveryType = "proxy"
 	DiscoverProviderModelsCommandDiscoveryTypeLitellm          DiscoverProviderModelsCommandDiscoveryType = "litellm"
+	DiscoverProviderModelsCommandDiscoveryTypeOpenrouter       DiscoverProviderModelsCommandDiscoveryType = "openrouter"
 )
 
 func (v *DiscoverProviderModelsCommandDiscoveryType) UnmarshalJSON(data []byte) error {
@@ -9489,7 +10248,7 @@ func (v *DiscoverProviderModelsCommandDiscoveryType) UnmarshalJSON(data []byte) 
 		return err
 	}
 	switch value := DiscoverProviderModelsCommandDiscoveryType(s); value {
-	case DiscoverProviderModelsCommandDiscoveryTypeOllama, DiscoverProviderModelsCommandDiscoveryTypeLlamaCpp, DiscoverProviderModelsCommandDiscoveryTypeLmStudio, DiscoverProviderModelsCommandDiscoveryTypeOpenaiModelsList, DiscoverProviderModelsCommandDiscoveryTypeProxy, DiscoverProviderModelsCommandDiscoveryTypeLitellm:
+	case DiscoverProviderModelsCommandDiscoveryTypeOllama, DiscoverProviderModelsCommandDiscoveryTypeLlamaCpp, DiscoverProviderModelsCommandDiscoveryTypeLmStudio, DiscoverProviderModelsCommandDiscoveryTypeOpenaiModelsList, DiscoverProviderModelsCommandDiscoveryTypeProxy, DiscoverProviderModelsCommandDiscoveryTypeLitellm, DiscoverProviderModelsCommandDiscoveryTypeOpenrouter:
 		*v = value
 		return nil
 	}
@@ -9640,6 +10399,24 @@ func (c Commands) GetSessionStats(ctx context.Context) (SessionStats, error) {
 	return out, err
 }
 
+// EnsureLocalDirectory sends "ensure_local_directory": Create the host session's local artifact directory if needed.
+func (c Commands) EnsureLocalDirectory(ctx context.Context) (EnsureLocalDirectoryResult, error) {
+	var out EnsureLocalDirectoryResult
+	err := c.call(ctx, "ensure_local_directory", nil, 0, &out)
+	return out, err
+}
+
+// SyncEditorDraftCommand holds the parameters of "sync_editor_draft".
+type SyncEditorDraftCommand struct {
+	SessionID string `json:"sessionId"`
+	Text      string `json:"text"`
+}
+
+// SyncEditorDraft sends "sync_editor_draft": Set the current session's in-memory host editor snapshot for extensions.
+func (c Commands) SyncEditorDraft(ctx context.Context, p SyncEditorDraftCommand) error {
+	return c.call(ctx, "sync_editor_draft", p, 0, nil)
+}
+
 // GetSessionLeaseCommand holds the parameters of "get_session_lease".
 type GetSessionLeaseCommand struct {
 	SessionIds []string `json:"sessionIds"`
@@ -9681,6 +10458,8 @@ func (c Commands) SwitchSession(ctx context.Context, p SwitchSessionCommand) (Ca
 // BranchCommand holds the parameters of "branch".
 type BranchCommand struct {
 	EntryID string `json:"entryId"`
+	// Stop the active turn and discard queued input before branching.
+	Interrupt *bool `json:"interrupt,omitempty"`
 }
 
 // Branch sends "branch": Branch the session at an entry.
@@ -9836,15 +10615,36 @@ func (c Commands) GetLogoutAccounts(ctx context.Context, p GetLogoutAccountsComm
 
 // LogoutCommand holds the parameters of "logout".
 type LogoutCommand struct {
-	ProviderID   string `json:"providerId"`
-	CredentialID int64  `json:"credentialId"`
+	ProviderID   string               `json:"providerId"`
+	CredentialID int64                `json:"credentialId"`
+	Action       *LogoutCommandAction `json:"action,omitempty"`
 }
 
-// Logout sends "logout": Remove one stored credential; fails when it is no longer stored. `remainingSource` names auth that still applies.
+// Logout sends "logout": Remove one stored credential. The default disconnect also requests provider revocation when supported. Use sign-out-local to remove it only on this device. remainingSource names auth that still applies; signOutError reports a provider revocation failure.
 func (c Commands) Logout(ctx context.Context, p LogoutCommand) (LogoutResult, error) {
 	var out LogoutResult
 	err := c.call(ctx, "logout", p, 0, &out)
 	return out, err
+}
+
+type LogoutCommandAction string
+
+const (
+	LogoutCommandActionSignOutLocal LogoutCommandAction = "sign-out-local"
+	LogoutCommandActionDisconnect   LogoutCommandAction = "disconnect"
+)
+
+func (v *LogoutCommandAction) UnmarshalJSON(data []byte) error {
+	s, err := decodeString(data, "LogoutCommandAction")
+	if err != nil {
+		return err
+	}
+	switch value := LogoutCommandAction(s); value {
+	case LogoutCommandActionSignOutLocal, LogoutCommandActionDisconnect:
+		*v = value
+		return nil
+	}
+	return unknownValue("LogoutCommandAction", s)
 }
 
 // PredictWordCommand holds the parameters of "predict_word".

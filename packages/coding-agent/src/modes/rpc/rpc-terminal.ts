@@ -13,7 +13,7 @@ import * as fs from "node:fs";
 import * as path from "node:path";
 import type { InteractiveTerminalHost, InteractiveTerminalRequest } from "../../extensibility/extensions/types";
 import { type PtyRunResult, PtySession } from "@oh-my-pi/pi-natives";
-import { loadXtermTerminal } from "../../tools/terminal-output";
+import { Terminal } from "@oh-my-pi/pi-utils/vterm";
 import { logger } from "@oh-my-pi/pi-utils";
 import type { RpcTerminalFrame, RpcTerminalInfo, RpcTerminalSnapshot } from "./rpc-types";
 
@@ -159,7 +159,6 @@ function commandTitle(command: string): string {
  * entry per line (soft-wrapped rows joined), trailing blank lines dropped.
  */
 export async function renderTerminalLines(data: string, cols: number, rows: number): Promise<string[]> {
-	const Terminal = await loadXtermTerminal();
 	const term = new Terminal({ cols, rows, scrollback: READ_SCROLLBACK_ROWS, allowProposedApi: true });
 	try {
 		term.write(data);

@@ -38,6 +38,7 @@ import type { GoalStatus } from "../../tools/details/goal";
 import type { FormBlock, FormSpan } from "../../tools/html-form/parse";
 import type { CopyTarget } from "../view-model/overlays/copy-targets";
 import type { LoopLimitRuntime } from "../view-model/status-line/loop";
+import type { ManagedSkillProvenance } from "../../autolearn/managed-skills";
 import type { ProviderDiscoveryState } from "../../config/model-provider-discovery";
 import type { BashResult } from "../../exec/bash-executor";
 import type {
@@ -50,6 +51,7 @@ import type { MemoryListEditResult } from "../../memories";
 import type { MemoryOverview } from "../../memories/workbench";
 import type { MemoryBackendId } from "../../memory-backend/types";
 import type { AgentSessionEvent, SessionStats } from "../../session/agent-session";
+import type { ScheduledPrompt } from "../../session/scheduled-prompts";
 import type {
 	AsyncJobSnapshotItem,
 	ContextUsageBreakdown,
@@ -124,6 +126,7 @@ export type RpcCommand =
 	| { id?: string; type: "resume" }
 	| { id?: string; type: "new_session"; parentSession?: string }
 	| { id?: string; type: "drop_session" }
+	| { id?: string; type: "clear_context" }
 	| {
 			id?: string;
 			type: "open_session";
@@ -136,6 +139,8 @@ export type RpcCommand =
 
 	// State
 	| { id?: string; type: "get_state" }
+	| { id?: string; type: "sync_editor_draft"; sessionId: string; text: string }
+	| { id?: string; type: "ensure_local_directory" }
 	| { id?: string; type: "set_fast_mode"; enabled: boolean; ultrafast?: boolean }
 	| { id?: string; type: "set_ultrafast_mode"; enabled: boolean }
 	| { id?: string; type: "set_slow_mode"; enabled: boolean }
@@ -178,6 +183,7 @@ export type RpcCommand =
 	  }
 	| { id?: string; type: "cancel_subagent"; subagentId: string }
 	| { id?: string; type: "steer_subagent"; subagentId: string; message: string }
+	| { id?: string; type: "set_subagent_selection"; subagentId: string; field: "model" | "effort"; value: string }
 	// Live voice (GPT live bound to this session)
 	| { id?: string; type: "live_start"; voice?: string; instructions?: string }
 	| { id?: string; type: "live_connect"; sdpOffer: string; voice?: string; instructions?: string }
@@ -205,7 +211,13 @@ export type RpcCommand =
 	 * with `reveal`) and, with `agentTools`, to the agent's `terminal` tool, which
 	 * reads the host's terminals and runs long-lived commands in new ones.
 	 */
-	| { id?: string; type: "terminal_configure"; interactiveCommands: boolean; agentTools?: boolean }
+	| {
+			id?: string;
+			type: "terminal_configure";
+			interactiveCommands: boolean;
+			agentTools?: boolean;
+			nativeCustom?: boolean;
+	  }
 	// Browser panel (host-served relay; see rpc-browser-host.ts)
 	/** Serve a private browser relay the host dials as its extension; browser opens go to the host's panel. */
 	| { id?: string; type: "browser_host_start" }
@@ -238,7 +250,14 @@ export type RpcCommand =
 			authHeader?: boolean;
 			headers?: Record<string, string>;
 			/** The server's model-list protocol; `openai-models-list` by default. */
-			discoveryType?: "ollama" | "llama.cpp" | "lm-studio" | "openai-models-list" | "proxy" | "litellm";
+			discoveryType?:
+				| "ollama"
+				| "llama.cpp"
+				| "lm-studio"
+				| "openai-models-list"
+				| "proxy"
+				| "litellm"
+				| "openrouter";
 			timeoutMs?: number;
 	  }
 
@@ -320,7 +339,7 @@ export type RpcCommand =
 			provider?: string;
 			modelId?: string;
 	  }
-	| { id?: string; type: "branch"; entryId: string }
+	| { id?: string; type: "branch"; entryId: string; interrupt?: boolean }
 	| { id?: string; type: "fork"; entryId?: string }
 	| { id?: string; type: "navigate_tree"; entryId: string; summarize?: boolean; customInstructions?: string }
 	| { id?: string; type: "abort_branch_summary" }
@@ -356,15 +375,19 @@ export type RpcCommand =
 	| { id?: string; type: "login"; providerId: string }
 	| { id?: string; type: "set_api_key"; providerId: string; apiKey: string }
 	| { id?: string; type: "get_logout_accounts"; providerId: string }
-	| { id?: string; type: "logout"; providerId: string; credentialId: number }
+	| { id?: string; type: "logout"; providerId: string; credentialId: number; action?: "sign-out-local" | "disconnect" }
 
 	// Usage
 	| { id?: string; type: "get_usage" }
 
 	// Settings
 	| { id?: string; type: "get_settings_schema" }
+	| { id?: string; type: "review_foreign_config"; choices?: Record<string, "copy" | "symlink" | "skip"> }
+	| { id?: string; type: "get_mention_candidates"; token: string }
+	| { id?: string; type: "get_workspace_presets"; cwd: string }
+	| { id?: string; type: "get_gitlab_diff_slice"; url: string }
 	| { id?: string; type: "get_settings"; paths?: string[] }
-	| { id?: string; type: "set_setting"; path: string; value: unknown }
+	| { id?: string; type: "set_setting"; path: string; value: unknown; scope?: "global" | "runtime" }
 
 	// Providers
 	| { id?: string; type: "get_providers"; forceRefresh?: boolean }
@@ -449,6 +472,7 @@ export type RpcCommand =
 	| { id?: string; type: "preview_share_session" }
 	| { id?: string; type: "share_session"; snapshotId?: string }
 	| { id?: string; type: "get_jobs" }
+	| { id?: string; type: "inspect_job_output"; jobId: string; streamId?: string }
 
 	// One-shot session actions (TUI /prewalk /fresh /shake /reload-plugins
 	// /force parity). set_force_tool takes exactly one of `tool` (force the
@@ -737,6 +761,10 @@ export type RpcCommand =
 	| { id?: string; type: "composer_prediction_feedback"; action: RpcComposerPredictionFeedback; rank?: number }
 	// Cancel a manual compaction (a background handoff included) and keep the live turn
 	| { id?: string; type: "abort_compaction" }
+	// Session-scoped scheduled prompts (/schedule)
+	| { id?: string; type: "get_scheduled_prompts" }
+	| { id?: string; type: "schedule_prompt"; text: string; when?: string; dueAt?: number }
+	| { id?: string; type: "cancel_scheduled_prompt"; promptId?: number; all?: boolean }
 	| OrynRpcCommand
 	| OrynUiParityRpcCommand
 	| OrynToolExecRpcCommand;
@@ -801,8 +829,10 @@ export interface RpcSessionState {
 	/** Displayable queue-chip text for pending user-authored messages, mirroring
 	 *  `AgentSession.getQueuedMessages()`. Render the queue from this snapshot
 	 *  (and the `queue_update` event) instead of tracking chips independently.
-	 *  `liveSteered` counts the leading `steering` entries already sent into the
-	 *  streaming response; `remove_queued_message` cannot reach them. */
+	 *  Input the agent already took leads its list until the transcript records
+	 *  it; `liveSteered` counts the leading `steering` entries among it (live
+	 *  steering inside the streaming response, or steering on its way into the
+	 *  next request), which `remove_queued_message` cannot reach. */
 	queuedMessages: { steering: string[]; followUp: string[]; liveSteered: number };
 	todoPhases: TodoPhase[];
 	/** For session dump / export (plain-text parity with /dump). */
@@ -815,6 +845,10 @@ export interface RpcSessionState {
 	}>;
 	/** Current context window usage. */
 	contextUsage?: ContextUsage;
+	/** Number of compactions performed along the active branch. */
+	compactionCount?: number;
+	/** Pending session-scoped scheduled prompts (`/schedule`), soonest first. */
+	scheduledPrompts?: readonly ScheduledPrompt[];
 	/** Whether plan mode is currently enabled. */
 	planModeEnabled: boolean;
 	/** Whether a prewalk model switch is armed and waiting for the first edit/write. */
@@ -1437,6 +1471,12 @@ export interface RpcProviderInfo {
 	disabled: boolean;
 	/** Base URL override, when configured. */
 	baseUrl?: string;
+	/** Brand logo id from catalog auth policy, when distinct from or matching provider id. */
+	logo?: string;
+	/** Optional vendor login grouping metadata for login pickers. */
+	loginGroup?: { title: string; label: string; order: number };
+	/** Credential storage key when shared across login variants. */
+	storeCredentialsAs?: string;
 	/** Number of models currently available from this provider. */
 	modelCount: number;
 }
@@ -1631,6 +1671,8 @@ export interface RpcSkillInfo {
 	managed: boolean;
 	/** Managed skills only: last write to SKILL.md, ms since epoch. */
 	modifiedAt?: number;
+	/** Managed skills only: provenance recorded by autolearn or manage_skill. */
+	provenance?: ManagedSkillProvenance;
 	/** Hidden skills remain manually invocable but are omitted from model discovery. */
 	hidden: boolean;
 }
@@ -2373,6 +2415,12 @@ export interface RpcJobTreeRow {
  * items as-is from the session's async-job snapshot. Empty when the session
  * has no job registry.
  */
+export interface RpcJobOutput {
+	streams: { id: string; kind: "pipe" | "file"; producer: string; consumer: string }[];
+	text?: string;
+	truncated: boolean;
+}
+
 export interface RpcJobsResult {
 	jobs: AsyncJobSnapshotItem[];
 	/** This agent's and its subagents' jobs nested as the TUI /jobs tree shows them, in display order. */
@@ -2414,6 +2462,26 @@ export interface RpcForceToolState {
 
 // Success responses with data
 export type RpcResponse =
+	| { id?: string; type: "response"; command: "get_gitlab_diff_slice"; success: true; data: { text: string } }
+	| { id?: string; type: "response"; command: "get_workspace_presets"; success: true; data: { names: string[] } }
+	| {
+			id?: string;
+			type: "response";
+			command: "get_mention_candidates";
+			success: true;
+			data: { items: { value: string; label: string; description?: string; group: string }[] };
+	  }
+	| {
+			id?: string;
+			type: "response";
+			command: "review_foreign_config";
+			success: true;
+			data: {
+				sources: { name: string; items: { kind: string; name: string }[]; notes: string[] }[];
+				kept: number;
+				skipped: string[];
+			};
+	  }
 	// Protocol
 	| {
 			id?: string;
@@ -2448,6 +2516,8 @@ export type RpcResponse =
 			data: { promoted: boolean };
 	  }
 	| { id?: string; type: "response"; command: "abort"; success: true }
+	| { id?: string; type: "response"; command: "sync_editor_draft"; success: true }
+	| { id?: string; type: "response"; command: "ensure_local_directory"; success: true; data: { directory: string } }
 	| {
 			id?: string;
 			type: "response";
@@ -2484,6 +2554,7 @@ export type RpcResponse =
 			success: true;
 			data: RpcOpenSessionResult;
 	  }
+	| { id?: string; type: "response"; command: "clear_context"; success: true; data: { droppedCount: number } }
 
 	// State
 	| {
@@ -2606,6 +2677,13 @@ export type RpcResponse =
 			data: { cancelled: boolean };
 	  }
 	| { id?: string; type: "response"; command: "steer_subagent"; success: true }
+	| {
+			id?: string;
+			type: "response";
+			command: "set_subagent_selection";
+			success: true;
+			data: { model: string; effort?: ConfiguredThinkingLevel };
+	  }
 
 	// Model
 	| {
@@ -2829,7 +2907,7 @@ export type RpcResponse =
 			type: "response";
 			command: "get_session_stats";
 			success: true;
-			data: SessionStats;
+			data: SessionStats & { localDirectory?: string };
 	  }
 	| { id?: string; type: "response"; command: "get_session_lease"; success: true; data: SessionLeaseReport }
 	| {
@@ -3093,6 +3171,9 @@ export type RpcResponse =
 					name: string;
 					available: boolean;
 					authenticated: boolean;
+					loginGroup?: { title: string; label: string; order: number };
+					storeCredentialsAs?: string;
+					logo?: string;
 				}>;
 			};
 	  }
@@ -3100,13 +3181,6 @@ export type RpcResponse =
 			id?: string;
 			type: "response";
 			command: "login";
-			success: true;
-			data: { providerId: string };
-	  }
-	| {
-			id?: string;
-			type: "response";
-			command: "logout";
 			success: true;
 			data: { providerId: string };
 	  }
@@ -3419,6 +3493,7 @@ export type RpcResponse =
 			success: true;
 			data: RpcJobsResult;
 	  }
+	| { id?: string; type: "response"; command: "inspect_job_output"; success: true; data: RpcJobOutput }
 
 	// One-shot session actions
 	| {
@@ -3835,7 +3910,7 @@ export type RpcResponse =
 			type: "response";
 			command: "logout";
 			success: true;
-			data: { remainingSource?: string };
+			data: { remainingSource?: string; signOutError?: string };
 	  }
 
 	// Word prediction
@@ -3867,6 +3942,27 @@ export type RpcResponse =
 	| { id?: string; type: "response"; command: "composer_prediction_request"; success: true }
 	| { id?: string; type: "response"; command: "composer_prediction_feedback"; success: true }
 	| { id?: string; type: "response"; command: "abort_compaction"; success: true; data: { aborted: boolean } }
+	| {
+			id?: string;
+			type: "response";
+			command: "get_scheduled_prompts";
+			success: true;
+			data: { prompts: readonly ScheduledPrompt[] };
+	  }
+	| {
+			id?: string;
+			type: "response";
+			command: "schedule_prompt";
+			success: true;
+			data: { prompt: ScheduledPrompt };
+	  }
+	| {
+			id?: string;
+			type: "response";
+			command: "cancel_scheduled_prompt";
+			success: true;
+			data: { cancelled: number };
+	  }
 	| OrynRpcResponse
 	| OrynUiParityRpcResponse
 	| OrynToolExecRpcResponse
@@ -4022,8 +4118,27 @@ export interface RpcFormSection {
 	blocks: RpcFormBlock[];
 }
 
+/** One yes/no card in a `<booldeck>` swipe-deck form. */
+export interface RpcSwipeCard {
+	name: string;
+	blocks: RpcFormBlock[];
+	yes: string;
+	no: string;
+}
+
+/** Unsolicited push emitted when session-scoped scheduled prompts change. */
+export interface RpcScheduledPromptsUpdateFrame {
+	type: "scheduled_prompts_update";
+	prompts: readonly ScheduledPrompt[];
+}
+
+export type RpcNativeCustomRow =
+	| { kind: "text"; text: string }
+	| { kind: "button"; id: string; text: string; disabled: boolean };
+
 /** Emitted when an extension needs user input */
 export type RpcExtensionUIRequest =
+	| { type: "extension_ui_request"; id: string; method: "customView"; rows: RpcNativeCustomRow[] }
 	| {
 			type: "extension_ui_request";
 			id: string;
@@ -4102,11 +4217,22 @@ export type RpcExtensionUIRequest =
 			id: string;
 			method: "form";
 			sections: RpcFormSection[];
+			cards?: RpcSwipeCard[];
+			declinable?: boolean;
 			timeout?: number;
 	  }
 	/** The whole HTML form of one `ui.formDialog` call (the `ask` tool or an extension); no opt-in is required. */
-	| { type: "extension_ui_request"; id: string; method: "form"; html: string; timeout?: number }
+	| {
+			type: "extension_ui_request";
+			id: string;
+			method: "form";
+			html: string;
+			declinable?: boolean;
+			timeout?: number;
+	  }
 	| { type: "extension_ui_request"; id: string; method: "cancel"; targetId: string }
+	| { type: "extension_ui_request"; id: string; method: "setWorkingMessage"; message?: string }
+	| { type: "extension_ui_request"; id: string; method: "setPanel"; position: "header" | "footer"; lines?: string[] }
 	| {
 			type: "extension_ui_request";
 			id: string;
@@ -4139,6 +4265,8 @@ export type RpcExtensionUIRequest =
 			type: "extension_ui_request";
 			id: string;
 			method: "set_editor_text";
+			operation?: "insert" | "replace";
+			sessionId?: string;
 			text: string;
 			images?: ImageContent[];
 			prepend?: boolean;
@@ -4270,6 +4398,7 @@ export interface RpcHostUriResult {
 
 /** Response to an extension UI request */
 export type RpcExtensionUIResponse =
+	| { type: "extension_ui_response"; id: string; actionId: string }
 	| { type: "extension_ui_response"; id: string; value: string }
 	| { type: "extension_ui_response"; id: string; confirmed: boolean }
 	| {
@@ -4282,6 +4411,12 @@ export type RpcExtensionUIResponse =
 			id: string;
 			cancelled: true;
 			timedOut?: boolean;
+	  }
+	/** Explicit decline for a declinable `form` dialog (e.g. MCP form elicitation). */
+	| {
+			type: "extension_ui_response";
+			id: string;
+			declined: true;
 	  }
 	/** Answers to a `form` request by control name: a string, or a string array for a multi-choice field. */
 	| { type: "extension_ui_response"; id: string; formData: Record<string, unknown> }

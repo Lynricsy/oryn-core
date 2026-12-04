@@ -11,7 +11,7 @@
 
 import { randomBytes, timingSafeEqual } from "node:crypto";
 import * as fs from "node:fs/promises";
-import type { ImageContent, TextContent } from "@oh-my-pi/pi-ai";
+import type { ImageContent, Model, TextContent } from "@oh-my-pi/pi-ai";
 import { isRecord, logger } from "@oh-my-pi/pi-utils";
 import type {
 	BusChannel,
@@ -29,6 +29,7 @@ import { toWireEvent } from "../session/loop-end-wire";
 import { stripImagesFromMessage, USER_INTERRUPT_LABEL } from "../session/messages";
 import type { SessionEntry as StoredSessionEntry } from "../session/session-entries";
 import { TASK_SUBAGENT_LIFECYCLE_CHANNEL, TASK_SUBAGENT_PROGRESS_CHANNEL } from "../task/types";
+import { parseCliThinkingLevel } from "../thinking/levels";
 import { generateRoomKey, generateWriteToken, importRoomKey } from "./crypto";
 import { collabDisplayName } from "./display-name";
 import {
@@ -36,6 +37,8 @@ import {
 	COLLAB_PROMPT_MESSAGE_TYPE,
 	COLLAB_PROTO,
 	type CollabFrame,
+	type CollabModelControl,
+	type CollabModelControlResult,
 	type CollabParticipant,
 	type CollabPromptDetails,
 	type CollabSessionState,
@@ -127,6 +130,47 @@ function isWireSessionEntry(entry: StoredSessionEntry): entry is StoredSessionEn
 }
 
 /**
+ * The nearest of entry `id` and its ancestors that guests receive ({@link isWireSessionEntry}); `id` itself when
+ * the host holds no such entry. Null when the walk reaches the root, a `/clear` boundary (the host's context
+ * starts after it, and guests never receive it), or the first repeat of a parent cycle, which a corrupt file can
+ * hold and where the host's own walks stop too.
+ */
+function wireAncestorId(id: string | null, getEntry: (id: string) => StoredSessionEntry | undefined): string | null {
+	let current = id;
+	let seen: Set<string> | undefined;
+	while (current !== null) {
+		const entry = getEntry(current);
+		if (!entry || isWireSessionEntry(entry)) return current;
+		if (entry.type === "reset_boundary") return null;
+		seen ??= new Set();
+		if (seen.has(current)) return null;
+		seen.add(current);
+		current = entry.parentId;
+	}
+	return null;
+}
+
+/**
+ * `entry` as guests receive it: its `parentId`, and its `activeLeafId` when that names an entry, is the nearest
+ * ancestor guests receive. Guests receive no other entry (the `tool_execution_start` record before each tool
+ * result, model usage, a mode change), so a link to one would name an entry no guest holds, and each walk of a
+ * guest's parent links (the replica a guest resumes, the context it builds again after a compaction) would stop
+ * there. The host holds the whole tree, so the link follows the host's own branch, also after a `/tree` move,
+ * and is null past a `/clear` boundary, where the host's context starts ({@link wireAncestorId}).
+ * Returns a copy when a link changes, else `entry` itself; never changes `entry`.
+ */
+function linkToWireAncestors<E extends StoredSessionEntry>(
+	entry: E,
+	getEntry: (id: string) => StoredSessionEntry | undefined,
+): E {
+	const parentId = wireAncestorId(entry.parentId, getEntry);
+	if (typeof entry.activeLeafId !== "string") return parentId === entry.parentId ? entry : { ...entry, parentId };
+	const activeLeafId = wireAncestorId(entry.activeLeafId, getEntry);
+	if (parentId === entry.parentId && activeLeafId === entry.activeLeafId) return entry;
+	return { ...entry, parentId, activeLeafId };
+}
+
+/**
  * The queue key one subagent's progress frames share: its agent id, which is unique where index and parent tool
  * call are not (eval `agent()` and workpool spawns all report index 0 with no parent call). Undefined for an
  * unkeyable payload, which then goes out unsuperseded.
@@ -198,6 +242,25 @@ export interface CollabHostOptions {
  * is still connecting (session switch, access upgrade, `/collab stop`,
  * shutdown), as opposed to a relay failure.
  */
+function collabModelInfo(model: Model): Model {
+	const { id, name, provider, api, identity, reasoning, input, cost, contextWindow, maxTokens, thinking } = model;
+	return {
+		id,
+		name,
+		provider,
+		api,
+		identity,
+		reasoning,
+		input,
+		cost,
+		contextWindow,
+		maxTokens,
+		thinking,
+		baseUrl: "",
+		compat: undefined,
+	};
+}
+
 export class CollabHostStoppedError extends Error {
 	constructor(message: string) {
 		super(message);
@@ -488,10 +551,13 @@ export class CollabHost {
 		const socket = new CollabSocket({ wsUrl: parsed.wsUrl, role: "host", key });
 		this.#socket = socket;
 
+		const relayStatus = { key: "collab-relay" };
 		let opened = false;
 		socket.onOpen = () => {
 			this.#relayConnected = true;
-			if (!opened) {
+			if (opened) {
+				if (!this.ending) this.#ctx.showStatus("Collab relay reconnected", relayStatus);
+			} else {
 				opened = true;
 				firstOpen.resolve();
 			}
@@ -512,7 +578,7 @@ export class CollabHost {
 				return;
 			}
 			if (willReconnect) {
-				this.#ctx.showStatus(`Collab relay connection lost (${reason}), reconnecting…`, { dim: true });
+				this.#ctx.showStatus(`Collab relay connection lost (${reason}), reconnecting…`, relayStatus);
 			} else {
 				void this.#teardown();
 				this.#ctx.session.emitNotice("warning", `Collab ended: ${reason}`, "collab");
@@ -575,7 +641,9 @@ export class CollabHost {
 		this.#registryUnsubscribe = AgentRegistry.global().onChange(() => this.#scheduleAgentsBroadcast());
 		this.#ctx.sessionManager.onEntryAppended = entry => {
 			if (isWireSessionEntry(entry) && this.#broadcastAllowed()) {
-				const bounded = serializeReplicatedEntry(entry);
+				const bounded = serializeReplicatedEntry(
+					linkToWireAncestors(entry, id => this.#ctx.sessionManager.getEntry(id)),
+				);
 				const shrunk = bounded.value;
 				if (shrunk.type === "custom_message" && shrunk.customType === COLLAB_ENTRY_OMITTED_CUSTOM_TYPE) {
 					// The live path also emits a guest-visible notice: guests only
@@ -867,6 +935,9 @@ export class CollabHost {
 				if (this.#rejectWhileStarting("interrupting", fromPeer)) break;
 				this.#handleDeliverQueue(fromPeer);
 				break;
+			case "model-control":
+				void this.#handleModelControl(frame.reqId, frame.control, fromPeer);
+				break;
 			case "agent-cmd":
 				if (this.#rejectWhileStarting("agent control", fromPeer)) break;
 				this.#handleAgentCmd(frame.cmd, frame.agentId, frame.text, fromPeer);
@@ -932,7 +1003,11 @@ export class CollabHost {
 		// copy. Chunk frames are assembled from these strings only as the
 		// transport drains.
 		const snapshot = this.#ctx.sessionManager.snapshotForReplication();
-		const snapshotEntries = this.#serializeSnapshotEntries(snapshot.entries.filter(isWireSessionEntry));
+		const snapshotEntries = this.#serializeSnapshotEntries(
+			snapshot.entries
+				.filter(isWireSessionEntry)
+				.map(entry => linkToWireAncestors(entry, id => this.#ctx.sessionManager.getEntry(id))),
+		);
 		const state = this.#buildState();
 		const welcome = encodeFrame({
 			t: "welcome",
@@ -1218,6 +1293,65 @@ export class CollabHost {
 			.catch(err => logger.warn("collab guest abort failed", { error: String(err) }));
 	}
 
+	async #handleModelControl(reqId: number, control: CollabModelControl, fromPeer: number): Promise<void> {
+		const peer = this.#peers.get(fromPeer);
+		if (!peer || !Number.isSafeInteger(reqId)) return;
+		const session = this.#ctx.session;
+		const reply = (payload: { result?: CollabModelControlResult; error?: string }) => {
+			if (this.#guestTrafficAllowed() && this.#peers.get(fromPeer) === peer) {
+				if (payload.result && payload.result.action !== "list") {
+					this.#send({ t: "state", state: this.#buildState() }, fromPeer);
+				}
+				this.#send({ t: "model-control-result", reqId, ...payload }, fromPeer);
+			}
+		};
+		try {
+			if (!peer.canWrite) throw new Error("Model controls require a writable collaboration link");
+			switch (control?.action) {
+				case "list":
+					reply({ result: { action: "list", models: session.getAvailableModels().map(collabModelInfo) } });
+					break;
+				case "model": {
+					const model = session
+						.getAvailableModels()
+						.find(candidate => candidate.provider === control.provider && candidate.id === control.modelId);
+					if (!model) throw new Error("Model unavailable on the host");
+					const level =
+						typeof control.thinkingLevel === "string" ? parseCliThinkingLevel(control.thinkingLevel) : undefined;
+					if (control.thinkingLevel !== undefined && !level) throw new Error("Invalid thinking level");
+					await session.setModel(model, typeof control.role === "string" ? control.role : undefined, {
+						persist: false,
+					});
+					if (!this.#guestTrafficAllowed()) return;
+					if (session.model?.provider !== model.provider || session.model.id !== model.id) {
+						throw new Error("The host did not select the requested model");
+					}
+					if (level !== undefined) session.setThinkingLevel(level);
+					reply({ result: { action: "model", model: collabModelInfo(session.model) } });
+					break;
+				}
+				case "effort": {
+					const level = typeof control.level === "string" ? parseCliThinkingLevel(control.level) : undefined;
+					if (!level) throw new Error("Invalid thinking level");
+					session.setThinkingLevel(level);
+					reply({
+						result: {
+							action: "effort",
+							thinkingLevel: session.thinkingLevel,
+							thinkingConfigured: session.configuredThinkingLevel(),
+						},
+					});
+					break;
+				}
+				default:
+					throw new Error("Unknown model control");
+			}
+			this.#scheduleStateBroadcast();
+		} catch (cause) {
+			reply({ error: cause instanceof Error ? cause.message : String(cause) });
+		}
+	}
+
 	/** A guest's `.`/`c`: continue the agent as the host's own continue shortcut would. */
 	#handleResume(fromPeer: number): void {
 		const peer = this.#peers.get(fromPeer);
@@ -1351,8 +1485,9 @@ export class CollabHost {
 			queuedMessageCount: session.queuedMessageCount,
 			sessionName: session.sessionName,
 			cwd: this.#ctx.sessionManager.getCwd(),
-			model: session.model,
+			model: session.model ? collabModelInfo(session.model) : undefined,
 			thinkingLevel: session.thinkingLevel,
+			thinkingConfigured: session.configuredThinkingLevel?.(),
 			contextUsage: {
 				tokens: context.tokens,
 				contextWindow: context.window,

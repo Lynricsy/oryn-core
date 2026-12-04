@@ -6,8 +6,8 @@
 import { resolveUsedFraction, type UsageReport } from "@oh-my-pi/pi-ai";
 import { dedupeUsageReports } from "@oh-my-pi/pi-ai/auth/usage-report";
 import { listProvidersWithEnvKey } from "@oh-my-pi/pi-ai/env-api-key";
-import { getOAuthProviders } from "@oh-my-pi/pi-ai/oauth";
-import { authPolicyFor } from "@oh-my-pi/pi-catalog/compat/auth";
+import { getOAuthProviders, isLoginListed } from "@oh-my-pi/pi-ai/oauth";
+import { authPolicyFor, providerLogo } from "@oh-my-pi/pi-catalog/compat/auth";
 import { SETTING_TABS, type SettingTab, TAB_GROUPS } from "../../config/settings-defs";
 import { collapseSharedUsageReports } from "../../session/usage-display";
 
@@ -180,11 +180,12 @@ export function buildRpcSettingsSchema(settings: Settings): RpcSettingsSchemaRes
 /** Enumerate configured providers with auth state and model counts. */
 export function buildRpcProvidersResult(session: AgentSession): { providers: RpcProviderInfo[] } {
 	const authStorage = session.modelRegistry.authStorage;
-	const loginProviders = getOAuthProviders();
+	const loginProviders = getOAuthProviders().filter(provider => isLoginListed(provider, authStorage.credentials));
 	const loginIds = new Set(loginProviders.map(provider => provider.id));
 	// A provider that reads an API key from the environment takes one pasted in, too.
 	const apiKeyProviders = new Set(listProvidersWithEnvKey());
 	const loginNameById = new Map(loginProviders.map(provider => [provider.id, provider.name]));
+	const loginById = new Map(loginProviders.map(provider => [provider.id, provider]));
 
 	// Count models per provider from the available catalog.
 	const models = session.getAvailableModels();
@@ -209,10 +210,12 @@ export function buildRpcProvidersResult(session: AgentSession): { providers: Rpc
 
 	const providers: RpcProviderInfo[] = [];
 	for (const id of providerIds) {
-		const authenticated = authStorage.keys.source(id) !== undefined;
-		const identity = authenticated ? authStorage.oauth.identity(id, session.sessionId) : undefined;
+		const loginMeta = loginById.get(id);
+		const credentialId = loginMeta?.storeCredentialsAs ?? id;
+		const authenticated = authStorage.keys.source(credentialId) !== undefined;
+		const identity = authenticated ? authStorage.oauth.identity(credentialId, session.sessionId) : undefined;
 		const loginAvailable = loginIds.has(id);
-		const apiKeyLogin = loginAvailable && apiKeyProviders.has(id);
+		const apiKeyLogin = loginAvailable && (apiKeyProviders.has(id) || apiKeyProviders.has(credentialId));
 
 		// Determine auth kind.
 		let authKind: RpcProviderInfo["authKind"];
@@ -221,6 +224,7 @@ export function buildRpcProvidersResult(session: AgentSession): { providers: Rpc
 			else authKind = "apikey";
 		}
 
+		const logo = providerLogo(id) ?? (credentialId !== id ? providerLogo(credentialId) : undefined);
 		providers.push({
 			id,
 			name: loginNameById.get(id) ?? id,
@@ -229,9 +233,14 @@ export function buildRpcProvidersResult(session: AgentSession): { providers: Rpc
 			account: identity?.email ?? identity?.accountId,
 			loginAvailable,
 			apiKeyLogin,
-			disabled: disabledProviders.has(id),
-			baseUrl: session.modelRegistry.getProviderBaseUrl(id),
-			modelCount: modelCountByProvider.get(id) ?? 0,
+			disabled: disabledProviders.has(id) || disabledProviders.has(credentialId),
+			baseUrl:
+				session.modelRegistry.getProviderBaseUrl(id) ??
+				(credentialId !== id ? session.modelRegistry.getProviderBaseUrl(credentialId) : undefined),
+			...(logo ? { logo } : {}),
+			...(loginMeta?.loginGroup ? { loginGroup: loginMeta.loginGroup } : {}),
+			...(loginMeta?.storeCredentialsAs ? { storeCredentialsAs: loginMeta.storeCredentialsAs } : {}),
+			modelCount: modelCountByProvider.get(id) ?? modelCountByProvider.get(credentialId) ?? 0,
 		});
 	}
 

@@ -10,6 +10,10 @@ import { absentAs, doc, type WireDefs } from "./dsl";
 const JSON_OBJECT = "Record<string, unknown>";
 
 export const stateDefs = {
+	MigrationChoice: "'copy' | 'symlink' | 'skip'",
+	MigrationItem: { name: "string", kind: "string" },
+	MigrationSource: { name: "string", items: "MigrationItem[]", notes: "string[]" },
+	MentionCandidate: { value: "string", label: "string", "description?": "string", group: "string" },
 	QueueMode: "'all' | 'one-at-a-time'",
 	InterruptMode: "'immediate' | 'wait'",
 	StreamingBehavior: "'steer' | 'followUp'",
@@ -45,12 +49,12 @@ export const stateDefs = {
 			liveSteered: absentAs(
 				doc(
 					"number.integer",
-					"Leading `steering` entries are live steering already sent into the streaming response; `remove_queued_message` cannot reach them.",
+					"Leading `steering` entries the agent already took (live steering inside the streaming response, or steering on its way into the next request); `remove_queued_message` cannot reach them.",
 				),
 				0,
 			),
 		},
-		"Displayable queue-chip text for pending user-authored messages; accepted verbatim by `remove_queued_message`.",
+		"Displayable queue-chip text for pending user-authored messages; accepted verbatim by `remove_queued_message`. Input the agent already took leads its list until the transcript records it.",
 	),
 	ToolDescriptor: { name: "string", description: "string", "parameters?": "unknown", "examples?": "unknown[]" },
 	Goal: doc(
@@ -201,6 +205,10 @@ export const stateDefs = {
 			"The command ended in another directory than it started in; the next command starts in its own cwd.",
 		),
 		"errexit?": doc("boolean", "The command ended with `set -e` on; the next command starts with it off."),
+		"exited?": doc(
+			"boolean",
+			"The command ended through `exit` or `set -e`: the termination path, not a claim about what was left; a trailing `exit` sets it too.",
+		),
 		"images?": "ImageContent[]",
 		"trace?": doc(
 			JSON_OBJECT,
@@ -315,6 +323,7 @@ export const stateDefs = {
 		"User-authored queued input withdrawn before the abort, oldest first.",
 	),
 	BranchMessage: { entryId: "string", text: "string" },
+	JobOutputStream: { id: "string", kind: "'pipe' | 'file'", producer: "string", consumer: "string" },
 	BranchResult: { text: "string", cancelled: "boolean" },
 	NavigateTreeResult: {
 		cancelled: "boolean",
@@ -362,7 +371,15 @@ export const stateDefs = {
 		nextTokens: doc("number.integer", "Estimated prompt tokens of the next request."),
 		"warming?": doc("PromptCacheWarming", "omp's cache warmer; absent when the entry was inferred."),
 	},
+	SessionAiu: {
+		nano: doc("number", "Reported charge in nano-AIU (1e9 = 1 AI credit)."),
+		unknownCalls: doc(
+			"number.integer",
+			"Calls whose billing frame never arrived; positive makes `nano` a lower bound.",
+		),
+	},
 	SessionStats: {
+		"localDirectory?": "string",
 		"sessionFile?": "string",
 		sessionId: "string",
 		userMessages: "number.integer",
@@ -374,6 +391,7 @@ export const stateDefs = {
 		premiumRequests: "number",
 		cost: "number",
 		"credits?": "SessionCredits",
+		"aiu?": doc("SessionAiu", "Server-reported AI credits of the session and its subagent tree."),
 		"routedModels?": "Record<string, number>",
 		"editRejections?": doc("Record<string, number>", "Failed edits by the engine's `errorKind`."),
 		"contextUsage?": "ContextUsage",
@@ -467,9 +485,18 @@ export const stateDefs = {
 			detail: "string",
 			type: "'api_key' | 'oauth'",
 			active: "boolean",
+			"connection?": doc(
+				"LogoutAccountConnection",
+				"Present when signing out can also disconnect the account at the provider.",
+			),
 		},
 		"A stored credential `logout` can remove; `active` marks credentials the session may be using.",
 	),
+	LogoutAccountConnection: {
+		disconnectLabel: doc("string", "Label for the action that disconnects the account at the provider."),
+		"manage?": doc("LogoutAccountLink", "Provider page where the connection can be managed."),
+	},
+	LogoutAccountLink: { label: "string", url: "string" },
 	HandoffResult: { "savedPath?": "string" },
 	PromptAck: doc(
 		{ "agentInvoked?": "boolean" },

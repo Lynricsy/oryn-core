@@ -1,4 +1,4 @@
-import { sanitizeText } from "@oh-my-pi/pi-utils";
+import { romanNumeral, sanitizeText } from "@oh-my-pi/pi-utils";
 import { formatMoreItems } from "../../utils/render-utils";
 import { pluralize } from "@oh-my-pi/pi-utils";
 import { replaceTabs } from "../../utils/text-width";
@@ -42,7 +42,17 @@ export interface TodoToolDetails {
 	completedTasks?: TodoCompletionTransition[];
 	/** Session title a successful `init` asked for: the session model naming a new goal. */
 	title?: string;
+	/** The todo backend kept a valid change from committing: the payload was fine, so the call gets no retry reminder. */
+	uncommitted?: "refused" | "stale";
 }
+
+/** How a `todo` call's change fared with the selected todo backend. Host-only: the package root does not export it. */
+export type TodoApplyOutcome =
+	| { kind: "committed" }
+	/** The backend's `apply` returned `{ block: true }`. */
+	| { kind: "refused"; message: string }
+	/** Nothing committed for another reason: `apply` threw or timed out, list, session or backend changed, abort, closing. */
+	| { kind: "stale"; message: string };
 
 /** Minimum overlap (after normalization) required for a substring match.
  * Picked at six chars to admit single-word identifiers like "review" /
@@ -155,7 +165,10 @@ function splitTaskList(content: string, known: ReadonlySet<string>): string[] {
  * newline- or space-separated) splits like a path list, with parts trimmed and unquoted (see
  * {@link TASK_LIST_DELIMITERS}). Array entries expand the same way; absent, `""` and `[]` target none.
  */
-export function todoTaskTargets(phases: readonly TodoPhase[], task: string | readonly string[] | undefined): string[] {
+export function todoTaskTargets(
+	phases: readonly { readonly tasks: readonly { readonly content: string }[] }[],
+	task: string | readonly string[] | undefined,
+): string[] {
 	if (task === undefined || task === "") return [];
 	const known = new Set(phases.flatMap(phase => phase.tasks.map(item => item.content)));
 	return (typeof task === "string" ? [task] : task).flatMap(content => splitTaskList(content, known));
@@ -268,36 +281,6 @@ export function selectCollapsedTodos<T extends { status: TodoStatus }>(
 // Phase numbering (display-only)
 // =============================================================================
 
-const ROMAN_PAIRS: Array<[number, string]> = [
-	[1000, "M"],
-	[900, "CM"],
-	[500, "D"],
-	[400, "CD"],
-	[100, "C"],
-	[90, "XC"],
-	[50, "L"],
-	[40, "XL"],
-	[10, "X"],
-	[9, "IX"],
-	[5, "V"],
-	[4, "IV"],
-	[1, "I"],
-];
-
-/** One-based ASCII roman numeral for display (I, II, III, IV, …). */
-export function phaseRomanNumeral(oneBasedIndex: number): string {
-	if (oneBasedIndex <= 0) return "";
-	let out = "";
-	let rem = oneBasedIndex;
-	for (const [value, sym] of ROMAN_PAIRS) {
-		while (rem >= value) {
-			out += sym;
-			rem -= value;
-		}
-	}
-	return out;
-}
-
 /**
  * Every render boundary in this file funnels display text through here.
  *
@@ -318,7 +301,7 @@ function forDisplay(text: string): string {
  * raw `phase.name` stays the lookup key everywhere else.
  */
 export function formatPhaseDisplayName(name: string, oneBasedIndex: number): string {
-	return `${phaseRomanNumeral(oneBasedIndex)}. ${forDisplay(name)}`;
+	return `${romanNumeral(oneBasedIndex)}. ${forDisplay(name)}`;
 }
 
 /** Frames held before revealing a completion strike. */
@@ -329,3 +312,6 @@ export const TODO_STRIKE_REVEAL_FRAMES = 12;
 
 /** Total frames in the completion strike animation. */
 export const TODO_STRIKE_TOTAL_FRAMES = TODO_STRIKE_HOLD_FRAMES + TODO_STRIKE_REVEAL_FRAMES;
+
+/** Milliseconds per completion strike frame. */
+export const TODO_STRIKE_FRAME_MS = 80;

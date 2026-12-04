@@ -33,7 +33,8 @@ async function waitFor(predicate: () => boolean, label: string): Promise<void> {
 	}
 }
 
-function opened(frames: RpcTerminalFrame[]): RpcTerminalOpenedFrame {
+async function opened(frames: RpcTerminalFrame[]): Promise<RpcTerminalOpenedFrame> {
+	await waitFor(() => frames.some(frame => frame.type === "terminal_opened"), "terminal creation");
 	const frame = frames.find((f): f is RpcTerminalOpenedFrame => f.type === "terminal_opened");
 	if (!frame) throw new Error("no terminal_opened frame");
 	return frame;
@@ -62,7 +63,7 @@ describe("showHostedComponent", () => {
 		const result = showHostedComponent<string>(host, "Extension", (_tui, _theme, _keys, done) =>
 			echoComponent(done, disposed),
 		);
-		const frame = opened(frames);
+		const frame = await opened(frames);
 		expect(frame.reveal).toBe(true);
 		expect(frame.terminal).toMatchObject({ kind: "command", title: "Extension", running: true });
 		const { terminalId } = frame.terminal;
@@ -83,7 +84,7 @@ describe("showHostedComponent", () => {
 		const result = showHostedComponent<string>(host, "Extension", (_tui, _theme, _keys, done) =>
 			echoComponent(done, disposed),
 		);
-		const { terminalId } = opened(frames).terminal;
+		const { terminalId } = (await opened(frames)).terminal;
 		await waitFor(() => screenText(frames, terminalId).includes("hosted-marker"), "component paint");
 
 		host.close(terminalId);
@@ -93,14 +94,14 @@ describe("showHostedComponent", () => {
 		expect(host.list()).toEqual([]);
 	});
 
-	it("rejects with the factory's error and finishes the terminal", async () => {
+	it("rejects with the factory's error before allocating a terminal", async () => {
 		const { host, frames } = createHost();
 		const result = showHostedComponent<string>(host, "Extension", () => {
 			throw new Error("factory failed");
 		});
 		await expect(result).rejects.toThrow("factory failed");
-		const { terminalId } = opened(frames).terminal;
-		expect(host.get(terminalId)?.running).toBe(false);
+		expect(host.list()).toEqual([]);
+		expect(frames.some(frame => frame.type === "terminal_opened")).toBe(false);
 	});
 
 	it("rejects without opening a terminal when the signal is already aborted", async () => {

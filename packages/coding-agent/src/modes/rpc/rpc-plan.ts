@@ -367,6 +367,7 @@ export class RpcPlanApprovalController {
 		session.startAutoTitleFrom(planContent);
 		const planModePrompt = prompt.render(planModeApprovedPrompt, {
 			planFilePath,
+			planContent,
 			contextPreserved: option !== "execute",
 		});
 		this.#dispatchTurn(planModePrompt, { synthetic: true });

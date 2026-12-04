@@ -62,6 +62,11 @@ _CONFIGURED_THINKING_LEVEL_VALUES: Final[frozenset[str]] = frozenset({"auto", "i
 _decode_configured_thinking_level = cast("Decoder[ConfiguredThinkingLevel]", literal(_CONFIGURED_THINKING_LEVEL_VALUES))
 
 
+MigrationChoice: TypeAlias = Literal["copy", "symlink", "skip"]
+_MIGRATION_CHOICE_VALUES: Final[frozenset[str]] = frozenset({"copy", "symlink", "skip"})
+_decode_migration_choice = cast("Decoder[MigrationChoice]", literal(_MIGRATION_CHOICE_VALUES))
+
+
 QueueMode: TypeAlias = Literal["all", "one-at-a-time"]
 _QUEUE_MODE_VALUES: Final[frozenset[str]] = frozenset({"all", "one-at-a-time"})
 _decode_queue_mode = cast("Decoder[QueueMode]", literal(_QUEUE_MODE_VALUES))
@@ -196,8 +201,8 @@ _WIDGET_PLACEMENT_VALUES: Final[frozenset[str]] = frozenset({"aboveEditor", "bel
 _decode_widget_placement = cast("Decoder[WidgetPlacement]", literal(_WIDGET_PLACEMENT_VALUES))
 
 
-ExtensionUiMethod: TypeAlias = Literal["select", "confirm", "input", "editor", "ask", "form", "cancel", "notify", "setStatus", "setWidget", "setTitle", "set_editor_text", "open_url"]
-_EXTENSION_UI_METHOD_VALUES: Final[frozenset[str]] = frozenset({"select", "confirm", "input", "editor", "ask", "form", "cancel", "notify", "setStatus", "setWidget", "setTitle", "set_editor_text", "open_url"})
+ExtensionUiMethod: TypeAlias = Literal["select", "confirm", "input", "editor", "ask", "form", "cancel", "notify", "setStatus", "setWidget", "setTitle", "setWorkingMessage", "setPanel", "customView", "set_editor_text", "open_url"]
+_EXTENSION_UI_METHOD_VALUES: Final[frozenset[str]] = frozenset({"select", "confirm", "input", "editor", "ask", "form", "cancel", "notify", "setStatus", "setWidget", "setTitle", "setWorkingMessage", "setPanel", "customView", "set_editor_text", "open_url"})
 _decode_extension_ui_method = cast("Decoder[ExtensionUiMethod]", literal(_EXTENSION_UI_METHOD_VALUES))
 
 
@@ -217,8 +222,11 @@ class ThinkingContent(TypedDict):
     thinking: str
     thinkingSignature: NotRequired[str]
     itemId: NotRequired[str]
+    summary: NotRequired[bool]
     narration: NotRequired[bool]
     """Prose the model addressed to the user, returned by the provider as thinking; present it as answer text."""
+    duration: NotRequired[float]
+    """Wall-clock duration of this thinking block in milliseconds."""
 
 
 class RedactedThinkingContent(TypedDict):
@@ -280,6 +288,9 @@ class Usage(TypedDict):
     cttl: NotRequired[JsonObject]
     server: NotRequired[JsonObject]
     credits: NotRequired[JsonObject]
+    aiu: NotRequired[JsonObject]
+    aiuMissing: NotRequired[bool]
+    """The model reports AI credits and this call's billing frame never arrived."""
 
 
 ParentIrc = TypedDict("ParentIrc", {"from": "str", "body": "str"})
@@ -341,6 +352,7 @@ class ToolResultMessage(TypedDict):
     attribution: NotRequired[Attribution]
     prunedAt: NotRequired[float]
     useless: NotRequired[bool]
+    noop: NotRequired[bool]
 
 
 class BashExecutionMessage(TypedDict):
@@ -562,6 +574,27 @@ class ModelInfo:
 
 
 @dataclass(slots=True, frozen=True, kw_only=True)
+class MigrationItem:
+    name: str
+    kind: str
+
+
+@dataclass(slots=True, frozen=True, kw_only=True)
+class MigrationSource:
+    name: str
+    items: tuple[MigrationItem, ...]
+    notes: tuple[str, ...]
+
+
+@dataclass(slots=True, frozen=True, kw_only=True)
+class MentionCandidate:
+    value: str
+    label: str
+    group: str
+    description: str | None = None
+
+
+@dataclass(slots=True, frozen=True, kw_only=True)
 class TodoItem:
     content: str
     status: TodoStatus
@@ -584,11 +617,11 @@ class ContextUsage:
 
 @dataclass(slots=True, frozen=True, kw_only=True)
 class QueuedMessagesState:
-    """Displayable queue-chip text for pending user-authored messages; accepted verbatim by `remove_queued_message`."""
+    """Displayable queue-chip text for pending user-authored messages; accepted verbatim by `remove_queued_message`. Input the agent already took leads its list until the transcript records it."""
     steering: tuple[str, ...]
     follow_up: tuple[str, ...]
     live_steered: int = 0
-    """Leading `steering` entries are live steering already sent into the streaming response; `remove_queued_message` cannot reach them."""
+    """Leading `steering` entries the agent already took (live steering inside the streaming response, or steering on its way into the next request); `remove_queued_message` cannot reach them."""
 
 
 @dataclass(slots=True, frozen=True, kw_only=True)
@@ -732,6 +765,8 @@ class BashResult:
     """The command ended in another directory than it started in; the next command starts in its own cwd."""
     errexit: bool | None = None
     """The command ended with `set -e` on; the next command starts with it off."""
+    exited: bool | None = None
+    """The command ended through `exit` or `set -e`: the termination path, not a claim about what was left; a trailing `exit` sets it too."""
     images: tuple[ImageContent, ...] | None = None
     trace: JsonObject | None = None
     """The embedded shell's final `ShellTrace` of the run; only when the caller asked for one."""
@@ -889,6 +924,14 @@ class BranchMessage:
 
 
 @dataclass(slots=True, frozen=True, kw_only=True)
+class JobOutputStream:
+    id: str
+    kind: Literal["pipe", "file"]
+    producer: str
+    consumer: str
+
+
+@dataclass(slots=True, frozen=True, kw_only=True)
 class BranchResult:
     text: str
     cancelled: bool
@@ -967,6 +1010,14 @@ class PromptCacheStatus:
 
 
 @dataclass(slots=True, frozen=True, kw_only=True)
+class SessionAiu:
+    nano: float
+    """Reported charge in nano-AIU (1e9 = 1 AI credit)."""
+    unknown_calls: int
+    """Calls whose billing frame never arrived; positive makes `nano` a lower bound."""
+
+
+@dataclass(slots=True, frozen=True, kw_only=True)
 class SessionStats:
     session_id: str
     user_messages: int
@@ -977,8 +1028,11 @@ class SessionStats:
     tokens: TokenUsage
     premium_requests: float
     cost: float
+    local_directory: str | None = None
     session_file: str | None = None
     credits: SessionCredits | None = None
+    aiu: SessionAiu | None = None
+    """Server-reported AI credits of the session and its subagent tree."""
     routed_models: dict[str, float] | None = None
     edit_rejections: dict[str, float] | None = None
     """Failed edits by the engine's `errorKind`."""
@@ -1107,6 +1161,22 @@ class LogoutAccount:
     detail: str
     type: Literal["api_key", "oauth"]
     active: bool
+    connection: LogoutAccountConnection | None = None
+    """Present when signing out can also disconnect the account at the provider."""
+
+
+@dataclass(slots=True, frozen=True, kw_only=True)
+class LogoutAccountConnection:
+    disconnect_label: str
+    """Label for the action that disconnects the account at the provider."""
+    manage: LogoutAccountLink | None = None
+    """Provider page where the connection can be managed."""
+
+
+@dataclass(slots=True, frozen=True, kw_only=True)
+class LogoutAccountLink:
+    label: str
+    url: str
 
 
 @dataclass(slots=True, frozen=True, kw_only=True)
@@ -1397,7 +1467,7 @@ class QueueUpdateEvent:
     steering: tuple[str, ...]
     follow_up: tuple[str, ...]
     live_steered: int = 0
-    """Leading `steering` entries are live steering already sent into the streaming response; `remove_queued_message` cannot reach them."""
+    """Leading `steering` entries the agent already took (live steering inside the streaming response, or steering on its way into the next request); `remove_queued_message` cannot reach them."""
 
 
 @dataclass(slots=True, frozen=True, kw_only=True)
@@ -1704,7 +1774,7 @@ class AskUiRequest:
 class FormSpan:
     """A run of inline text; a newline inside `text` is a hard line break."""
     text: str
-    style: Literal["code", "strong", "em"] | None = None
+    style: Literal["code", "strong", "em", "mark"] | None = None
 
 
 @dataclass(slots=True, frozen=True, kw_only=True)
@@ -1844,11 +1914,52 @@ class SetTitleUiRequest:
 
 
 @dataclass(slots=True, frozen=True, kw_only=True)
+class SetWorkingMessageUiRequest:
+    type: Literal["extension_ui_request"] = "extension_ui_request"
+    id: str
+    method: Literal["setWorkingMessage"] = "setWorkingMessage"
+    message: str | None = None
+
+
+@dataclass(slots=True, frozen=True, kw_only=True)
+class SetPanelUiRequest:
+    type: Literal["extension_ui_request"] = "extension_ui_request"
+    id: str
+    method: Literal["setPanel"] = "setPanel"
+    position: Literal["header", "footer"]
+    lines: tuple[str, ...] | None = None
+
+
+@dataclass(slots=True, frozen=True, kw_only=True)
+class CustomTextRow:
+    kind: Literal["text"] = "text"
+    text: str
+
+
+@dataclass(slots=True, frozen=True, kw_only=True)
+class CustomButtonRow:
+    kind: Literal["button"] = "button"
+    id: str
+    text: str
+    disabled: bool
+
+
+@dataclass(slots=True, frozen=True, kw_only=True)
+class CustomViewUiRequest:
+    type: Literal["extension_ui_request"] = "extension_ui_request"
+    id: str
+    method: Literal["customView"] = "customView"
+    rows: tuple[CustomViewRow, ...]
+
+
+@dataclass(slots=True, frozen=True, kw_only=True)
 class SetEditorTextUiRequest:
     type: Literal["extension_ui_request"] = "extension_ui_request"
     id: str
     method: Literal["set_editor_text"] = "set_editor_text"
     text: str
+    operation: Literal["insert", "replace"] | None = None
+    session_id: str | None = None
 
 
 @dataclass(slots=True, frozen=True, kw_only=True)
@@ -1901,7 +2012,12 @@ class ExtensionUiRequest(ExtensionUiRequestMixin):
     widget_key: str | None = None
     widget_lines: tuple[str, ...] | None = None
     widget_placement: WidgetPlacement | None = None
+    position: Literal["header", "footer"] | None = None
+    lines: tuple[str, ...] | None = None
+    rows: tuple[CustomViewRow, ...] | None = None
     text: str | None = None
+    operation: Literal["insert", "replace"] | None = None
+    session_id: str | None = None
     url: str | None = None
     launch_url: str | None = None
     """Short loopback redirect to `url`; the truncation-safe copy target."""
@@ -1923,6 +2039,7 @@ class HostToolResultPayload:
     details: JsonValue | None = None
     is_error: bool | None = None
     useless: bool | None = None
+    noop: bool | None = None
     provider_metadata: JsonObject | None = None
 
 
@@ -1946,6 +2063,28 @@ class HostUriSchemeDefinition:
 
 
 @dataclass(slots=True, frozen=True, kw_only=True)
+class GetGitlabDiffSliceResult:
+    text: str
+
+
+@dataclass(slots=True, frozen=True, kw_only=True)
+class GetWorkspacePresetsResult:
+    names: tuple[str, ...]
+
+
+@dataclass(slots=True, frozen=True, kw_only=True)
+class GetMentionCandidatesResult:
+    items: tuple[MentionCandidate, ...]
+
+
+@dataclass(slots=True, frozen=True, kw_only=True)
+class ReviewForeignConfigResult:
+    sources: tuple[MigrationSource, ...]
+    kept: int
+    skipped: tuple[str, ...]
+
+
+@dataclass(slots=True, frozen=True, kw_only=True)
 class NegotiateProtocolResult:
     protocol_version: int
 
@@ -1953,6 +2092,24 @@ class NegotiateProtocolResult:
 @dataclass(slots=True, frozen=True, kw_only=True)
 class AbortAndDeliverQueueResult:
     aborted: bool
+
+
+@dataclass(slots=True, frozen=True, kw_only=True)
+class ClearContextResult:
+    dropped_count: float
+
+
+@dataclass(slots=True, frozen=True, kw_only=True)
+class InspectJobOutputResult:
+    streams: tuple[JobOutputStream, ...]
+    truncated: bool
+    text: str | None = None
+
+
+@dataclass(slots=True, frozen=True, kw_only=True)
+class SetSubagentSelectionResult:
+    model: str
+    effort: ConfiguredThinkingLevel | None = None
 
 
 @dataclass(slots=True, frozen=True, kw_only=True)
@@ -1981,6 +2138,11 @@ class OrynMarkSessionStartResult:
 
 
 @dataclass(slots=True, frozen=True, kw_only=True)
+class EnsureLocalDirectoryResult:
+    directory: str
+
+
+@dataclass(slots=True, frozen=True, kw_only=True)
 class GetSessionLeaseResult:
     held: tuple[str, ...]
     unknown: tuple[str, ...]
@@ -1989,6 +2151,7 @@ class GetSessionLeaseResult:
 @dataclass(slots=True, frozen=True, kw_only=True)
 class LogoutResult:
     remaining_source: str | None = None
+    sign_out_error: str | None = None
 
 
 UserContent: TypeAlias = TextContent | ImageContent
@@ -2017,6 +2180,9 @@ FormField: TypeAlias = FormChoiceField | FormTextField
 
 
 FormBlock: TypeAlias = FormTextBlock | FormListBlock | FormPreBlock | FormTableBlock | FormFieldBlock
+
+
+CustomViewRow: TypeAlias = CustomTextRow | CustomButtonRow
 
 
 RpcNotification: TypeAlias = ReadyEvent | PromptResultEvent | SessionSettledEvent | ExtensionError | ExtensionUiRequest | AvailableCommandsUpdateEvent | SubagentLifecycleEvent | SubagentProgressEvent | SubagentEvent | LivePhaseEvent | LiveLevelsEvent | LiveTranscriptEvent | LiveEndEvent | DictationStateEvent | DictationTranscriptEvent | DictationEndEvent | BtwDeltaEvent | BtwRecordEvent | CommandOutputEvent | SessionInfoUpdateEvent | ConfigUpdateEvent | RpcFrameErrorEvent | RpcAgentEvent | UnknownNotification
@@ -2236,6 +2402,33 @@ def parse_model_info(value: object, path: str = "ModelInfo") -> ModelInfo:
     )
 
 
+def parse_migration_item(value: object, path: str = "MigrationItem") -> MigrationItem:
+    payload = expect_object(value, path)
+    return MigrationItem(
+        name=required(payload, "name", decode_str, path),
+        kind=required(payload, "kind", decode_str, path),
+    )
+
+
+def parse_migration_source(value: object, path: str = "MigrationSource") -> MigrationSource:
+    payload = expect_object(value, path)
+    return MigrationSource(
+        name=required(payload, "name", decode_str, path),
+        items=required(payload, "items", array(parse_migration_item), path),
+        notes=required(payload, "notes", array(decode_str), path),
+    )
+
+
+def parse_mention_candidate(value: object, path: str = "MentionCandidate") -> MentionCandidate:
+    payload = expect_object(value, path)
+    return MentionCandidate(
+        value=required(payload, "value", decode_str, path),
+        label=required(payload, "label", decode_str, path),
+        group=required(payload, "group", decode_str, path),
+        description=optional(payload, "description", decode_str, path),
+    )
+
+
 def parse_todo_item(value: object, path: str = "TodoItem") -> TodoItem:
     payload = expect_object(value, path)
     return TodoItem(
@@ -2398,6 +2591,7 @@ def parse_bash_result(value: object, path: str = "BashResult") -> BashResult:
         working_dir=optional(payload, "workingDir", decode_str, path),
         moved_cwd=optional(payload, "movedCwd", decode_bool, path),
         errexit=optional(payload, "errexit", decode_bool, path),
+        exited=optional(payload, "exited", decode_bool, path),
         images=optional(payload, "images", array(parse_image_content), path),
         trace=optional(payload, "trace", decode_json_object, path),
         fork=optional(payload, "fork", parse_shell_fork_outcome, path),
@@ -2562,6 +2756,16 @@ def parse_branch_message(value: object, path: str = "BranchMessage") -> BranchMe
     )
 
 
+def parse_job_output_stream(value: object, path: str = "JobOutputStream") -> JobOutputStream:
+    payload = expect_object(value, path)
+    return JobOutputStream(
+        id=required(payload, "id", decode_str, path),
+        kind=required(payload, "kind", cast('Decoder[Literal["pipe", "file"]]', literal(frozenset({"pipe", "file"}))), path),
+        producer=required(payload, "producer", decode_str, path),
+        consumer=required(payload, "consumer", decode_str, path),
+    )
+
+
 def parse_branch_result(value: object, path: str = "BranchResult") -> BranchResult:
     payload = expect_object(value, path)
     return BranchResult(
@@ -2635,6 +2839,14 @@ def parse_prompt_cache_status(value: object, path: str = "PromptCacheStatus") ->
     )
 
 
+def parse_session_aiu(value: object, path: str = "SessionAiu") -> SessionAiu:
+    payload = expect_object(value, path)
+    return SessionAiu(
+        nano=required(payload, "nano", decode_float, path),
+        unknown_calls=required(payload, "unknownCalls", decode_int, path),
+    )
+
+
 def parse_session_stats(value: object, path: str = "SessionStats") -> SessionStats:
     payload = expect_object(value, path)
     return SessionStats(
@@ -2647,8 +2859,10 @@ def parse_session_stats(value: object, path: str = "SessionStats") -> SessionSta
         tokens=required(payload, "tokens", parse_token_usage, path),
         premium_requests=required(payload, "premiumRequests", decode_float, path),
         cost=required(payload, "cost", decode_float, path),
+        local_directory=optional(payload, "localDirectory", decode_str, path),
         session_file=optional(payload, "sessionFile", decode_str, path),
         credits=optional(payload, "credits", parse_session_credits, path),
+        aiu=optional(payload, "aiu", parse_session_aiu, path),
         routed_models=optional(payload, "routedModels", record(decode_float), path),
         edit_rejections=optional(payload, "editRejections", record(decode_float), path),
         context_usage=optional(payload, "contextUsage", parse_context_usage, path),
@@ -2787,6 +3001,23 @@ def parse_logout_account(value: object, path: str = "LogoutAccount") -> LogoutAc
         detail=required(payload, "detail", decode_str, path),
         type=required(payload, "type", cast('Decoder[Literal["api_key", "oauth"]]', literal(frozenset({"api_key", "oauth"}))), path),
         active=required(payload, "active", decode_bool, path),
+        connection=optional(payload, "connection", parse_logout_account_connection, path),
+    )
+
+
+def parse_logout_account_connection(value: object, path: str = "LogoutAccountConnection") -> LogoutAccountConnection:
+    payload = expect_object(value, path)
+    return LogoutAccountConnection(
+        disconnect_label=required(payload, "disconnectLabel", decode_str, path),
+        manage=optional(payload, "manage", parse_logout_account_link, path),
+    )
+
+
+def parse_logout_account_link(value: object, path: str = "LogoutAccountLink") -> LogoutAccountLink:
+    payload = expect_object(value, path)
+    return LogoutAccountLink(
+        label=required(payload, "label", decode_str, path),
+        url=required(payload, "url", decode_str, path),
     )
 
 
@@ -3454,7 +3685,7 @@ def parse_form_span(value: object, path: str = "FormSpan") -> FormSpan:
     payload = expect_object(value, path)
     return FormSpan(
         text=required(payload, "text", decode_str, path),
-        style=optional(payload, "style", cast('Decoder[Literal["code", "strong", "em"]]', literal(frozenset({"code", "strong", "em"}))), path),
+        style=optional(payload, "style", cast('Decoder[Literal["code", "strong", "em", "mark"]]', literal(frozenset({"code", "strong", "em", "mark"}))), path),
     )
 
 
@@ -3619,6 +3850,55 @@ def parse_set_title_ui_request(value: object, path: str = "SetTitleUiRequest") -
     )
 
 
+def parse_set_working_message_ui_request(value: object, path: str = "SetWorkingMessageUiRequest") -> SetWorkingMessageUiRequest:
+    payload = expect_object(value, path)
+    required(payload, "type", cast('Decoder[Literal["extension_ui_request"]]', literal(frozenset({"extension_ui_request"}))), path)
+    required(payload, "method", cast('Decoder[Literal["setWorkingMessage"]]', literal(frozenset({"setWorkingMessage"}))), path)
+    return SetWorkingMessageUiRequest(
+        id=required(payload, "id", decode_str, path),
+        message=optional(payload, "message", decode_str, path),
+    )
+
+
+def parse_set_panel_ui_request(value: object, path: str = "SetPanelUiRequest") -> SetPanelUiRequest:
+    payload = expect_object(value, path)
+    required(payload, "type", cast('Decoder[Literal["extension_ui_request"]]', literal(frozenset({"extension_ui_request"}))), path)
+    required(payload, "method", cast('Decoder[Literal["setPanel"]]', literal(frozenset({"setPanel"}))), path)
+    return SetPanelUiRequest(
+        id=required(payload, "id", decode_str, path),
+        position=required(payload, "position", cast('Decoder[Literal["header", "footer"]]', literal(frozenset({"header", "footer"}))), path),
+        lines=optional(payload, "lines", array(decode_str), path),
+    )
+
+
+def parse_custom_text_row(value: object, path: str = "CustomTextRow") -> CustomTextRow:
+    payload = expect_object(value, path)
+    required(payload, "kind", cast('Decoder[Literal["text"]]', literal(frozenset({"text"}))), path)
+    return CustomTextRow(
+        text=required(payload, "text", decode_str, path),
+    )
+
+
+def parse_custom_button_row(value: object, path: str = "CustomButtonRow") -> CustomButtonRow:
+    payload = expect_object(value, path)
+    required(payload, "kind", cast('Decoder[Literal["button"]]', literal(frozenset({"button"}))), path)
+    return CustomButtonRow(
+        id=required(payload, "id", decode_str, path),
+        text=required(payload, "text", decode_str, path),
+        disabled=required(payload, "disabled", decode_bool, path),
+    )
+
+
+def parse_custom_view_ui_request(value: object, path: str = "CustomViewUiRequest") -> CustomViewUiRequest:
+    payload = expect_object(value, path)
+    required(payload, "type", cast('Decoder[Literal["extension_ui_request"]]', literal(frozenset({"extension_ui_request"}))), path)
+    required(payload, "method", cast('Decoder[Literal["customView"]]', literal(frozenset({"customView"}))), path)
+    return CustomViewUiRequest(
+        id=required(payload, "id", decode_str, path),
+        rows=required(payload, "rows", array(parse_custom_view_row), path),
+    )
+
+
 def parse_set_editor_text_ui_request(value: object, path: str = "SetEditorTextUiRequest") -> SetEditorTextUiRequest:
     payload = expect_object(value, path)
     required(payload, "type", cast('Decoder[Literal["extension_ui_request"]]', literal(frozenset({"extension_ui_request"}))), path)
@@ -3626,6 +3906,8 @@ def parse_set_editor_text_ui_request(value: object, path: str = "SetEditorTextUi
     return SetEditorTextUiRequest(
         id=required(payload, "id", decode_str, path),
         text=required(payload, "text", decode_str, path),
+        operation=optional(payload, "operation", cast('Decoder[Literal["insert", "replace"]]', literal(frozenset({"insert", "replace"}))), path),
+        session_id=optional(payload, "sessionId", decode_str, path),
     )
 
 
@@ -3673,7 +3955,12 @@ def parse_extension_ui_request(value: object, path: str = "ExtensionUiRequest") 
         widget_key=optional(payload, "widgetKey", decode_str, path),
         widget_lines=optional(payload, "widgetLines", array(decode_str), path),
         widget_placement=optional(payload, "widgetPlacement", _decode_widget_placement, path),
+        position=optional(payload, "position", cast('Decoder[Literal["header", "footer"]]', literal(frozenset({"header", "footer"}))), path),
+        lines=optional(payload, "lines", array(decode_str), path),
+        rows=optional(payload, "rows", array(parse_custom_view_row), path),
         text=optional(payload, "text", decode_str, path),
+        operation=optional(payload, "operation", cast('Decoder[Literal["insert", "replace"]]', literal(frozenset({"insert", "replace"}))), path),
+        session_id=optional(payload, "sessionId", decode_str, path),
         url=optional(payload, "url", decode_str, path),
         launch_url=optional(payload, "launchUrl", decode_str, path),
         instructions=optional(payload, "instructions", decode_str, path),
@@ -3696,6 +3983,7 @@ def parse_host_tool_result_payload(value: object, path: str = "HostToolResultPay
         details=optional(payload, "details", decode_json, path),
         is_error=optional(payload, "isError", decode_bool, path),
         useless=optional(payload, "useless", decode_bool, path),
+        noop=optional(payload, "noop", decode_bool, path),
         provider_metadata=optional(payload, "providerMetadata", decode_json_object, path),
     )
 
@@ -3723,6 +4011,36 @@ def parse_host_uri_scheme_definition(value: object, path: str = "HostUriSchemeDe
     )
 
 
+def parse_get_gitlab_diff_slice_result(value: object, path: str = "GetGitlabDiffSliceResult") -> GetGitlabDiffSliceResult:
+    payload = expect_object(value, path)
+    return GetGitlabDiffSliceResult(
+        text=required(payload, "text", decode_str, path),
+    )
+
+
+def parse_get_workspace_presets_result(value: object, path: str = "GetWorkspacePresetsResult") -> GetWorkspacePresetsResult:
+    payload = expect_object(value, path)
+    return GetWorkspacePresetsResult(
+        names=required(payload, "names", array(decode_str), path),
+    )
+
+
+def parse_get_mention_candidates_result(value: object, path: str = "GetMentionCandidatesResult") -> GetMentionCandidatesResult:
+    payload = expect_object(value, path)
+    return GetMentionCandidatesResult(
+        items=required(payload, "items", array(parse_mention_candidate), path),
+    )
+
+
+def parse_review_foreign_config_result(value: object, path: str = "ReviewForeignConfigResult") -> ReviewForeignConfigResult:
+    payload = expect_object(value, path)
+    return ReviewForeignConfigResult(
+        sources=required(payload, "sources", array(parse_migration_source), path),
+        kept=required(payload, "kept", decode_int, path),
+        skipped=required(payload, "skipped", array(decode_str), path),
+    )
+
+
 def parse_negotiate_protocol_result(value: object, path: str = "NegotiateProtocolResult") -> NegotiateProtocolResult:
     payload = expect_object(value, path)
     return NegotiateProtocolResult(
@@ -3734,6 +4052,30 @@ def parse_abort_and_deliver_queue_result(value: object, path: str = "AbortAndDel
     payload = expect_object(value, path)
     return AbortAndDeliverQueueResult(
         aborted=required(payload, "aborted", decode_bool, path),
+    )
+
+
+def parse_clear_context_result(value: object, path: str = "ClearContextResult") -> ClearContextResult:
+    payload = expect_object(value, path)
+    return ClearContextResult(
+        dropped_count=required(payload, "droppedCount", decode_float, path),
+    )
+
+
+def parse_inspect_job_output_result(value: object, path: str = "InspectJobOutputResult") -> InspectJobOutputResult:
+    payload = expect_object(value, path)
+    return InspectJobOutputResult(
+        streams=required(payload, "streams", array(parse_job_output_stream), path),
+        truncated=required(payload, "truncated", decode_bool, path),
+        text=optional(payload, "text", decode_str, path),
+    )
+
+
+def parse_set_subagent_selection_result(value: object, path: str = "SetSubagentSelectionResult") -> SetSubagentSelectionResult:
+    payload = expect_object(value, path)
+    return SetSubagentSelectionResult(
+        model=required(payload, "model", decode_str, path),
+        effort=optional(payload, "effort", _decode_configured_thinking_level, path),
     )
 
 
@@ -3768,6 +4110,13 @@ def parse_oryn_mark_session_start_result(value: object, path: str = "OrynMarkSes
     )
 
 
+def parse_ensure_local_directory_result(value: object, path: str = "EnsureLocalDirectoryResult") -> EnsureLocalDirectoryResult:
+    payload = expect_object(value, path)
+    return EnsureLocalDirectoryResult(
+        directory=required(payload, "directory", decode_str, path),
+    )
+
+
 def parse_get_session_lease_result(value: object, path: str = "GetSessionLeaseResult") -> GetSessionLeaseResult:
     payload = expect_object(value, path)
     return GetSessionLeaseResult(
@@ -3780,6 +4129,7 @@ def parse_logout_result(value: object, path: str = "LogoutResult") -> LogoutResu
     payload = expect_object(value, path)
     return LogoutResult(
         remaining_source=optional(payload, "remainingSource", decode_str, path),
+        sign_out_error=optional(payload, "signOutError", decode_str, path),
     )
 
 
@@ -3797,6 +4147,10 @@ def parse_form_field(value: object, path: str = "FormField") -> FormField:
 
 def parse_form_block(value: object, path: str = "FormBlock") -> FormBlock:
     return dispatch("kind", _FORM_BLOCK_CASES)(value, path)
+
+
+def parse_custom_view_row(value: object, path: str = "CustomViewRow") -> CustomViewRow:
+    return dispatch("kind", _CUSTOM_VIEW_ROW_CASES)(value, path)
 
 
 def parse_notification(value: object, path: str = "notification") -> RpcNotification:
@@ -3863,6 +4217,12 @@ _FORM_BLOCK_CASES: Final[dict[str, Decoder[FormBlock]]] = {
         "pre": parse_form_pre_block,
         "table": parse_form_table_block,
         "field": parse_form_field_block,
+}
+
+
+_CUSTOM_VIEW_ROW_CASES: Final[dict[str, Decoder[CustomViewRow]]] = {
+        "text": parse_custom_text_row,
+        "button": parse_custom_button_row,
 }
 
 
@@ -3936,6 +4296,31 @@ class WireClient:
     def _listen(self, frame_type: str, listener: Callable[..., None]) -> Callable[[], None]:
         raise NotImplementedError
 
+    def get_gitlab_diff_slice(self, url: str) -> GetGitlabDiffSliceResult:
+        """Preview one changed file from a GitLab merge request."""
+        params: dict[str, object] = {}
+        params["url"] = url
+        return parse_get_gitlab_diff_slice_result(self._command("get_gitlab_diff_slice", params), "get_gitlab_diff_slice")
+
+    def get_workspace_presets(self, cwd: str) -> GetWorkspacePresetsResult:
+        """List effective saved model presets for a workspace without activating it."""
+        params: dict[str, object] = {}
+        params["cwd"] = cwd
+        return parse_get_workspace_presets_result(self._command("get_workspace_presets", params), "get_workspace_presets")
+
+    def get_mention_candidates(self, token: str) -> GetMentionCandidatesResult:
+        """Complete a composer mention in the current session."""
+        params: dict[str, object] = {}
+        params["token"] = token
+        return parse_get_mention_candidates_result(self._command("get_mention_candidates", params), "get_mention_candidates")
+
+    def review_foreign_config(self, choices: dict[str, MigrationChoice] | None = None) -> ReviewForeignConfigResult:
+        """Inspect previously inherited configuration, or apply one explicit choice per detected tool."""
+        params: dict[str, object] = {}
+        if choices is not None:
+            params["choices"] = choices
+        return parse_review_foreign_config_result(self._command("review_foreign_config", params), "review_foreign_config")
+
     def steer(self, message: str, *, images: Sequence[ImageContent] | None = None) -> None:
         """Queue a steering message."""
         params: dict[str, object] = {}
@@ -3991,6 +4376,11 @@ class WireClient:
         if parent_session is not None:
             params["parentSession"] = parent_session
         return parse_cancellation_result(self._command("new_session", params), "new_session")
+
+    def clear_context(self) -> ClearContextResult:
+        """Clear the conversation in place, as the TUI's `/clear` does: the session id, title, model, settings and transcript file survive. Fails with `session_busy` while a response streams or a foreground bash/eval runs."""
+        params: dict[str, object] = {}
+        return parse_clear_context_result(self._command("clear_context", params), "clear_context")
 
     def open_session(self, session_dir: str | Path, *, provider: str | None = None, model_id: str | None = None, thinking_level: ThinkingLevel | None = None) -> OpenSessionResult:
         """Continue the newest non-empty session in a directory, or start a fresh one there. Give provider and modelId together to override the saved model; otherwise an unavailable saved model fails the request. Oryn: thinkingLevel sets the session thinking level; when the opened session is in plan mode on the plan model, the given model and thinkingLevel become the pre-plan baseline restored on exit instead."""
@@ -4126,6 +4516,22 @@ class WireClient:
         params["callId"] = call_id
         return required(expect_object(self._command("oryn_tool_cancel", params), "oryn_tool_cancel"), "cancelled", decode_bool, "oryn_tool_cancel")
 
+    def inspect_job_output(self, job_id: str, *, stream_id: str | None = None) -> InspectJobOutputResult:
+        """Read a bounded tail for a background job and list its available output streams."""
+        params: dict[str, object] = {}
+        params["jobId"] = job_id
+        if stream_id is not None:
+            params["streamId"] = stream_id
+        return parse_inspect_job_output_result(self._command("inspect_job_output", params), "inspect_job_output")
+
+    def set_subagent_selection(self, subagent_id: str, field: Literal["model", "effort"], value: str) -> SetSubagentSelectionResult:
+        """Change a live child agent's model via a permitted agent kind, or set its effort."""
+        params: dict[str, object] = {}
+        params["subagentId"] = subagent_id
+        params["field"] = field
+        params["value"] = value
+        return parse_set_subagent_selection_result(self._command("set_subagent_selection", params), "set_subagent_selection")
+
     def steer_subagent(self, subagent_id: str, message: str) -> None:
         """Send a message to a running subagent as its user."""
         params: dict[str, object] = {}
@@ -4219,7 +4625,7 @@ class WireClient:
         params: dict[str, object] = {}
         return required(expect_object(self._command("get_available_models", params), "get_available_models"), "models", array(parse_model_info), "get_available_models")
 
-    def discover_provider_models(self, api: str, base_url: str, *, provider: str | None = None, api_key: str | None = None, auth_header: bool | None = None, headers: dict[str, str] | None = None, discovery_type: Literal["ollama", "llama.cpp", "lm-studio", "openai-models-list", "proxy", "litellm"] | None = None, timeout_ms: int | None = None) -> tuple[DiscoveredModel, ...]:
+    def discover_provider_models(self, api: str, base_url: str, *, provider: str | None = None, api_key: str | None = None, auth_header: bool | None = None, headers: dict[str, str] | None = None, discovery_type: Literal["ollama", "llama.cpp", "lm-studio", "openai-models-list", "proxy", "litellm", "openrouter"] | None = None, timeout_ms: int | None = None) -> tuple[DiscoveredModel, ...]:
         """List the models an endpoint offers, for a provider being configured. Saves nothing."""
         params: dict[str, object] = {}
         params["api"] = api
@@ -4330,6 +4736,18 @@ class WireClient:
         params: dict[str, object] = {}
         return parse_session_stats(self._command("get_session_stats", params), "get_session_stats")
 
+    def ensure_local_directory(self) -> EnsureLocalDirectoryResult:
+        """Create the host session's local artifact directory if needed."""
+        params: dict[str, object] = {}
+        return parse_ensure_local_directory_result(self._command("ensure_local_directory", params), "ensure_local_directory")
+
+    def sync_editor_draft(self, session_id: str, text: str) -> None:
+        """Set the current session's in-memory host editor snapshot for extensions."""
+        params: dict[str, object] = {}
+        params["sessionId"] = session_id
+        params["text"] = text
+        self._command("sync_editor_draft", params)
+
     def get_session_lease(self, session_ids: Sequence[str]) -> GetSessionLeaseResult:
         """Which of these sessions a running process (this one included) owns, probed without taking ownership. Ids in neither list are free; `unknown` could not be probed."""
         params: dict[str, object] = {}
@@ -4353,10 +4771,12 @@ class WireClient:
             params["modelId"] = model_id
         return parse_cancellation_result(self._command("switch_session", params), "switch_session")
 
-    def branch(self, entry_id: str) -> BranchResult:
+    def branch(self, entry_id: str, *, interrupt: bool | None = None) -> BranchResult:
         """Branch the session at an entry."""
         params: dict[str, object] = {}
         params["entryId"] = entry_id
+        if interrupt is not None:
+            params["interrupt"] = interrupt
         return parse_branch_result(self._command("branch", params), "branch")
 
     def fork(self, entry_id: str | None = None) -> CancellationResult:
@@ -4446,11 +4866,13 @@ class WireClient:
         params["providerId"] = provider_id
         return required(expect_object(self._command("get_logout_accounts", params), "get_logout_accounts"), "accounts", array(parse_logout_account), "get_logout_accounts")
 
-    def logout(self, provider_id: str, credential_id: int) -> LogoutResult:
-        """Remove one stored credential; fails when it is no longer stored. `remainingSource` names auth that still applies."""
+    def logout(self, provider_id: str, credential_id: int, *, action: Literal["sign-out-local", "disconnect"] | None = None) -> LogoutResult:
+        """Remove one stored credential. The default disconnect also requests provider revocation when supported. Use sign-out-local to remove it only on this device. remainingSource names auth that still applies; signOutError reports a provider revocation failure."""
         params: dict[str, object] = {}
         params["providerId"] = provider_id
         params["credentialId"] = credential_id
+        if action is not None:
+            params["action"] = action
         return parse_logout_result(self._command("logout", params), "logout")
 
     def predict_word(self, text: str, cursor: int) -> str | None:
@@ -4785,6 +5207,7 @@ __all__ = [
     "CacheWarmingStartEvent",
     "CancelUiRequest",
     "CancellationResult",
+    "ClearContextResult",
     "CommandOutputEvent",
     "CompactionResult",
     "CompactionSummaryMessage",
@@ -4793,7 +5216,11 @@ __all__ = [
     "ConfiguredThinkingLevel",
     "ConfirmUiRequest",
     "ContextUsage",
+    "CustomButtonRow",
     "CustomMessage",
+    "CustomTextRow",
+    "CustomViewRow",
+    "CustomViewUiRequest",
     "DeveloperMessage",
     "DictationEndEvent",
     "DictationStateEvent",
@@ -4801,6 +5228,7 @@ __all__ = [
     "DiscoveredModel",
     "EditorUiRequest",
     "Effort",
+    "EnsureLocalDirectoryResult",
     "ExtensionError",
     "ExtensionUiMethod",
     "ExtensionUiRequest",
@@ -4821,7 +5249,10 @@ __all__ = [
     "FormTextBlock",
     "FormTextField",
     "FormUiRequest",
+    "GetGitlabDiffSliceResult",
+    "GetMentionCandidatesResult",
     "GetSessionLeaseResult",
+    "GetWorkspacePresetsResult",
     "Goal",
     "GoalModeState",
     "GoalOp",
@@ -4835,8 +5266,10 @@ __all__ = [
     "HostUriSchemeDefinition",
     "ImageContent",
     "InputUiRequest",
+    "InspectJobOutputResult",
     "InterruptMode",
     "IrcMessageEvent",
+    "JobOutputStream",
     "LineRange",
     "LiveConnectResult",
     "LiveEndEvent",
@@ -4847,15 +5280,21 @@ __all__ = [
     "LiveTranscriptEvent",
     "LoginProvider",
     "LogoutAccount",
+    "LogoutAccountConnection",
+    "LogoutAccountLink",
     "LogoutResult",
     "ManualCompactionEndEvent",
     "ManualCompactionStartEvent",
+    "MentionCandidate",
     "MessageContent",
     "MessageEndEvent",
     "MessageStartEvent",
     "MessageUpdateEvent",
     "MessageUpdates",
     "MessagesPage",
+    "MigrationChoice",
+    "MigrationItem",
+    "MigrationSource",
     "ModelChangedEvent",
     "ModelCost",
     "ModelCycleResult",
@@ -4892,11 +5331,13 @@ __all__ = [
     "RestoredQueuedMessage",
     "RetryFallbackAppliedEvent",
     "RetryFallbackSucceededEvent",
+    "ReviewForeignConfigResult",
     "RpcAgentEvent",
     "RpcFrameErrorEvent",
     "RpcNotification",
     "SelectOptionDetail",
     "SelectUiRequest",
+    "SessionAiu",
     "SessionCredits",
     "SessionEntries",
     "SessionInfoUpdateEvent",
@@ -4905,9 +5346,12 @@ __all__ = [
     "SessionStats",
     "SessionTree",
     "SetEditorTextUiRequest",
+    "SetPanelUiRequest",
     "SetStatusUiRequest",
+    "SetSubagentSelectionResult",
     "SetTitleUiRequest",
     "SetWidgetUiRequest",
+    "SetWorkingMessageUiRequest",
     "ShellForkOutcome",
     "SlashCommandInput",
     "SlashCommandSource",
@@ -5004,6 +5448,7 @@ __all__ = [
     "parse_cache_warming_start_event",
     "parse_cancel_ui_request",
     "parse_cancellation_result",
+    "parse_clear_context_result",
     "parse_command_output_event",
     "parse_compaction_result",
     "parse_compaction_summary_message",
@@ -5011,13 +5456,18 @@ __all__ = [
     "parse_config_warnings_changed_event",
     "parse_confirm_ui_request",
     "parse_context_usage",
+    "parse_custom_button_row",
     "parse_custom_message",
+    "parse_custom_text_row",
+    "parse_custom_view_row",
+    "parse_custom_view_ui_request",
     "parse_developer_message",
     "parse_dictation_end_event",
     "parse_dictation_state_event",
     "parse_dictation_transcript_event",
     "parse_discovered_model",
     "parse_editor_ui_request",
+    "parse_ensure_local_directory_result",
     "parse_extension_error",
     "parse_extension_ui_request",
     "parse_fallback_content",
@@ -5037,7 +5487,10 @@ __all__ = [
     "parse_form_text_block",
     "parse_form_text_field",
     "parse_form_ui_request",
+    "parse_get_gitlab_diff_slice_result",
+    "parse_get_mention_candidates_result",
     "parse_get_session_lease_result",
+    "parse_get_workspace_presets_result",
     "parse_goal",
     "parse_goal_mode_state",
     "parse_goal_result",
@@ -5049,7 +5502,9 @@ __all__ = [
     "parse_host_uri_scheme_definition",
     "parse_image_content",
     "parse_input_ui_request",
+    "parse_inspect_job_output_result",
     "parse_irc_message_event",
+    "parse_job_output_stream",
     "parse_line_range",
     "parse_live_connect_result",
     "parse_live_end_event",
@@ -5058,13 +5513,18 @@ __all__ = [
     "parse_live_transcript_event",
     "parse_login_provider",
     "parse_logout_account",
+    "parse_logout_account_connection",
+    "parse_logout_account_link",
     "parse_logout_result",
     "parse_manual_compaction_end_event",
     "parse_manual_compaction_start_event",
+    "parse_mention_candidate",
     "parse_message_end_event",
     "parse_message_start_event",
     "parse_message_update_event",
     "parse_messages_page",
+    "parse_migration_item",
+    "parse_migration_source",
     "parse_model_changed_event",
     "parse_model_cost",
     "parse_model_cycle_result",
@@ -5098,10 +5558,12 @@ __all__ = [
     "parse_restored_queued_message",
     "parse_retry_fallback_applied_event",
     "parse_retry_fallback_succeeded_event",
+    "parse_review_foreign_config_result",
     "parse_rpc_agent_event",
     "parse_rpc_frame_error_event",
     "parse_select_option_detail",
     "parse_select_ui_request",
+    "parse_session_aiu",
     "parse_session_credits",
     "parse_session_entries",
     "parse_session_info_update_event",
@@ -5110,9 +5572,12 @@ __all__ = [
     "parse_session_stats",
     "parse_session_tree",
     "parse_set_editor_text_ui_request",
+    "parse_set_panel_ui_request",
     "parse_set_status_ui_request",
+    "parse_set_subagent_selection_result",
     "parse_set_title_ui_request",
     "parse_set_widget_ui_request",
+    "parse_set_working_message_ui_request",
     "parse_shell_fork_outcome",
     "parse_slash_command_input",
     "parse_slash_subcommand",

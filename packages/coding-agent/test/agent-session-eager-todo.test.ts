@@ -1,10 +1,9 @@
-import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "bun:test";
+import { afterAll, afterEach, beforeEach, describe, expect, it, vi } from "bun:test";
 import * as path from "node:path";
 import { type } from "@oh-my-pi/omptype";
 import { Agent, type AgentMessage, type AgentTool } from "@oh-my-pi/pi-agent-core";
-import type { AssistantMessage, TextContent, ToolCall } from "@oh-my-pi/pi-ai";
 import * as ai from "@oh-my-pi/pi-ai";
-import { AssistantMessageEventStream } from "@oh-my-pi/pi-ai/utils/event-stream";
+import { createMockModel, type MockModel, type MockResponse } from "@oh-my-pi/pi-ai/providers/mock";
 import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
 import { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
@@ -13,97 +12,72 @@ import { AuthStorage } from "@oh-my-pi/pi-coding-agent/session/auth-storage";
 import { convertToLlm } from "@oh-my-pi/pi-coding-agent/session/messages";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import * as titleDriftClassifier from "@oh-my-pi/pi-coding-agent/session/title-drift-classifier";
-import type { ToolSession } from "@oh-my-pi/pi-coding-agent/tools";
 import { TodoTool } from "@oh-my-pi/pi-coding-agent/tools";
-import { TempDir } from "@oh-my-pi/pi-utils";
-import { createAssistantMessage } from "./helpers/agent-session-setup";
+import { logger, setInteractiveHost, TempDir } from "@oh-my-pi/pi-utils";
 
-type ObservedPromptCall = {
-	toolChoice: string | undefined;
-	toolNames: string[];
-	messageRoles: AgentMessage["role"][];
-	messageTexts: string[];
-	lastMessageRole: AgentMessage["role"];
-	lastMessageText: string;
+const model = getBundledModel("anthropic", "claude-sonnet-4-5")!;
+const sharedDir = TempDir.createSync("@pi-agent-session-eager-todo-shared-");
+const authStorage = await AuthStorage.create(path.join(sharedDir.path(), "auth.db"));
+authStorage.keys.setRuntime("anthropic", "test-key");
+const modelRegistry = new ModelRegistry(authStorage, path.join(sharedDir.path(), "models.yml"));
+const previousNoTitle = Bun.env.PI_NO_TITLE;
+afterAll(() => {
+	if (previousNoTitle !== undefined) Bun.env.PI_NO_TITLE = previousNoTitle;
+	authStorage.close();
+	sharedDir.removeSync();
+});
+
+const bashTool: AgentTool = {
+	name: "bash",
+	label: "Bash",
+	description: "Mock bash tool",
+	parameters: type({}),
+	execute: async () => ({ content: [{ type: "text" as const, text: "ok" }] }),
 };
 
-function isTextContentBlock(value: unknown): value is TextContent {
-	if (!value || typeof value !== "object") return false;
-	return (value as TextContent).type === "text" && typeof (value as TextContent).text === "string";
+function messageText(message: AgentMessage): string {
+	if (!("content" in message)) return "";
+	if (typeof message.content === "string") return message.content;
+	return message.content.flatMap(block => (block.type === "text" ? [block.text] : [])).join("\n");
 }
 
-function getToolChoiceName(choice: unknown): string | undefined {
-	if (!choice) return undefined;
-	if (typeof choice === "string") return choice;
-	if (typeof choice !== "object" || !("type" in choice)) return undefined;
-	const toolChoice = choice as { type?: string; name?: string; function?: { name?: string } };
-	if (toolChoice.type === "tool") return toolChoice.name;
-	if (toolChoice.type === "function") return toolChoice.name ?? toolChoice.function?.name;
-	return undefined;
-}
-
-function createToolCallAssistantMessage(name: string, args: Record<string, unknown>): AssistantMessage {
-	const toolCall: ToolCall = {
-		type: "toolCall",
-		id: `call_${name}`,
-		name,
-		arguments: args,
-	};
-	return {
-		role: "assistant",
-		content: [toolCall],
-		api: "anthropic-messages",
-		provider: "anthropic",
-		model: "mock",
-		usage: {
-			input: 0,
-			output: 0,
-			cacheRead: 0,
-			cacheWrite: 0,
-			totalTokens: 0,
-			cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
+const todoInit = (item: string, title?: string): MockResponse => ({
+	content: [
+		{
+			type: "toolCall",
+			name: "todo",
+			arguments: { op: "init", list: [{ phase: "Work", items: [item] }], ...(title === undefined ? {} : { title }) },
 		},
-		stopReason: "toolUse",
-		timestamp: Date.now(),
-	};
-}
+	],
+});
 
-function getMessageText(message: AgentMessage): string {
-	if (!("content" in message)) {
-		return "";
-	}
-	if (typeof message.content === "string") {
-		return message.content;
-	}
-	if (!Array.isArray(message.content)) {
-		return "";
-	}
-	const text: string[] = [];
-	for (const content of message.content) {
-		if (isTextContentBlock(content)) text.push(content.text);
-	}
-	return text.join("\n");
+const titleReply = (title: string) =>
+	({ stopReason: "stop", content: [{ type: "text", text: `<title>${title}</title>` }] }) as never;
+
+/** Stub the title model: each title answers one call in order, the last one every call after. */
+function mockTitles(...titles: string[]) {
+	const spy = vi.spyOn(ai, "completeSimple");
+	if (titles.length > 0) spy.mockResolvedValue(titleReply(titles.at(-1)!));
+	for (const title of titles.slice(0, -1)) spy.mockResolvedValueOnce(titleReply(title));
+	return spy;
 }
 
 describe("AgentSession eager todo enforcement", () => {
-	let tempDir: TempDir;
 	let session: AgentSession;
-	let streamCallCount = 0;
-	let scriptedResponses: AssistantMessage[] = [];
-	let sharedDir: TempDir;
-	let sharedAuthStorage: AuthStorage;
-	let sharedModelRegistry: ModelRegistry;
-	let previousNoTitle: string | undefined;
-	const observedCalls: ObservedPromptCall[] = [];
+	let mock: MockModel;
+	const observedCalls = () =>
+		mock.calls.map(({ context, options }) => ({
+			toolChoice: options?.toolChoice,
+			roles: context.messages.map(message => message.role),
+			texts: context.messages.map(messageText),
+		}));
 
 	async function createSession(
 		settingsOverride: Record<string, unknown> = {},
 		sessionOverride: Partial<AgentSessionConfig> = {},
 	): Promise<void> {
-		const model = getBundledModel("anthropic", "claude-sonnet-4-5");
-		if (!model) throw new Error("Expected claude-sonnet-4-5 model to exist");
-
-		const modelRegistry = sharedModelRegistry;
+		// The bundled model keeps real Anthropic tool-choice handling; the mock only scripts and records turns.
+		mock = createMockModel({ handler: { content: ["done"] } });
 		const settings = Settings.isolated({
 			"compaction.enabled": false,
 			"todo.enabled": true,
@@ -112,90 +86,34 @@ describe("AgentSession eager todo enforcement", () => {
 			"title.refreshOnReplan": false,
 			...settingsOverride,
 		});
-		const sessionManager = SessionManager.inMemory(tempDir.path());
-
-		const toolSession: ToolSession = {
-			cwd: tempDir.path(),
+		const sessionManager = SessionManager.inMemory(sharedDir.path());
+		const todoTool = new TodoTool({
+			cwd: sharedDir.path(),
 			hasUI: false,
 			getSessionFile: () => sessionManager.getSessionFile() ?? null,
 			getSessionSpawns: () => "*",
 			settings,
 			// Mirrors sdk.ts wiring: TodoTool commits phases during execute (#6148 removed the message_end replay).
 			setTodoPhases: phases => session?.setTodoPhases(phases),
-		};
-		const todoTool = new TodoTool(toolSession);
-		const mockBashTool: AgentTool = {
-			name: "bash",
-			label: "Bash",
-			description: "Mock bash tool",
-			parameters: type({}),
-			execute: async () => ({ content: [{ type: "text" as const, text: "ok" }] }),
-		};
-
+		}) as unknown as AgentTool;
 		const agent = new Agent({
 			getApiKey: () => "test-key",
-			initialState: {
-				model,
-				systemPrompt: ["Test"],
-				tools: [todoTool, mockBashTool],
-				messages: [],
-			},
+			initialState: { model, systemPrompt: ["Test"], tools: [todoTool, bashTool], messages: [] },
 			convertToLlm,
 			getToolChoice: () => session?.nextToolChoiceDirective(),
-			streamFn: (_model, context, options) => {
-				streamCallCount++;
-				const lastMessage = context.messages.at(-1);
-				if (!lastMessage) {
-					throw new Error("Expected prompt context to include a message");
-				}
-				observedCalls.push({
-					toolChoice: getToolChoiceName(options?.toolChoice),
-					toolNames: (context.tools ?? []).map(tool => tool.name),
-					messageRoles: context.messages.map(message => message.role),
-					messageTexts: context.messages.map(message => getMessageText(message)),
-					lastMessageRole: lastMessage.role,
-					lastMessageText: getMessageText(lastMessage),
-				});
-				const response = scriptedResponses.shift() ?? createAssistantMessage("done");
-				const stream = new AssistantMessageEventStream();
-				queueMicrotask(() => {
-					stream.push({ type: "start", partial: response });
-					const reason =
-						response.stopReason === "toolUse" || response.stopReason === "length" ? response.stopReason : "stop";
-					stream.push({ type: "done", reason, message: response });
-				});
-				return stream;
-			},
+			streamFn: mock.stream,
 		});
-
-		const toolRegistry = new Map<string, AgentTool>([
-			[todoTool.name, todoTool as unknown as AgentTool],
-			[mockBashTool.name, mockBashTool],
-		]);
-
 		session = new AgentSession({
 			agent,
 			sessionManager,
 			settings,
 			modelRegistry,
-			toolRegistry,
+			toolRegistry: new Map([todoTool, bashTool].map(tool => [tool.name, tool])),
 			...sessionOverride,
 		});
 	}
 
-	async function recreateSession(
-		settingsOverride: Record<string, unknown> = {},
-		sessionOverride: Partial<AgentSessionConfig> = {},
-	): Promise<void> {
-		await session.dispose();
-		streamCallCount = 0;
-		scriptedResponses = [];
-		observedCalls.length = 0;
-		await createSession(settingsOverride, sessionOverride);
-	}
-
 	function waitForSessionName(expected: string): Promise<void> {
-		if (session.sessionManager.getSessionName() === expected) return Promise.resolve();
 		const { promise, resolve } = Promise.withResolvers<void>();
 		const unsubscribe = session.sessionManager.onSessionNameChanged(() => {
 			if (session.sessionManager.getSessionName() !== expected) return;
@@ -205,157 +123,148 @@ describe("AgentSession eager todo enforcement", () => {
 		return promise;
 	}
 
-	beforeAll(async () => {
-		sharedDir = TempDir.createSync("@pi-agent-session-eager-todo-shared-");
-		sharedAuthStorage = await AuthStorage.create(path.join(sharedDir.path(), "auth.db"));
-		sharedAuthStorage.keys.setRuntime("anthropic", "test-key");
-		sharedModelRegistry = new ModelRegistry(sharedAuthStorage, path.join(sharedDir.path(), "models.yml"));
-	});
+	/**
+	 * Run a prompt whose first turn inits todos, with the session model's optional `title`; when
+	 * `expectedTitle` is given, also wait for it to apply.
+	 */
+	async function replan(title?: string, expectedTitle?: string): Promise<void> {
+		mock.push(todoInit("Replan parser diagnostics", title));
+		const titleApplied = expectedTitle ? waitForSessionName(expectedTitle) : undefined;
+		await session.prompt("replan parser diagnostics");
+		await titleApplied;
+	}
 
-	afterAll(() => {
-		sharedAuthStorage.close();
-		sharedDir.removeSync();
-	});
-
-	beforeEach(async () => {
-		previousNoTitle = Bun.env.PI_NO_TITLE;
+	beforeEach(() => {
 		delete Bun.env.PI_NO_TITLE;
-		tempDir = TempDir.createSync("@pi-agent-session-eager-todo-");
-		streamCallCount = 0;
-		scriptedResponses = [];
-		observedCalls.length = 0;
-		await createSession();
 	});
 
 	afterEach(async () => {
-		if (session) {
-			await session.dispose();
-		}
+		await session.dispose();
 		vi.restoreAllMocks();
-		if (previousNoTitle === undefined) delete Bun.env.PI_NO_TITLE;
-		else Bun.env.PI_NO_TITLE = previousNoTitle;
-		tempDir.removeSync();
+		setInteractiveHost(false);
 	});
 
-	it("prepends a hidden eager todo reminder without repeating the prompt text", async () => {
+	it.each([
+		["always", { type: "tool" as const, name: "todo" }],
+		["preferred", undefined],
+	])("todo.eager %s prepends a hidden reminder without repeating the prompt text", async (mode, toolChoice) => {
+		await createSession({ "todo.eager": mode });
 		await session.prompt("list all work trees");
 
-		expect(observedCalls).toHaveLength(1);
-		expect(observedCalls[0]).toEqual({
-			toolChoice: "todo",
-			toolNames: ["todo", "bash"],
-			messageRoles: ["developer", "user"],
-			messageTexts: [expect.any(String), "list all work trees"],
-			lastMessageRole: "user",
-			lastMessageText: "list all work trees",
-		});
-		expect(observedCalls[0]?.messageTexts.filter(text => text.includes("list all work trees"))).toHaveLength(1);
-		expect(observedCalls[0]?.messageTexts[0]).not.toContain("list all work trees");
-		// `always` renders the hard, forced reminder.
+		const calls = observedCalls();
+		expect(calls).toEqual([
+			{ toolChoice, roles: ["developer", "user"], texts: [expect.any(String), "list all work trees"] },
+		]);
+		expect(calls[0]?.texts[0]).not.toContain("list all work trees");
 		expect(session.formatSessionAsText()).not.toContain("<user-request>");
+
+		// Subsequent user messages go out bare.
+		await session.prompt("actually skip that, just fix the typo");
+		expect(observedCalls()[1]).toMatchObject({
+			toolChoice: undefined,
+			roles: [...calls[0]!.roles, "assistant", "user"],
+		});
 	});
 
 	it("initializes todos once, then continues within the same user turn", async () => {
-		scriptedResponses = [
-			createToolCallAssistantMessage("todo", {
-				op: "init",
-				list: [{ phase: "List worktrees", items: ["List all git worktrees in the current repository"] }],
-			}),
-			createAssistantMessage("real user turn handled"),
-		];
+		await createSession();
+		mock.push(todoInit("List all git worktrees"));
 
 		await session.prompt("list all work trees");
 
-		expect(streamCallCount).toBe(2);
-		expect(observedCalls).toHaveLength(2);
-		expect(observedCalls[0]).toEqual({
-			toolChoice: "todo",
-			toolNames: ["todo", "bash"],
-			messageRoles: ["developer", "user"],
-			messageTexts: [expect.any(String), "list all work trees"],
-			lastMessageRole: "user",
-			lastMessageText: "list all work trees",
-		});
-		expect(observedCalls[1]?.toolChoice).toBeUndefined();
-		expect(observedCalls[1]?.lastMessageRole).toBe("toolResult");
-		expect(observedCalls[1]?.messageRoles.slice(-2)).toEqual(["assistant", "toolResult"]);
-		expect(session.getTodoPhases()).toHaveLength(1);
-		expect(session.getTodoPhases()[0]?.tasks[0]?.content).toBe("List all git worktrees in the current repository");
+		const calls = observedCalls();
+		expect(calls.map(call => call.toolChoice)).toEqual([{ type: "tool", name: "todo" }, undefined]);
+		expect(calls[1]?.roles.slice(-2)).toEqual(["assistant", "toolResult"]);
+		expect(session.getTodoPhases()).toMatchObject([{ tasks: [{ content: "List all git worktrees" }] }]);
+	});
+
+	it.each([
+		["the prompt ends with ?", "always", "list all work trees?", undefined],
+		["the prompt ends with !", "always", "list all work trees!", undefined],
+		["todo.eager preferred has no active todo tool", "preferred", "list all work trees", ["bash"]],
+		["todo.eager always has no active todo tool", "always", "list all work trees", ["bash"]],
+	])("skips eager todo enforcement silently when %s", async (_, mode, prompt, activeTools) => {
+		await createSession({ "todo.eager": mode });
+		if (activeTools) await session.setActiveToolsByName(activeTools);
+		const warnSpy = vi.spyOn(logger, "warn");
+
+		await session.prompt(prompt);
+
+		expect(observedCalls()).toMatchObject([{ toolChoice: undefined, roles: ["user"], texts: [prompt] }]);
+		expect(warnSpy.mock.calls.map(([message]) => message)).not.toContainEqual(expect.stringContaining("Eager todo"));
 	});
 
 	it("renames an auto title from the title a todo init gives, without a title model", async () => {
-		await recreateSession({ "title.refreshOnReplan": true, "title.icons": "boring" });
+		await createSession({ "title.refreshOnReplan": true, "title.icons": "boring" });
 		await session.setSessionName("Old auto title", "auto");
-		const completeSimpleMock = vi.spyOn(ai, "completeSimple");
-		scriptedResponses = [
-			createToolCallAssistantMessage("todo", {
-				op: "init",
-				list: [{ phase: "Parser", items: ["Rework parser diagnostics around recovery"] }],
-				title: "Parser recovery replan",
-			}),
-			createAssistantMessage("todo initialized"),
-		];
+		const titleModel = mockTitles();
 
-		const titleApplied = waitForSessionName("Parser recovery replan");
-		await session.prompt("replan parser diagnostics");
-		await titleApplied;
+		await replan("Parser recovery replan", "Parser recovery replan");
 
-		expect(completeSimpleMock).not.toHaveBeenCalled();
+		expect(titleModel).not.toHaveBeenCalled();
 	});
 
 	it("keeps the title when a todo init gives none, without a title model", async () => {
-		await recreateSession({ "title.refreshOnReplan": true, "title.icons": "boring" });
+		await createSession({ "title.refreshOnReplan": true, "title.icons": "boring" });
 		await session.setSessionName("Fix parser recovery", "auto");
-		const completeSimpleMock = vi.spyOn(ai, "completeSimple");
-		scriptedResponses = [
-			createToolCallAssistantMessage("todo", {
-				op: "init",
-				list: [{ phase: "Ship", items: ["Push the parser recovery branch"] }],
-			}),
-			createAssistantMessage("todo initialized"),
-		];
+		const titleModel = mockTitles();
 
-		await session.prompt("push the code and start the next stage");
+		await replan();
 
 		expect(session.sessionManager.getSessionName()).toBe("Fix parser recovery");
-		expect(completeSimpleMock).not.toHaveBeenCalled();
+		expect(titleModel).not.toHaveBeenCalled();
 	});
 
 	it("keeps a card title's icon and code when a todo init renames it", async () => {
 		// Tern indexes parked panes by the card; the session model names none, so the rename must carry it over.
-		await recreateSession({ "title.refreshOnReplan": true });
+		await createSession({ "title.refreshOnReplan": true });
 		await session.setSessionName("🧪 FLAKY: Fix flaky park tests", "auto");
-		scriptedResponses = [
-			createToolCallAssistantMessage("todo", {
-				op: "init",
-				list: [{ phase: "Park", items: ["Stabilize park test timing"] }],
-				title: "Stabilize park test timing",
-			}),
-			createAssistantMessage("todo initialized"),
-		];
+		const titleModel = mockTitles();
 
-		const titleApplied = waitForSessionName("🧪 FLAKY: Stabilize park test timing");
-		await session.prompt("replan the park tests");
-		await titleApplied;
+		await replan("Stabilize park test timing", "🧪 FLAKY: Stabilize park test timing");
 
-		expect(session.sessionManager.getSessionName()).toBe("🧪 FLAKY: Stabilize park test timing");
+		expect(titleModel).not.toHaveBeenCalled();
+	});
+
+	it("renames a card-less title as plain text under the default fork config, with no model request", async () => {
+		await createSession({ "title.refreshOnReplan": true });
+		await session.setSessionName("Old auto title", "auto");
+		const titleModel = mockTitles();
+
+		await replan("Parser diagnostics replan", "Parser diagnostics replan");
+
+		expect(titleModel).not.toHaveBeenCalled();
+	});
+
+	it.each([
+		["the current title is user-authored", { "title.refreshOnReplan": true }, "user", false],
+		["title refresh on replan is disabled", {}, "auto", false],
+		["automatic titles are disabled", { "title.refreshOnReplan": true }, "auto", true],
+	] as const)("does not rename todo-init titles when %s", async (_, settings, source, noTitle) => {
+		if (noTitle) Bun.env.PI_NO_TITLE = "1";
+		await createSession(settings);
+		await session.setSessionName("Old title", source);
+		const titleModel = mockTitles();
+
+		await replan("Replanned title");
+
+		expect(titleModel).not.toHaveBeenCalled();
+		expect(session.sessionManager.getSessionName()).toBe("Old title");
 	});
 
 	describe("title.refreshAfterPrompts", () => {
-		const titleReply = (title: string) =>
-			({ stopReason: "stop", content: [{ type: "text", text: `<title>${title}</title>` }] }) as never;
-
-		async function autoTitled(settings: Record<string, unknown>): Promise<void> {
-			await recreateSession({ "title.icons": "boring", ...settings }, { autoTitle: true });
-			await session.setSessionName("Fix parser recovery", "auto");
+		async function autoTitled(settings: Record<string, unknown>, source: "auto" | "user" = "auto"): Promise<void> {
+			await createSession({ "title.icons": "boring", ...settings }, { autoTitle: true });
+			await session.setSessionName("Fix parser recovery", source);
 		}
 
-		it("asks the judge once enough operator prompts have counted, and regenerates a stale title", async () => {
+		it("asks the judge once enough non-low-signal prompts have counted, and regenerates a stale title", async () => {
 			await autoTitled({ "title.refreshAfterPrompts": 2 });
 			const driftSpy = vi.spyOn(titleDriftClassifier, "classifyTitleDrift").mockResolvedValue(true);
-			vi.spyOn(ai, "completeSimple").mockResolvedValue(titleReply("Ship release notes"));
+			mockTitles("Ship release notes");
 
 			await session.prompt("now draft the release notes for 2.0");
+			await session.prompt("ok thanks");
 			expect(driftSpy).not.toHaveBeenCalled();
 
 			const titleApplied = waitForSessionName("Ship release notes");
@@ -373,7 +282,7 @@ describe("AgentSession eager todo enforcement", () => {
 		])("keeps the title when %s, and asks again only after as many prompts", async (_, verdict) => {
 			await autoTitled({ "title.refreshAfterPrompts": 2 });
 			const driftSpy = vi.spyOn(titleDriftClassifier, "classifyTitleDrift").mockResolvedValue(verdict);
-			const completeSimpleMock = vi.spyOn(ai, "completeSimple");
+			const titleModel = mockTitles();
 
 			await session.prompt("add a regression test for parser recovery");
 			await session.prompt("run the parser tests");
@@ -381,23 +290,15 @@ describe("AgentSession eager todo enforcement", () => {
 			expect(driftSpy).toHaveBeenCalledTimes(1);
 			await session.prompt("run the parser tests again");
 			expect(driftSpy).toHaveBeenCalledTimes(2);
-			expect(completeSimpleMock).not.toHaveBeenCalled();
+			expect(titleModel).not.toHaveBeenCalled();
 			expect(session.sessionManager.getSessionName()).toBe("Fix parser recovery");
 		});
 
-		it("does not count low-signal prompts", async () => {
-			await autoTitled({ "title.refreshAfterPrompts": 2 });
-			const driftSpy = vi.spyOn(titleDriftClassifier, "classifyTitleDrift").mockResolvedValue(false);
-
-			await session.prompt("now draft the release notes for 2.0");
-			await session.prompt("ok thanks");
-			expect(driftSpy).not.toHaveBeenCalled();
-			await session.prompt("publish the release notes to the changelog");
-			expect(driftSpy).toHaveBeenCalledTimes(1);
-		});
-
-		it("is off by default", async () => {
-			await autoTitled({});
+		it.each([
+			["is off by default", {}, "auto"],
+			["never checks a user-set title", { "title.refreshAfterPrompts": 1 }, "user"],
+		] as const)("%s", async (_, settings, source) => {
+			await autoTitled(settings, source);
 			const driftSpy = vi.spyOn(titleDriftClassifier, "classifyTitleDrift").mockResolvedValue(true);
 
 			for (let i = 0; i < 10; i++) await session.prompt(`release step ${i}: draft the notes`);
@@ -407,29 +308,18 @@ describe("AgentSession eager todo enforcement", () => {
 		it("adds a missing card when the refresh regenerates the current plain title", async () => {
 			await autoTitled({ "title.refreshAfterPrompts": 1, "title.icons": "emoji" });
 			vi.spyOn(titleDriftClassifier, "classifyTitleDrift").mockResolvedValue(true);
-			vi.spyOn(ai, "completeSimple")
-				.mockResolvedValueOnce(titleReply("Fix parser recovery"))
-				.mockResolvedValueOnce(titleReply("🧪 PARSER"));
+			mockTitles("Fix parser recovery", "🧪 PARSER");
 
 			const titleApplied = waitForSessionName("🧪 PARSER: Fix parser recovery");
 			await session.prompt("keep fixing parser recovery");
 			await titleApplied;
 		});
 
-		it("never checks a user-set title", async () => {
-			await recreateSession({ "title.refreshAfterPrompts": 1 }, { autoTitle: true });
-			await session.setSessionName("Manual parser title", "user");
-			const driftSpy = vi.spyOn(titleDriftClassifier, "classifyTitleDrift").mockResolvedValue(true);
-
-			await session.prompt("now draft the release notes for 2.0");
-			expect(driftSpy).not.toHaveBeenCalled();
-		});
-
 		it("does not regenerate a title the user renames while the judge is deciding", async () => {
 			await autoTitled({ "title.refreshAfterPrompts": 1 });
 			const verdict = Promise.withResolvers<boolean | undefined>();
 			vi.spyOn(titleDriftClassifier, "classifyTitleDrift").mockReturnValue(verdict.promise);
-			const completeSimpleMock = vi.spyOn(ai, "completeSimple").mockResolvedValue(titleReply("Ship release notes"));
+			const titleModel = mockTitles("Ship release notes");
 
 			await session.prompt("now draft the release notes for 2.0");
 			await session.setSessionName("Release notes", "user");
@@ -437,147 +327,8 @@ describe("AgentSession eager todo enforcement", () => {
 			// A full run after the verdict gives a regeneration started by it time to reach the title model.
 			await session.prompt("publish the release notes to the changelog");
 
-			expect(completeSimpleMock).not.toHaveBeenCalled();
+			expect(titleModel).not.toHaveBeenCalled();
 			expect(session.sessionManager.getSessionName()).toBe("Release notes");
 		});
-	});
-
-	it("does not rename todo-init titles when the current title is user-authored", async () => {
-		await recreateSession({ "title.refreshOnReplan": true });
-		await session.setSessionName("Manual parser title", "user");
-		const completeSimpleMock = vi.spyOn(ai, "completeSimple");
-		scriptedResponses = [
-			createToolCallAssistantMessage("todo", {
-				op: "init",
-				list: [{ phase: "Parser", items: ["Replan parser diagnostics"] }],
-				title: "Parser diagnostics replan",
-			}),
-			createAssistantMessage("todo initialized"),
-		];
-
-		await session.prompt("replan parser diagnostics");
-
-		expect(completeSimpleMock).not.toHaveBeenCalled();
-		expect(session.sessionManager.getSessionName()).toBe("Manual parser title");
-	});
-
-	it("renames a card-less title as plain text under the default fork config, with no model request", async () => {
-		await recreateSession({ "title.refreshOnReplan": true });
-		await session.setSessionName("Old auto title", "auto");
-		const completeSimpleMock = vi.spyOn(ai, "completeSimple");
-		scriptedResponses = [
-			createToolCallAssistantMessage("todo", {
-				op: "init",
-				list: [{ phase: "Parser", items: ["Replan parser diagnostics"] }],
-				title: "Parser diagnostics replan",
-			}),
-			createAssistantMessage("todo initialized"),
-		];
-
-		const titleApplied = waitForSessionName("Parser diagnostics replan");
-		await session.prompt("replan parser diagnostics");
-		await titleApplied;
-
-		expect(completeSimpleMock).not.toHaveBeenCalled();
-	});
-
-	it("does not rename todo-init titles when title refresh on replan is disabled", async () => {
-		const completeSimpleMock = vi.spyOn(ai, "completeSimple");
-		await session.setSessionName("Old auto title", "auto");
-		scriptedResponses = [
-			createToolCallAssistantMessage("todo", {
-				op: "init",
-				list: [{ phase: "Parser", items: ["Replan parser diagnostics"] }],
-				title: "Parser diagnostics replan",
-			}),
-			createAssistantMessage("todo initialized"),
-		];
-
-		await session.prompt("replan parser diagnostics");
-
-		expect(completeSimpleMock).not.toHaveBeenCalled();
-		expect(session.sessionManager.getSessionName()).toBe("Old auto title");
-	});
-
-	it("does not rename todo-init titles when automatic titles are disabled", async () => {
-		Bun.env.PI_NO_TITLE = "1";
-		await recreateSession({ "title.refreshOnReplan": true });
-		await session.setSessionName("Old auto title", "auto");
-		const completeSimpleMock = vi.spyOn(ai, "completeSimple");
-		scriptedResponses = [
-			createToolCallAssistantMessage("todo", {
-				op: "init",
-				list: [{ phase: "Parser", items: ["Replan parser diagnostics"] }],
-				title: "Parser diagnostics replan",
-			}),
-			createAssistantMessage("todo initialized"),
-		];
-
-		await session.prompt("replan parser diagnostics");
-
-		expect(completeSimpleMock).not.toHaveBeenCalled();
-		expect(session.sessionManager.getSessionName()).toBe("Old auto title");
-	});
-
-	it("skips eager todo enforcement for prompts ending with a question mark", async () => {
-		await session.prompt("list all work trees?");
-
-		expect(observedCalls).toHaveLength(1);
-		expect(observedCalls[0]).toEqual({
-			toolChoice: undefined,
-			toolNames: ["todo", "bash"],
-			messageRoles: ["user"],
-			messageTexts: ["list all work trees?"],
-			lastMessageRole: "user",
-			lastMessageText: "list all work trees?",
-		});
-	});
-
-	it("skips eager todo enforcement for prompts ending with an exclamation mark", async () => {
-		await session.prompt("list all work trees!");
-
-		expect(observedCalls).toHaveLength(1);
-		expect(observedCalls[0]).toEqual({
-			toolChoice: undefined,
-			toolNames: ["todo", "bash"],
-			messageRoles: ["user"],
-			messageTexts: ["list all work trees!"],
-			lastMessageRole: "user",
-			lastMessageText: "list all work trees!",
-		});
-	});
-
-	it("skips eager todo enforcement for subsequent user messages", async () => {
-		// First prompt: eager todo fires
-		await session.prompt("refactor the parser module");
-		expect(observedCalls).toHaveLength(1);
-		expect(observedCalls[0]?.toolChoice).toBe("todo");
-
-		// Second prompt: eager todo must NOT fire
-		observedCalls.length = 0;
-		await session.prompt("actually skip that, just fix the typo");
-		expect(observedCalls).toHaveLength(1);
-		expect(observedCalls[0]).toEqual({
-			toolChoice: undefined,
-			toolNames: ["todo", "bash"],
-			messageRoles: expect.arrayContaining(["user"]),
-			messageTexts: expect.arrayContaining(["actually skip that, just fix the typo"]),
-			lastMessageRole: "user",
-			lastMessageText: "actually skip that, just fix the typo",
-		});
-	});
-
-	it("prepends the eager todo reminder without forcing the todo tool when todo.eager is preferred", async () => {
-		await session.dispose();
-		await createSession({ "todo.eager": "preferred" });
-
-		await session.prompt("list all work trees");
-
-		expect(observedCalls).toHaveLength(1);
-		expect(observedCalls[0]?.toolChoice).toBeUndefined();
-		expect(observedCalls[0]?.messageRoles).toEqual(["developer", "user"]);
-		expect(observedCalls[0]?.messageTexts.at(-1)).toBe("list all work trees");
-		expect(observedCalls[0]?.messageTexts[0]).not.toContain("list all work trees");
-		// `preferred` renders the soft nudge, never the hard MUST directive.
 	});
 });

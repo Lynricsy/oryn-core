@@ -1,0 +1,17 @@
+export const PROVIDER_CONFIG_APIS = [
+	"openai-completions",
+	"openai-responses",
+	"openai-codex-responses",
+	"azure-openai-responses",
+	"anthropic-messages",
+	"bedrock-converse-stream",
+	"google-generative-ai",
+	"google-vertex",
+	"openrouter-decisions",
+	"openai-decisions",
+	"google-decisions",
+	"workers-ai-systemone",
+	"liquid-systemone",
+	"nace-systemone",
+	"typesafe",
+] as const;

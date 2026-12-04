@@ -879,6 +879,15 @@ export class RpcClient {
 	}
 
 	/**
+	 * Clear the conversation in place (the TUI's `/clear`), keeping the session id and transcript file.
+	 * Rejects with `session_busy` while a response streams or a foreground bash/eval runs.
+	 */
+	async clearContext(): Promise<{ droppedCount: number }> {
+		const response = await this.#send({ type: "clear_context" });
+		return this.#getData(response);
+	}
+
+	/**
 	 * Get current session state.
 	 */
 	async getState(): Promise<RpcSessionState> {
@@ -904,7 +913,10 @@ export class RpcClient {
 	/**
 	 * Enable or disable fast mode for the active model family.
 	 */
-	async setFastMode(enabled: boolean, ultrafast?: boolean): Promise<{ enabled: boolean; active: boolean; ultrafast: boolean }> {
+	async setFastMode(
+		enabled: boolean,
+		ultrafast?: boolean,
+	): Promise<{ enabled: boolean; active: boolean; ultrafast: boolean }> {
 		const response = await this.#send({ type: "set_fast_mode", enabled, ultrafast });
 		return this.#getData(response);
 	}
@@ -943,7 +955,7 @@ export class RpcClient {
 
 	/**
 	 * Start a GPT live voice session bound to this session; resolves once it is connected
-	 * and recording. `instructions` replaces the bundled live prompt (Handlebars:
+	 * and recording. `instructions` replaces the bundled live prompt (template:
 	 * `{{username}}`, `{{firstName}}`). Frames arrive through {@link onLive}.
 	 */
 	async liveStart(options?: { voice?: string; instructions?: string }): Promise<{ voice: string }> {
@@ -1316,8 +1328,8 @@ export class RpcClient {
 	 * Branch from a specific message.
 	 * @returns Object with `text` (the message text) and `cancelled` (if extension cancelled)
 	 */
-	async branch(entryId: string): Promise<{ text: string; cancelled: boolean }> {
-		const response = await this.#send({ type: "branch", entryId });
+	async branch(entryId: string, interrupt?: boolean): Promise<{ text: string; cancelled: boolean }> {
+		const response = await this.#send({ type: "branch", entryId, interrupt });
 		return this.#getData(response);
 	}
 
@@ -1566,8 +1578,9 @@ export class RpcClient {
 	}
 
 	/**
-	 * Remove one stored credential. Rejects when it is no longer stored.
-	 * `remainingSource` names what still authenticates the provider (another stored credential, env var, config).
+	 * Remove one stored credential, revoking it at the provider when one supports it. Rejects when it is no
+	 * longer stored. `remainingSource` names what still authenticates the provider (another stored credential,
+	 * env var, config).
 	 */
 	async logout(providerId: string, credentialId: number): Promise<{ remainingSource?: string }> {
 		const response = await this.#send({

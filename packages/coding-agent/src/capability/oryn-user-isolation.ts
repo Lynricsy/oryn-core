@@ -2,26 +2,20 @@
  * Oryn Runner 的用户级来源隔离（`ORYN_ISOLATE_USER_SOURCES=1`）。
  *
  * Runner 跑在用户自己的机器上：omp 配置根由 `PI_CONFIG_DIR=.oryn/omp` 移到 `~/.oryn/omp`，
- * 但 HOME 下其它工具的目录（`~/.agents`、`~/.claude`、`~/.codex`、`~/.ssh` …）仍会被发现源读到，
- * 外部工具的用户级源还可被 `enabledProviders` 或旧的按能力开关打开。开关打开时只保留落在 omp
- * 配置根之内或随二进制内置的用户级来源（{@link RETAINED_USER_SOURCES}）；项目级（cwd 向上到仓库根）
- * 不受影响。未设置时每个判定都是「不拦」，行为与上游完全相同。每次调用时读取环境变量。
+ * 但 HOME 下仍有几处会被读到（`~/.agents`、HOME 的 `AGENTS.md` / `CLAUDE.md`、`~/.ssh`、外部工具的
+ * 历史与配置）。开关打开时只保留落在 omp 配置根之内或随二进制内置的用户级来源
+ * （{@link RETAINED_USER_SOURCES}）；项目级（cwd 向上到仓库根）不受影响。未设置时每个判定都是
+ * 「不拦」，行为与上游完全相同。每次调用时读取环境变量。上游 19.4 已不再读取 `~/.claude`、
+ * `~/.codex`、Copilot 等外部工具的用户级配置，原先挂在这些发现源上的接入点随之移除。
  *
  * 接入点（对现有文件的最少改动，见 ORYN.md 例外清单）：
- * - `capability/index.ts` `isUserSourceEnabled`：经它判定的一切来源（`getUserPath`、`config.ts`
- *   `getConfigDirs`、技能过滤、claude-plugins 的用户级根、GitHub `~/.copilot` …）。
- * - `discovery/helpers.ts` `resolveUserPath`：opencode 等旧的按能力开关绕过 `isUserSourceEnabled`
- *   直接取用户路径；Claude 插件注册表 `<claude>/plugins/installed_plugins.json` 与
- *   `<claude>/settings.json` 的 `enabledPlugins`（claude-plugins、agent-plugins、子 agent、扩展根
- *   都经它，含 Claude 注册表里 project 作用域的条目，其安装目录同样在 `~/.claude` 下）；独立
- *   `AGENTS.md` / `CLAUDE.md` 的向上扫描不把 HOME 本身当项目目录。
- * - `discovery/agents.ts` `getUserPathCandidates`：`~/.agent[s]` 默认开启，不经 `isUserSourceEnabled`。
- * - `discovery/claude.ts` `getUserClaude`、`discovery/codex.ts` `getUserCodexDir`：
- *   `skills.enableClaudeUser` / `skills.enableCodexUser` 等旧开关可绕过 `isUserSourceEnabled`。
- * - `discovery/github.ts` `copilotCustomInstructionDirs`：`COPILOT_CUSTOM_INSTRUCTIONS_DIRS` 指向的用户目录。
+ * - `discovery/helpers.ts` `loadStandaloneContextFiles`：独立 `AGENTS.md` / `CLAUDE.md` 的向上扫描
+ *   不把 HOME 本身当项目目录。
+ * - `discovery/agents.ts` `getUserPathCandidates`：`~/.agent[s]` 默认开启。
  * - `discovery/ssh-config.ts`：`~/.ssh/config` 与 `/etc/ssh/ssh_config`（Runner 只用控制面下发的 `ssh.json`）。
  * - `predict/foreign-history.ts`：文本预测不读 `~/.claude/history.jsonl`、`~/.codex/history.jsonl`。
- * - Core 发起的 ssh（`ssh/connection-manager.ts`、`ssh/sshfs-mount.ts`、`blob-broker/exposure.ts`）：
+ * - `modes/foreign-config-migration.ts` `pendingForeignConfigMigration`：不提议迁移 HOME 下外部工具的配置。
+ * - Core 发起的 ssh（`ssh/connection-manager.ts`、`blob-broker/exposure.ts`）：
  *   {@link orynIsolatedSshArgs} 把 ssh 配置与 known_hosts 换到配置根下，不读 `~/.ssh/config`、
  *   不写 `~/.ssh/known_hosts`；{@link orynIsolatedSshControlDir} 按 `ORYN_SSH_KEY` 隔离 ControlMaster 目录。
  */

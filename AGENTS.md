@@ -79,7 +79,7 @@ Rules:
 
 - NEVER commit `packages/gui/` paths into this monorepo's git. The directory appears as untracked here — that is intentional, not a dirty tree.
 - Git state is separate: check GUI work with `git -C packages/gui status` (its branch must stay in sync with `origin/main` of `nornzach/oh-my-pi-gui`), monorepo work with plain `git status`.
-- Changing GUI behavior requires the full loop: edit in `packages/gui/`, rebuild the sidecar if the change touches agent/RPC code, then commit + tag + release inside the GUI sub-repo. Releases ship DMGs built from this monorepo checkout, so sync it with upstream first and keep the checkout clean.
+- Use `packages/gui/AGENTS.md` as the canonical GUI release runbook. Build from the verified GUI tag and its pinned Core fork commit, stage every target's installers and updater files in a draft GitHub Release, and publish only after verification. The monorepo `bun run release` procedure is for Core packages.
 - The canonical GUI build/release procedure, sub-repo URL, and handoff rules live in `packages/gui/AGENTS.md` and `packages/gui/README.md` — those files govern the sub-repo; this section only marks the boundary.
 - `resources/omp*` binaries are build artifacts of this monorepo, ignored by the GUI repo. Rebuild them here; never commit them anywhere.
 
@@ -243,6 +243,12 @@ Rules for TS code:
 - An id that no selector can isolate gets an exact-id `models` residue rule with a comment — never a special case in TS.
 - Equal-rank rule overlaps throw `AmbiguousOverlapError` at resolve time; fix with an explicit `priority=` in KDL, not code.
 - After editing rules: `bun run gen:compat` and commit `rules.json` alongside the `.kdl` change.
+
+## Shell Command Behavior Lives in the Builtins
+
+**NEVER pattern-match bash command text in TypeScript** to detect, rewrite, or annotate what a command does (flag misuse, argument quirks, output fixes). Regexes and tokenizers over the raw string miss quoting, expansion, variables, aliases, and wrappers (`xargs`, `timeout`), and drift from the utility's real argument model.
+
+Fix the command in its Rust builtin, `crates/builtins/src/<cmd>.rs`: `rewrite_argv` sees the expanded argv before clap parses it and can refuse with a usage error; `run` owns output and diagnostics. Derive flag facts (which options take values, aliases) from the utility's clap `Command`, never a copied table. Example: `refuse_grep_recursion` in `crates/builtins/src/rg.rs` rejects grep-style `rg -rn`.
 
 ## Generated Files
 

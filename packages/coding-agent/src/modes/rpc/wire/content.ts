@@ -23,10 +23,12 @@ export const messageDefs = {
 		thinking: "string",
 		"thinkingSignature?": "string",
 		"itemId?": "string",
+		"summary?": "boolean",
 		"narration?": doc(
 			"boolean",
 			"Prose the model addressed to the user, returned by the provider as thinking; present it as answer text.",
 		),
+		"duration?": doc("number", "Wall-clock duration of this thinking block in milliseconds."),
 	},
 	RedactedThinkingContent: { type: "'redactedThinking'", data: "string" },
 	ImageContent: doc(
@@ -81,6 +83,8 @@ export const messageDefs = {
 		"cttl?": JSON_OBJECT,
 		"server?": JSON_OBJECT,
 		"credits?": JSON_OBJECT,
+		"aiu?": JSON_OBJECT,
+		"aiuMissing?": doc("boolean", "The model reports AI credits and this call's billing frame never arrived."),
 		cost: "UsageCost",
 	},
 
@@ -139,6 +143,7 @@ export const messageDefs = {
 		"attribution?": "Attribution",
 		"prunedAt?": "number",
 		"useless?": "boolean",
+		"noop?": "boolean",
 		timestamp: "number",
 	},
 	BashExecutionMessage: {

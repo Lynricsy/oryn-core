@@ -16,8 +16,11 @@ export interface ThinkingContent {
 	thinking: string;
 	thinkingSignature?: string;
 	itemId?: string;
+	summary?: boolean;
 	/** Prose the model addressed to the user, returned by the provider as thinking; present it as answer text. */
 	narration?: boolean;
+	/** Wall-clock duration of this thinking block in milliseconds. */
+	duration?: number;
 }
 
 export interface RedactedThinkingContent {
@@ -89,6 +92,9 @@ export interface Usage {
 	cttl?: Record<string, unknown>;
 	server?: Record<string, unknown>;
 	credits?: Record<string, unknown>;
+	aiu?: Record<string, unknown>;
+	/** The model reports AI credits and this call's billing frame never arrived. */
+	aiuMissing?: boolean;
 }
 
 /** Parent-agent IRC message carried by a steer; render it instead of the model-facing `content` envelope. */
@@ -154,6 +160,7 @@ export interface ToolResultMessage {
 	attribution?: Attribution;
 	prunedAt?: number;
 	useless?: boolean;
+	noop?: boolean;
 }
 
 export interface BashExecutionMessage {
@@ -380,6 +387,26 @@ export interface ModelInfo {
 	compat?: Record<string, unknown>;
 }
 
+export type MigrationChoice = "copy" | "symlink" | "skip";
+
+export interface MigrationItem {
+	name: string;
+	kind: string;
+}
+
+export interface MigrationSource {
+	name: string;
+	items: MigrationItem[];
+	notes: string[];
+}
+
+export interface MentionCandidate {
+	value: string;
+	label: string;
+	group: string;
+	description?: string;
+}
+
 export type QueueMode = "all" | "one-at-a-time";
 
 export type InterruptMode = "immediate" | "wait";
@@ -426,11 +453,11 @@ export interface ContextUsage {
 	percent: number;
 }
 
-/** Displayable queue-chip text for pending user-authored messages; accepted verbatim by `remove_queued_message`. */
+/** Displayable queue-chip text for pending user-authored messages; accepted verbatim by `remove_queued_message`. Input the agent already took leads its list until the transcript records it. */
 export interface QueuedMessagesState {
 	steering: string[];
 	followUp: string[];
-	/** Leading `steering` entries are live steering already sent into the streaming response; `remove_queued_message` cannot reach them. */
+	/** Leading `steering` entries the agent already took (live steering inside the streaming response, or steering on its way into the next request); `remove_queued_message` cannot reach them. */
 	liveSteered?: number;
 }
 
@@ -573,6 +600,8 @@ export interface BashResult {
 	movedCwd?: boolean;
 	/** The command ended with `set -e` on; the next command starts with it off. */
 	errexit?: boolean;
+	/** The command ended through `exit` or `set -e`: the termination path, not a claim about what was left; a trailing `exit` sets it too. */
+	exited?: boolean;
 	images?: ImageContent[];
 	/** The embedded shell's final `ShellTrace` of the run; only when the caller asked for one. */
 	trace?: Record<string, unknown>;
@@ -712,6 +741,13 @@ export interface BranchMessage {
 	text: string;
 }
 
+export interface JobOutputStream {
+	id: string;
+	kind: "pipe" | "file";
+	producer: string;
+	consumer: string;
+}
+
 export interface BranchResult {
 	text: string;
 	cancelled: boolean;
@@ -783,6 +819,13 @@ export interface PromptCacheStatus {
 	warming?: PromptCacheWarming;
 }
 
+export interface SessionAiu {
+	/** Reported charge in nano-AIU (1e9 = 1 AI credit). */
+	nano: number;
+	/** Calls whose billing frame never arrived; positive makes `nano` a lower bound. */
+	unknownCalls: number;
+}
+
 export interface SessionStats {
 	sessionId: string;
 	userMessages: number;
@@ -793,8 +836,11 @@ export interface SessionStats {
 	tokens: TokenUsage;
 	premiumRequests: number;
 	cost: number;
+	localDirectory?: string;
 	sessionFile?: string;
 	credits?: SessionCredits;
+	/** Server-reported AI credits of the session and its subagent tree. */
+	aiu?: SessionAiu;
 	routedModels?: Record<string, number>;
 	/** Failed edits by the engine's `errorKind`. */
 	editRejections?: Record<string, number>;
@@ -914,6 +960,20 @@ export interface LogoutAccount {
 	detail: string;
 	type: "api_key" | "oauth";
 	active: boolean;
+	/** Present when signing out can also disconnect the account at the provider. */
+	connection?: LogoutAccountConnection;
+}
+
+export interface LogoutAccountConnection {
+	/** Label for the action that disconnects the account at the provider. */
+	disconnectLabel: string;
+	/** Provider page where the connection can be managed. */
+	manage?: LogoutAccountLink;
+}
+
+export interface LogoutAccountLink {
+	label: string;
+	url: string;
 }
 
 export interface HandoffResult {
@@ -1180,7 +1240,7 @@ export interface QueueUpdateEvent {
 	type: "queue_update";
 	steering: string[];
 	followUp: string[];
-	/** Leading `steering` entries are live steering already sent into the streaming response; `remove_queued_message` cannot reach them. */
+	/** Leading `steering` entries the agent already took (live steering inside the streaming response, or steering on its way into the next request); `remove_queued_message` cannot reach them. */
 	liveSteered?: number;
 }
 
@@ -1473,7 +1533,7 @@ export interface AskUiRequest {
 /** A run of inline text; a newline inside `text` is a hard line break. */
 export interface FormSpan {
 	text: string;
-	style?: "code" | "strong" | "em";
+	style?: "code" | "strong" | "em" | "mark";
 }
 
 export interface FormChoiceOption {
@@ -1601,11 +1661,49 @@ export interface SetTitleUiRequest {
 	title: string;
 }
 
+export interface SetWorkingMessageUiRequest {
+	type: "extension_ui_request";
+	id: string;
+	method: "setWorkingMessage";
+	message?: string;
+}
+
+export interface SetPanelUiRequest {
+	type: "extension_ui_request";
+	id: string;
+	method: "setPanel";
+	position: "header" | "footer";
+	lines?: string[];
+}
+
+export interface CustomTextRow {
+	kind: "text";
+	text: string;
+}
+
+export interface CustomButtonRow {
+	kind: "button";
+	id: string;
+	text: string;
+	disabled: boolean;
+}
+
+export type CustomViewRow = CustomTextRow | CustomButtonRow;
+
+export interface CustomViewUiRequest {
+	type: "extension_ui_request";
+	id: string;
+	method: "customView";
+	rows: CustomViewRow[];
+}
+
 export interface SetEditorTextUiRequest {
 	type: "extension_ui_request";
 	id: string;
 	method: "set_editor_text";
 	text: string;
+	operation?: "insert" | "replace";
+	sessionId?: string;
 }
 
 export interface OpenUrlUiRequest {
@@ -1619,7 +1717,7 @@ export interface OpenUrlUiRequest {
 }
 
 /** Extension UI request, discriminated by `method`. */
-export type ExtensionUiRequest = SelectUiRequest | ConfirmUiRequest | InputUiRequest | EditorUiRequest | AskUiRequest | FormUiRequest | CancelUiRequest | NotifyUiRequest | SetStatusUiRequest | SetWidgetUiRequest | SetTitleUiRequest | SetEditorTextUiRequest | OpenUrlUiRequest;
+export type ExtensionUiRequest = SelectUiRequest | ConfirmUiRequest | InputUiRequest | EditorUiRequest | AskUiRequest | FormUiRequest | CancelUiRequest | NotifyUiRequest | SetStatusUiRequest | SetWidgetUiRequest | SetTitleUiRequest | SetWorkingMessageUiRequest | SetPanelUiRequest | CustomViewUiRequest | SetEditorTextUiRequest | OpenUrlUiRequest;
 
 /** Answer to one `ui.askDialog` question: exact option labels, plus optional free text. */
 export interface AskAnswer {
@@ -1633,6 +1731,12 @@ export interface ValueUiResponse {
 	type: "extension_ui_response";
 	id: string;
 	value: string;
+}
+
+export interface ActionUiResponse {
+	type: "extension_ui_response";
+	id: string;
+	actionId: string;
 }
 
 /** Answers a `confirm` request. */
@@ -1668,12 +1772,12 @@ export interface FormUiResponse {
 export interface DataUiResponse {
 	type: "extension_ui_response";
 	id: string;
-	/** Submitted values by control `name`: a string, a number, or a string array. */
+	/** Submitted values by control `name`: a string, a number, a string array, or a `<booldeck>` card's boolean (skipped cards omitted). */
 	data: Record<string, unknown>;
 }
 
 /** Host reply to an extension UI request; variants share `type` and differ by their payload key. */
-export type ExtensionUiResponse = ValueUiResponse | ConfirmUiResponse | CancelUiResponse | AnswersUiResponse | DataUiResponse | FormUiResponse;
+export type ExtensionUiResponse = ValueUiResponse | ActionUiResponse | ConfirmUiResponse | CancelUiResponse | AnswersUiResponse | DataUiResponse | FormUiResponse;
 
 export interface HostToolCallRequest {
 	type: "host_tool_call";
@@ -1695,6 +1799,7 @@ export interface HostToolResultPayload {
 	details?: unknown;
 	isError?: boolean;
 	useless?: boolean;
+	noop?: boolean;
 	providerMetadata?: Record<string, unknown>;
 }
 
@@ -1789,6 +1894,40 @@ export type RpcNotification = ReadyEvent | PromptResultEvent | SessionSettledEve
 /** Any frame the server writes to stdout (after reassembling `rpc_chunk` sequences), discriminated by `type`. */
 export type RpcServerFrame = RpcResponse | RpcHostRequest | RpcNotification;
 
+export interface GetGitlabDiffSliceParams {
+	url: string;
+}
+
+export interface GetGitlabDiffSliceResult {
+	text: string;
+}
+
+export interface GetWorkspacePresetsParams {
+	cwd: string;
+}
+
+export interface GetWorkspacePresetsResult {
+	names: string[];
+}
+
+export interface GetMentionCandidatesParams {
+	token: string;
+}
+
+export interface GetMentionCandidatesResult {
+	items: MentionCandidate[];
+}
+
+export interface ReviewForeignConfigParams {
+	choices?: Record<string, MigrationChoice>;
+}
+
+export interface ReviewForeignConfigResult {
+	sources: MigrationSource[];
+	kept: number;
+	skipped: string[];
+}
+
 export interface NegotiateProtocolParams {
 	protocolVersion: number;
 }
@@ -1837,6 +1976,10 @@ export interface AbortAndDeliverQueueResult {
 
 export interface NewSessionParams {
 	parentSession?: string;
+}
+
+export interface ClearContextResult {
+	droppedCount: number;
 }
 
 export interface OpenSessionParams {
@@ -1981,6 +2124,28 @@ export interface OrynToolCancelResult {
 	cancelled: boolean;
 }
 
+export interface InspectJobOutputParams {
+	jobId: string;
+	streamId?: string;
+}
+
+export interface InspectJobOutputResult {
+	streams: JobOutputStream[];
+	truncated: boolean;
+	text?: string;
+}
+
+export interface SetSubagentSelectionParams {
+	subagentId: string;
+	field: "model" | "effort";
+	value: string;
+}
+
+export interface SetSubagentSelectionResult {
+	model: string;
+	effort?: ConfiguredThinkingLevel;
+}
+
 export interface SteerSubagentParams {
 	subagentId: string;
 	message: string;
@@ -2073,7 +2238,7 @@ export interface DiscoverProviderModelsParams {
 	authHeader?: boolean;
 	headers?: Record<string, string>;
 	/** The server's model-list protocol; `openai-models-list` by default. */
-	discoveryType?: "ollama" | "llama.cpp" | "lm-studio" | "openai-models-list" | "proxy" | "litellm";
+	discoveryType?: "ollama" | "llama.cpp" | "lm-studio" | "openai-models-list" | "proxy" | "litellm" | "openrouter";
 	timeoutMs?: number;
 }
 
@@ -2134,6 +2299,15 @@ export interface BashParams {
 	excludeFromContext?: boolean;
 }
 
+export interface EnsureLocalDirectoryResult {
+	directory: string;
+}
+
+export interface SyncEditorDraftParams {
+	sessionId: string;
+	text: string;
+}
+
 export interface GetSessionLeaseParams {
 	sessionIds: string[];
 }
@@ -2159,6 +2333,8 @@ export interface SwitchSessionParams {
 
 export interface BranchParams {
 	entryId: string;
+	/** Stop the active turn and discard queued input before branching. */
+	interrupt?: boolean;
 }
 
 export interface ForkParams {
@@ -2235,10 +2411,12 @@ export interface GetLogoutAccountsResult {
 export interface LogoutParams {
 	providerId: string;
 	credentialId: number;
+	action?: "sign-out-local" | "disconnect";
 }
 
 export interface LogoutResult {
 	remainingSource?: string;
+	signOutError?: string;
 }
 
 export interface PredictWordParams {
@@ -2289,6 +2467,10 @@ export interface AbortCompactionResult {
 
 /** Every RPC command's parameters and successful response `data`. */
 export interface RpcWireCommands {
+	get_gitlab_diff_slice: { params: GetGitlabDiffSliceParams; result: GetGitlabDiffSliceResult };
+	get_workspace_presets: { params: GetWorkspacePresetsParams; result: GetWorkspacePresetsResult };
+	get_mention_candidates: { params: GetMentionCandidatesParams; result: GetMentionCandidatesResult };
+	review_foreign_config: { params: ReviewForeignConfigParams; result: ReviewForeignConfigResult };
 	negotiate_protocol: { params: NegotiateProtocolParams; result: NegotiateProtocolResult };
 	prompt: { params: PromptParams; result: PromptAck };
 	steer: { params: SteerParams; result: undefined };
@@ -2301,6 +2483,7 @@ export interface RpcWireCommands {
 	abort_and_deliver_queue: { params: undefined; result: AbortAndDeliverQueueResult };
 	resume: { params: undefined; result: undefined };
 	new_session: { params: NewSessionParams; result: CancellationResult };
+	clear_context: { params: undefined; result: ClearContextResult };
 	open_session: { params: OpenSessionParams; result: OpenSessionResult };
 	get_state: { params: undefined; result: SessionState };
 	set_fast_mode: { params: SetFastModeParams; result: FastModeResult };
@@ -2323,6 +2506,8 @@ export interface RpcWireCommands {
 	oryn_tool_defs: { params: OrynToolDefsParams; result: OrynToolDefsResult };
 	oryn_tool_call: { params: OrynToolCallParams; result: OrynToolCallResult };
 	oryn_tool_cancel: { params: OrynToolCancelParams; result: OrynToolCancelResult };
+	inspect_job_output: { params: InspectJobOutputParams; result: InspectJobOutputResult };
+	set_subagent_selection: { params: SetSubagentSelectionParams; result: SetSubagentSelectionResult };
 	steer_subagent: { params: SteerSubagentParams; result: undefined };
 	live_start: { params: LiveStartParams; result: LiveStartResult };
 	live_connect: { params: LiveConnectParams; result: LiveConnectResult };
@@ -2351,6 +2536,8 @@ export interface RpcWireCommands {
 	bash: { params: BashParams; result: BashResult };
 	abort_bash: { params: undefined; result: undefined };
 	get_session_stats: { params: undefined; result: SessionStats };
+	ensure_local_directory: { params: undefined; result: EnsureLocalDirectoryResult };
+	sync_editor_draft: { params: SyncEditorDraftParams; result: undefined };
 	get_session_lease: { params: GetSessionLeaseParams; result: GetSessionLeaseResult };
 	export_html: { params: ExportHtmlParams; result: ExportHtmlResult };
 	switch_session: { params: SwitchSessionParams; result: CancellationResult };

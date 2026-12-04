@@ -24,9 +24,7 @@ async function reopenViaOpenSession(cwd: string, sessionDir: string): Promise<Se
 		get sessionFile() {
 			return fresh.getSessionFile();
 		},
-		get sessionId() {
-			return fresh.getSessionId();
-		},
+		sessionManager: { getSessionId: () => fresh.getSessionId() },
 		get messages(): AgentMessage[] {
 			return fresh.buildSessionContext().messages;
 		},
