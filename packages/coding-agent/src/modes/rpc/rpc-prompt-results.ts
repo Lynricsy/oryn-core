@@ -64,6 +64,7 @@ export class RpcPromptResults {
 	readonly #costCapRefusal: (() => CostCapRefusal | undefined) | undefined;
 	readonly #settledWithoutRun: (() => void) | undefined;
 	#refusalAtRunStart: CostCapRefusal | undefined;
+	#failedAutoRetryError: string | undefined;
 
 	/**
 	 * @param session read for queue state and, at report time, the `sessionSettled` predicate.
@@ -137,6 +138,7 @@ export class RpcPromptResults {
 	 * interrupted run never publishes an `agent_end` for them.
 	 */
 	abortOpen(): void {
+		this.#failedAutoRetryError = undefined;
 		for (const [ticket, open] of this.#open) {
 			if (open.waiting) this.#report(ticket, true, { status: "aborted" });
 			// A prompt with no run started since it was accepted was not detached: a
@@ -151,12 +153,34 @@ export class RpcPromptResults {
 		if (event.type === "agent_start") {
 			this.#agentStarts++;
 			this.#refusalAtRunStart = this.#costCapRefusal?.();
+			this.#failedAutoRetryError = undefined;
 			return;
 		}
-		if (this.#open.size === 0) return;
+		if (event.type === "auto_retry_end") {
+			if (!event.success && event.finalError) {
+				this.#failedAutoRetryError = event.finalError;
+			} else if (event.success) {
+				this.#failedAutoRetryError = undefined;
+			}
+			return;
+		}
+		if (
+			event.type === "message_end" &&
+			event.message.role === "assistant" &&
+			event.message.stopReason !== "error" &&
+			event.message.stopReason !== "aborted" &&
+			assistantHasDeliverableContent(event.message)
+		) {
+			this.#failedAutoRetryError = undefined;
+			return;
+		}
 		if (event.type !== "agent_end" && (event.type !== "agent_pause" || !event.yielded)) return;
+		const failedAutoRetryError = this.#failedAutoRetryError;
+		this.#failedAutoRetryError = undefined;
+		if (this.#open.size === 0) return;
 		// A request the cost gate refused during this run is its outcome, whatever message ended it.
-		const outcome = this.#costCapOutcome(this.#refusalAtRunStart) ?? runOutcome(event.messages);
+		const outcome =
+			this.#costCapOutcome(this.#refusalAtRunStart) ?? runOutcome(event.messages, failedAutoRetryError);
 		// A still-queued steer/follow-up has not been read by the agent yet.
 		const queueDrained = this.#session.queuedMessageCount === 0;
 		for (const [ticket, open] of this.#open) {
@@ -195,14 +219,39 @@ export class RpcPromptResults {
 	}
 }
 
+function assistantHasDeliverableContent(message: AssistantMessage): boolean {
+	for (const block of message.content) {
+		if (block.type === "text" && block.text.trim().length > 0) return true;
+		if (block.type === "toolCall") return true;
+	}
+	return false;
+}
+
 /** Outcome of a run, read from its final assistant message. */
-function runOutcome(messages: readonly AgentMessage[]): RunOutcome {
+function runOutcome(messages: readonly AgentMessage[], failedAutoRetryError?: string): RunOutcome {
 	for (let index = messages.length - 1; index >= 0; index--) {
 		const message = messages[index];
 		if (message.role !== "assistant") continue;
 		if (message.stopReason === "error") return { status: "error", error: promptError(message) };
 		if (message.stopReason === "aborted") return { status: "aborted" };
+		if (failedAutoRetryError === "Retry cancelled") return { status: "aborted" };
+		if (
+			(failedAutoRetryError && (message.stopReason === "toolUse" || !assistantHasDeliverableContent(message))) ||
+			(message.errorMessage && !assistantHasDeliverableContent(message))
+		) {
+			const merged: AssistantMessage = message.errorMessage
+				? message
+				: { ...message, errorMessage: failedAutoRetryError };
+			return { status: "error", error: promptError(merged) };
+		}
 		return { status: "completed" };
+	}
+	if (failedAutoRetryError === "Retry cancelled") return { status: "aborted" };
+	if (failedAutoRetryError) {
+		return {
+			status: "error",
+			error: { message: stripRawHttpRequestDiagnostics(failedAutoRetryError), retryable: false },
+		};
 	}
 	return { status: "completed" };
 }

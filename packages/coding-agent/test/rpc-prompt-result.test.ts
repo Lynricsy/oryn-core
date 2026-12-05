@@ -270,6 +270,90 @@ describe("RpcPromptResults", () => {
 			{ type: "session_settled" },
 		]);
 	});
+
+	test("reports terminal empty-stop auto_retry_end failure as status error instead of completed", async () => {
+		const { frames, results } = createHarness();
+		const ticket = results.begin("req_empty_stop");
+		const finalError = "Assistant returned empty stop after retry cap; try switching models";
+
+		results.observe(agentStart);
+		results.observe({ type: "auto_retry_end", success: false, attempt: 2, finalError });
+		results.observe(agentEnd([assistant({ stopReason: "stop", content: [], errorMessage: finalError })]));
+		results.settle(ticket);
+		await flushFrames();
+
+		expect(frames).toEqual([
+			outcome("req_empty_stop", "error", {
+				error: {
+					message: finalError,
+					provider: "anthropic",
+					model: "claude-sonnet-4-5",
+					retryable: false,
+				},
+			}),
+		]);
+	});
+
+	test("reports post-toolUse terminal auto_retry_end failure as error instead of completed", async () => {
+		const { frames, results } = createHarness();
+		const ticket = results.begin("req_post_tool_fail");
+		const finalError = "503 Service Unavailable after retry cap";
+
+		results.observe(agentStart);
+		results.observe({ type: "auto_retry_end", success: false, attempt: 3, finalError });
+		// Agent loop stripped the failed post-tool assistant message, leaving only the prior toolUse turn.
+		results.observe(
+			agentEnd([
+				assistant({ stopReason: "toolUse", content: [{ type: "toolCall", id: "t1", name: "read", arguments: {} }] }),
+				{ role: "toolResult", toolCallId: "t1", toolName: "read", content: [], isError: false, timestamp: 1 },
+			]),
+		);
+		results.settle(ticket);
+		await flushFrames();
+
+		expect(frames).toEqual([
+			outcome("req_post_tool_fail", "error", {
+				error: {
+					message: finalError,
+					provider: "anthropic",
+					model: "claude-sonnet-4-5",
+					retryable: true,
+				},
+			}),
+		]);
+	});
+
+	test("reports cancelled auto-retry as aborted and clears stale auto_retry_end failure across resets", async () => {
+		const { frames, results } = createHarness();
+		const cancelled = results.begin("req_retry_cancelled");
+		results.observe(agentStart);
+		results.observe({ type: "auto_retry_end", success: false, attempt: 1, finalError: "Retry cancelled" });
+		results.observe(agentEnd([assistant({ stopReason: "aborted", errorMessage: "Retry cancelled" })]));
+		results.settle(cancelled);
+
+		// Stray auto_retry_end failure followed by agent_end with no open prompts must NOT poison the next prompt.
+		results.observe({ type: "auto_retry_end", success: false, attempt: 2, finalError: "Stale error" });
+		results.observe(agentEnd([assistant()]));
+
+		// Another failure cleared by abortOpen must also not leak into a later run.
+		const aborted = results.begin("req_abort_clear");
+		results.observe(agentStart);
+		results.observe({ type: "auto_retry_end", success: false, attempt: 2, finalError: "Detached error" });
+		results.abortOpen();
+		results.settle(aborted);
+
+		const clean = results.begin("req_clean");
+		results.observe(agentStart);
+		results.observe(agentEnd([assistant()]));
+		results.settle(clean);
+		await flushFrames();
+
+		expect(frames).toEqual([
+			outcome("req_retry_cancelled", "aborted"),
+			outcome("req_abort_clear", "aborted"),
+			outcome("req_clean", "completed"),
+		]);
+	});
 });
 
 describe("reportPromptResult", () => {
