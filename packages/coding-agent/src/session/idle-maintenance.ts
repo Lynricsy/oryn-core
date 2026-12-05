@@ -37,6 +37,12 @@ export interface IdleMaintenanceOptions {
 	recap?: boolean;
 	/** Receives the idle-compaction plan whenever it changes (Oryn: the host keeps the machine awake for it). */
 	onPlan?: (plan: IdleMaintenancePlan) => void;
+	/**
+	 * Oryn: never run a compaction timed against a 1h cache entry once that entry has expired (the process was
+	 * suspended past it, e.g. a frozen machine): the summary would read the whole prefix cold. A compaction whose entry
+	 * was replaced since arming is re-timed instead.
+	 */
+	warmOnly?: boolean;
 }
 
 /** Oryn: when idle compaction is due and whether it is running, so a host can hold off suspending the process. */
@@ -104,6 +110,8 @@ export class IdleMaintenance {
 	#compactionTimer: NodeJS.Timeout | undefined;
 	/** Oryn: when `#compactionTimer` fires. */
 	#compactionAt: number | undefined;
+	/** Oryn: the 1h cache entry `#compactionTimer` was timed against. */
+	#compactionEntry: { touchedAt: number; ttlMs: number } | undefined;
 	#compacting = false;
 	/** Oryn: the last plan handed to `onPlan`, to report changes only. */
 	#reportedPlan = "";
@@ -199,6 +207,7 @@ export class IdleMaintenance {
 		this.#recapTimer = undefined;
 		this.#compactionTimer = undefined;
 		this.#compactionAt = undefined;
+		this.#compactionEntry = undefined;
 	}
 
 	#cancelRecap(): void {
@@ -281,10 +290,15 @@ export class IdleMaintenance {
 			!this.#promptCachePersistent() &&
 			this.#contextTokens() >= idle.thresholdTokens
 		) {
+			const entry = this.#session.promptCacheEntry;
+			const longEntry = entry?.tier === "long" ? { touchedAt: entry.touchedAt, ttlMs: entry.ttlMs } : undefined;
+			// Oryn: an expired 1h entry would only be compacted cold.
+			if (this.#options.warmOnly && longEntry && this.#isExpiredForCompaction(longEntry)) return;
 			const delayMs = this.#compactionDelayMs(idle.timeoutSeconds);
 			this.#compactionTimer = setTimeout(() => this.#onCompactionDue(), delayMs);
 			this.#compactionTimer.unref?.();
 			this.#compactionAt = Date.now() + delayMs;
+			this.#compactionEntry = longEntry;
 		}
 	}
 
@@ -310,9 +324,16 @@ export class IdleMaintenance {
 		return Math.max(COMPACTION_MIN_SECONDS, Math.min(COMPACTION_MAX_SECONDS, timeoutSeconds)) * 1000;
 	}
 
+	/** Oryn: too close to (or past) expiry for the summary request to still read the cached prefix. */
+	#isExpiredForCompaction(entry: { touchedAt: number; ttlMs: number }): boolean {
+		return Date.now() >= entry.touchedAt + entry.ttlMs - COMPACTION_CACHE_LEAD_MS;
+	}
+
 	#onCompactionDue(): void {
+		const armedEntry = this.#compactionEntry;
 		this.#compactionTimer = undefined;
 		this.#compactionAt = undefined;
+		this.#compactionEntry = undefined;
 		const pending = this.#pending;
 		if (!pending?.compaction) {
 			this.#reportPlan();
@@ -337,6 +358,21 @@ export class IdleMaintenance {
 		) {
 			this.#reportPlan();
 			return;
+		}
+		if (this.#options.warmOnly && armedEntry) {
+			const entry = this.#session.promptCacheEntry;
+			if (entry?.tier !== "long" || entry.touchedAt !== armedEntry.touchedAt || entry.ttlMs !== armedEntry.ttlMs) {
+				// The entry this compaction was timed against was replaced: re-time against the current one.
+				this.#schedule();
+				return;
+			}
+			if (this.#isExpiredForCompaction(armedEntry)) {
+				// Fired late (the process was suspended past expiry): drop it rather than compact cold.
+				logger.debug("Idle compaction skipped: its 1h prompt cache entry expired before it fired");
+				this.#complete(pending, "compaction");
+				this.#reportPlan();
+				return;
+			}
 		}
 		this.#complete(pending, "compaction");
 		this.#compacting = true;

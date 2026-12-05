@@ -153,6 +153,78 @@ describe("Oryn idle maintenance plan", () => {
 		expect(maintenance.plan).toEqual({ compacting: false });
 		maintenance.dispose();
 	});
+
+	describe("warmOnly (1h entries)", () => {
+		/** An entry whose 54-minute compaction point is `dueInMs` away. */
+		const entryDueIn = (dueInMs: number) => ({
+			touchedAt: Date.now() - 3_240_000 + 5_000 + dueInMs,
+			tier: "long" as const,
+			ttlMs: HOUR_MS,
+		});
+		afterEach(() => vi.restoreAllMocks());
+
+		/** Arm a warmOnly stretch whose compaction is due in 20 ms, under fake timers. */
+		async function armDueSoon(plans: IdleMaintenancePlan[] = []) {
+			const harness = fakeSession(entryDueIn(20));
+			const maintenance = new IdleMaintenance(harness.session, {
+				recap: false,
+				warmOnly: true,
+				onPlan: plan => plans.push(plan),
+			});
+			vi.useFakeTimers();
+			harness.emit(generatedEnd);
+			await maintenance.whenDecided();
+			expect(maintenance.plan.compactionAt).toBeDefined();
+			return { ...harness, maintenance, plans };
+		}
+
+		it("compacts while the entry is still warm", async () => {
+			const { state, maintenance } = await armDueSoon();
+
+			vi.advanceTimersByTime(20);
+
+			expect(state.runIdleCompaction).toHaveBeenCalledTimes(1);
+			maintenance.dispose();
+		});
+
+		it("drops a compaction that fires after the entry expired (process suspended past it)", async () => {
+			const { state, maintenance, plans } = await armDueSoon();
+
+			// The machine was frozen for two hours: the wall clock jumps, the overdue timer fires on thaw.
+			const frozenAt = Date.now();
+			vi.spyOn(Date, "now").mockReturnValue(frozenAt + 2 * HOUR_MS);
+			vi.advanceTimersByTime(20);
+
+			expect(state.runIdleCompaction).not.toHaveBeenCalled();
+			expect(maintenance.plan).toEqual({ compacting: false });
+			expect(plans.at(-1)).toEqual({ compacting: false });
+			maintenance.dispose();
+		});
+
+		it("re-times against a replaced entry instead of compacting", async () => {
+			const { state, maintenance } = await armDueSoon();
+
+			const touchedAt = Date.now();
+			state.promptCacheEntry = { touchedAt, tier: "long", ttlMs: HOUR_MS };
+			vi.advanceTimersByTime(20);
+			await maintenance.whenDecided();
+
+			expect(state.runIdleCompaction).not.toHaveBeenCalled();
+			expect(maintenance.plan.compactionAt).toBe(touchedAt + 3_240_000 - 5_000);
+			maintenance.dispose();
+		});
+
+		it("does not arm against an entry that already expired", async () => {
+			const { session, emit } = fakeSession({ touchedAt: Date.now() - 2 * HOUR_MS, tier: "long", ttlMs: HOUR_MS });
+			const maintenance = new IdleMaintenance(session, { recap: false, warmOnly: true, onPlan: () => {} });
+
+			emit(generatedEnd);
+			await maintenance.whenDecided();
+
+			expect(maintenance.plan).toEqual({ compacting: false });
+			maintenance.dispose();
+		});
+	});
 });
 
 describe("RpcSessionSettleWatcher details", () => {

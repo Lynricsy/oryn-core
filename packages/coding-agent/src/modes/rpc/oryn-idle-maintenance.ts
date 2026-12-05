@@ -44,6 +44,8 @@ export class OrynIdleMaintenance {
 		this.#isBlocked = options.isBlocked;
 		session.enableIdleMaintenance({
 			recap: false,
+			// 冻结跨过 1h 缓存到期后解冻，旧定时器会立刻触发：那时压缩只能冷读整段前缀，丢掉不做。
+			warmOnly: true,
 			isBlocked: options.isBlocked,
 			scheduledTurn: options.scheduledTurn,
 			onPlan: plan => emit({ type: "oryn_idle_maintenance", ...plan }),
