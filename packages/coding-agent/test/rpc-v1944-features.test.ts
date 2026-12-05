@@ -1,9 +1,13 @@
 import { describe, expect, it, mock } from "bun:test";
+import * as fs from "node:fs/promises";
+import * as os from "node:os";
+import * as path from "node:path";
 import type { AgentMessage } from "@oh-my-pi/pi-agent-core";
 import { collectWireReferences } from "../src/atoms/session-refs";
 import { Settings } from "../src/config/settings";
 import { buildRpcUsageResult } from "../src/modes/rpc/rpc-extensions";
 import { rpcMcpInputToServerConfig } from "../src/modes/rpc/rpc-mcp-extra";
+import { SessionSecrets } from "../src/secrets/session-secrets";
 import type { AgentSession } from "../src/session/agent-session";
 
 describe("v19.4.4 RPC features", () => {
@@ -51,6 +55,39 @@ describe("v19.4.4 RPC features", () => {
 			secretId: "stripe-key",
 			ephemeral: true,
 		});
+	});
+
+	it("SessionSecrets.describeWireReferences preserves actual wire numbers across saved and ephemeral secrets", async () => {
+		const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), "omp-wire-refs-"));
+		try {
+			const settings = Settings.isolated({ "secrets.enabled": "auto" });
+			const secrets = new SessionSecrets(settings, tmpDir, () => tmpDir, tmpDir);
+			const saved = await secrets.register("stripe-key", "sk_live_very_secret_value_123456", { ephemeral: false });
+			const ephemeral = await secrets.register("s1", "ghp_ephemeral_token_abcdef123456", { ephemeral: true });
+
+			// Wire projects saved secret first (SEC1) and ephemeral second (SEC2).
+			expect(secrets.wireNumbers.numberFor(saved.placeholder)).toBe(1);
+			expect(secrets.wireNumbers.numberFor(ephemeral.placeholder)).toBe(2);
+
+			const refs = collectWireReferences([], [], secrets.describeWireReferences());
+			expect(refs.SEC1).toEqual({
+				kind: "SEC",
+				n: 1,
+				label: "@s:stripe-key",
+				secretId: "stripe-key",
+				ephemeral: false,
+			});
+			expect(refs.SEC2).toEqual({
+				kind: "SEC",
+				n: 2,
+				label: "Secret #2",
+				secretId: "s1",
+				ephemeral: true,
+			});
+			secrets.dispose();
+		} finally {
+			await fs.rm(tmpDir, { recursive: true, force: true });
+		}
 	});
 
 	it("buildRpcUsageResult invalidates cached usage when force=true or usage.refreshInterval is off", async () => {

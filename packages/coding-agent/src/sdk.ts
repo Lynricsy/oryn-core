@@ -501,7 +501,7 @@ import {
 import { maskAssistantMessage, obfuscateProviderError, obfuscateProviderStream } from "./secrets/provider-stream";
 import { SessionSecrets } from "./secrets/session-secrets";
 import { cfgSecretsEnabled, isSecretsPasteEnabled, isSecretsScannerEnabled } from "./secrets/settings";
-import { SecretWireNumbers, SecretWireRequest } from "./secrets/wire-aliases";
+import { SecretWireRequest } from "./secrets/wire-aliases";
 import {
 	cfgSnapcompactShape,
 	cfgSnapcompactSystemPrompt,
@@ -5301,7 +5301,7 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 		// Outbound credential-pattern redaction follows THIS session's `secrets.enabled` per
 		// request, not the process-wide switch (the newest effect holder's): concurrent ACP/SDK
 		// sessions in one process each keep their own policy.
-		const secretWireNumbers = new SecretWireNumbers();
+		const secretWireNumbers = secrets.wireNumbers;
 		const settingsAwareStreamFn: StreamFn = (streamModel, context, streamOptions) => {
 			if (cfgOffline.get(settings) && streamModel.provider !== session?.model?.provider) {
 				return Promise.reject(new Error("Offline mode restricts model calls to the active session provider."));

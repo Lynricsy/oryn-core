@@ -4188,6 +4188,11 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		return this.#obfuscator;
 	}
 
+	/** Value-free `$$SECn$$` metadata matching this session's actual wire numbering. */
+	describeSecretWireReferences() {
+		return this.#secrets.describeWireReferences();
+	}
+
 	/** Open the user's saved-secret store only when listing, saving, or introducing a reference. */
 	get userSecretStore() {
 		return this.#secrets.store;
@@ -13116,16 +13121,18 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		const collect = (messages: readonly AgentMessage[]) =>
 			messages.filter(isUserQueuedMessage).flatMap(message => {
 				const id = this.agent.queueEntryId(message);
-				return id === undefined
-					? []
-					: [
-							{
-								id,
-								...toRestoredQueuedMessage(message),
-								editable: message.role === "user",
-								timestamp: message.timestamp,
-							},
-						];
+				if (id === undefined) return [];
+				const restored = toRestoredQueuedMessage(message);
+				return [
+					{
+						id,
+						text: restored.text,
+						...(restored.richText ? { richText: restored.richText } : {}),
+						...(restored.images ? { images: restored.images } : {}),
+						editable: message.role === "user",
+						timestamp: message.timestamp,
+					},
+				];
 			});
 		return {
 			steering: collect(this.agent.peekSteeringQueue()),

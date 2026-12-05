@@ -203,7 +203,7 @@ export interface WireReferenceSummary {
 
 /** Value-free named secret descriptor passed into wire-reference collection (never accepts raw secret values). */
 export interface WireSecretDescriptor {
-	readonly id: string;
+	readonly id?: string;
 	readonly ephemeral: boolean;
 	readonly n?: number;
 }
@@ -395,8 +395,8 @@ export function collectWireReferences(
 		refs[`SEC${secret.n}`] = {
 			kind: "SEC",
 			n: secret.n,
-			label: secret.ephemeral ? `Secret #${secret.n}` : `@s:${secret.id}`,
-			secretId: secret.id,
+			label: secret.ephemeral || !secret.id ? `Secret #${secret.n}` : `@s:${secret.id}`,
+			...(secret.id ? { secretId: secret.id } : {}),
 			ephemeral: secret.ephemeral,
 		};
 	}

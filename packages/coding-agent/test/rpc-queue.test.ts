@@ -126,10 +126,10 @@ describe("applyRpcGetQueue", () => {
 
 		expect(applyRpcGetQueue(session)).toEqual({
 			steering: [
-				{ id: "s1", text: "steer me", editable: true, timestamp: 100 },
-				{ id: "s3", text: "steer again", editable: true, timestamp: 300 },
+				{ id: "s1", text: "steer me", richText: ["steer me"], editable: true, timestamp: 100 },
+				{ id: "s3", text: "steer again", richText: ["steer again"], editable: true, timestamp: 300 },
 			],
-			followUp: [{ id: "f2", text: "later", editable: true, timestamp: 200 }],
+			followUp: [{ id: "f2", text: "later", richText: ["later"], editable: true, timestamp: 200 }],
 		});
 	});
 
@@ -180,7 +180,9 @@ describe("applyRpcQueueEdit", () => {
 
 		expect(applyRpcGetQueue(session)).toEqual({
 			steering: [],
-			followUp: [{ id: before.id, text: "after", images: [image], editable: true, timestamp: 42 }],
+			followUp: [
+				{ id: before.id, text: "after", richText: ["after"], images: [image], editable: true, timestamp: 42 },
+			],
 		});
 	});
 
@@ -370,10 +372,10 @@ describe("queue_update session event", () => {
 		session.agent.followUp(userQueued("second", 2));
 
 		expect(updates).toEqual([
-			{ steering: [{ id: "s1", text: "first", editable: true, timestamp: 1 }], followUp: [] },
+			{ steering: [{ id: "s1", text: "first", richText: ["first"], editable: true, timestamp: 1 }], followUp: [] },
 			{
-				steering: [{ id: "s1", text: "first", editable: true, timestamp: 1 }],
-				followUp: [{ id: "f2", text: "second", editable: true, timestamp: 2 }],
+				steering: [{ id: "s1", text: "first", richText: ["first"], editable: true, timestamp: 1 }],
+				followUp: [{ id: "f2", text: "second", richText: ["second"], editable: true, timestamp: 2 }],
 			},
 		]);
 	});
@@ -392,9 +394,9 @@ describe("queue_update session event", () => {
 
 		// Removal, edit, and clear change the visible snapshot. Moving the only
 		// remaining entry and adding an advisor card do not.
-		const edited = { id: "f2", text: "edited", editable: true, timestamp: 2 };
+		const edited = { id: "f2", text: "edited", richText: ["edited"], editable: true, timestamp: 2 };
 		expect(updates.map(comparable)).toEqual([
-			{ steering: [], followUp: [{ id: "f2", text: "b", editable: true, timestamp: 2 }] },
+			{ steering: [], followUp: [{ id: "f2", text: "b", richText: ["b"], editable: true, timestamp: 2 }] },
 			{ steering: [], followUp: [edited] },
 			{ steering: [], followUp: [] },
 		]);
@@ -409,7 +411,7 @@ describe("queue_update session event", () => {
 		await session.agent.continue();
 
 		expect(updates[0]).toEqual({
-			steering: [{ id: "s1", text: "drain me", editable: true, timestamp: 1 }],
+			steering: [{ id: "s1", text: "drain me", richText: ["drain me"], editable: true, timestamp: 1 }],
 			followUp: [],
 		});
 		expect(updates.at(-1)).toEqual({ steering: [], followUp: [] });

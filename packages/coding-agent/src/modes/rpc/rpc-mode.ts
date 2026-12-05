@@ -3719,7 +3719,10 @@ export async function runRpcMode(session: AgentSession, options: RpcModeOptions 
 					return error(id, "set_session_oauth_account", "credentialId must be an integer or null.");
 				}
 				const changed = session.pinCurrentProviderOAuthAccount(command.credentialId);
-				return success(id, "set_session_oauth_account", { pinned: changed, changed });
+				if (!changed) {
+					return error(id, "set_session_oauth_account", "Could not pin the selected OAuth account.");
+				}
+				return success(id, "set_session_oauth_account", { pinned: true, changed: true });
 			}
 
 			case "goal": {
@@ -5460,11 +5463,7 @@ export async function runRpcMode(session: AgentSession, options: RpcModeOptions 
 				});
 			}
 			case "get_atom_refs": {
-				const secrets = (session.obfuscator?.getNamedSecrets() ?? []).map(entry => ({
-					id: entry.id,
-					ephemeral: entry.ephemeral,
-					n: entry.n,
-				}));
+				const secrets = session.describeSecretWireReferences();
 				const refs = collectWireReferences(session.messages, session.modelMentions, secrets);
 				return success(id, "get_atom_refs", { refs });
 			}
@@ -5498,8 +5497,11 @@ export async function runRpcMode(session: AgentSession, options: RpcModeOptions 
 				if (!isSecretsPasteEnabled(mode)) {
 					return error(id, "save_secret", "Secret protection is disabled. Change secrets.enabled to save a secret.");
 				}
-				const value = command.value;
+				const value = typeof command.value === "string" ? command.value : "";
 				if (!value) return error(id, "save_secret", "A secret value cannot be empty.");
+				if (command.name !== undefined && typeof command.name !== "string") {
+					return error(id, "save_secret", "Invalid or unsafe secret name.");
+				}
 				const ephemeral = command.ephemeral === true;
 				try {
 					const activeIds = new Set((session.obfuscator?.getNamedSecrets() ?? []).map(entry => entry.id));
@@ -5525,6 +5527,7 @@ export async function runRpcMode(session: AgentSession, options: RpcModeOptions 
 						}
 						store.set(secretId, value);
 						encrypted = store.encrypted;
+						mentionEngine?.invalidateSecrets();
 					}
 					const registered = await session.registerNamedSecret(secretId, value, { ephemeral });
 					mentionEngine?.invalidateSecrets();
@@ -5540,23 +5543,33 @@ export async function runRpcMode(session: AgentSession, options: RpcModeOptions 
 				}
 			}
 			case "delete_secret": {
+				if (typeof command.name !== "string") {
+					return error(id, "delete_secret", "Invalid or unsafe secret name.");
+				}
 				const rawName = command.name.trim();
 				const secretId = normalizeSecretId(rawName);
 				if (!secretId || isUnsafeSecretName(rawName, "")) {
 					return error(id, "delete_secret", "Invalid or unsafe secret name.");
 				}
+				const deletedSession = session.obfuscator?.removeNamedSecret(secretId) ?? false;
+				let deletedPersisted = false;
+				let storeError: unknown;
 				try {
 					const store = await session.userSecretStore;
-					const deletedPersisted = store.delete(secretId);
-					const deletedSession = session.obfuscator?.removeNamedSecret(secretId) ?? false;
-					mentionEngine?.invalidateSecrets();
-					return success(id, "delete_secret", {
-						deleted: deletedPersisted || deletedSession,
-						id: secretId,
-					});
+					deletedPersisted = store.delete(secretId);
 				} catch (err: unknown) {
-					return error(id, "delete_secret", err instanceof Error ? err.message : String(err));
+					storeError = err;
 				}
+				if (deletedSession || deletedPersisted) {
+					mentionEngine?.invalidateSecrets();
+				}
+				if (storeError !== undefined && !deletedSession) {
+					return error(id, "delete_secret", storeError instanceof Error ? storeError.message : String(storeError));
+				}
+				return success(id, "delete_secret", {
+					deleted: deletedPersisted || deletedSession,
+					id: secretId,
+				});
 			}
 			case "get_settings_schema": {
 				const result = buildRpcSettingsSchema(session.settings);
