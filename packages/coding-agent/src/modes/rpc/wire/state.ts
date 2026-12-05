@@ -166,6 +166,10 @@ export const stateDefs = {
 		"exitCode?": "number.integer",
 		cancelled: "boolean",
 		"timedOut?": "boolean",
+		"outputIncomplete?": doc(
+			"boolean",
+			"The shell stopped delivering output before the command's output ended, so `output` lacks its tail; `exitCode` is still the command's own.",
+		),
 		truncated: "boolean",
 		totalLines: "number.integer",
 		totalBytes: "number.integer",
@@ -298,7 +302,7 @@ export const stateDefs = {
 	},
 	PromoteQueuedMessageResult: { promoted: "boolean" },
 	RestoredQueuedMessage: doc(
-		{ text: "string", "images?": "ImageContent[]" },
+		{ text: "string", "richText?": "unknown", "images?": "ImageContent[]" },
 		"Queued user content withdrawn from the queue, as the editor would restore it.",
 	),
 	AbortAndRestoreQueueResult: doc(

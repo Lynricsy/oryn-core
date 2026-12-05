@@ -118,10 +118,17 @@ export type RpcCommand =
 	| { id?: string; type: "abort_and_restore_queue" }
 	| { id?: string; type: "abort_and_deliver_queue" }
 	| { id?: string; type: "resume" }
-	| { id?: string; type: "new_session"; parentSession?: string }
+	| { id?: string; type: "new_session"; parentSession?: string; sessionId?: string }
 	| { id?: string; type: "drop_session" }
 	| { id?: string; type: "clear_context" }
-	| { id?: string; type: "open_session"; sessionDir: string; provider?: string; modelId?: string }
+	| {
+			id?: string;
+			type: "open_session";
+			sessionDir?: string;
+			sessionId?: string;
+			provider?: string;
+			modelId?: string;
+	  }
 
 	// State
 	| { id?: string; type: "get_state" }
@@ -320,7 +327,8 @@ export type RpcCommand =
 	| {
 			id?: string;
 			type: "switch_session";
-			sessionPath: string;
+			sessionPath?: string;
+			sessionId?: string;
 			provider?: string;
 			modelId?: string;
 	  }
@@ -734,7 +742,7 @@ export type RpcCommand =
 	  }
 
 	// Side questions (/btw); answers stream as `btw_delta` / `btw_record` frames
-	| { id?: string; type: "btw"; question: string; recordId?: string }
+	| { id?: string; type: "btw"; question: string; recordId?: string; inject?: boolean }
 	| { id?: string; type: "btw_cancel"; recordId?: string }
 	| { id?: string; type: "btw_inject"; recordId: string }
 	| { id?: string; type: "get_btw_history" }
@@ -3960,6 +3968,8 @@ export interface RpcBtwDeltaFrame {
 export interface RpcBtwRecordFrame {
 	type: "btw_record";
 	record: RpcBtwHistoryRecord;
+	/** Steering prompt from the `<inject>` block of a completed turn asked with `inject: true`. */
+	inject?: string;
 }
 
 /** How the host used the composer prediction it was offered. */

@@ -41,7 +41,7 @@ interface RunningBtw {
 	record: BtwHistoryRecord;
 	store: BtwHistoryStore;
 	abort: AbortController;
-	/** `btw.inject` when the question was asked: only such an answer's block can be sent. */
+	/** The turn asked for a steering prompt in an `<inject>` block (explicit param or `btw.inject` setting). */
 	inject: boolean;
 }
 
@@ -108,8 +108,10 @@ export class RpcBtwController {
 	/**
 	 * Start a side question (or a follow-up in topic `recordId`); resolves once it is
 	 * checkpointed as running. The turn itself starts after the caller has answered.
+	 * With `inject`, the turn asks for a steering prompt in an `<inject>` block, which the
+	 * completed turn's `btw_record` frame carries parsed.
 	 */
-	async ask(question: string, recordId?: string): Promise<RpcBtwHistoryRecord> {
+	async ask(question: string, recordId?: string, inject?: boolean): Promise<RpcBtwHistoryRecord> {
 		const trimmed = typeof question === "string" ? question.trim() : "";
 		if (!trimmed) throw new Error("btw requires a non-empty question");
 		if (this.#startingTopic !== undefined || this.#running) {
@@ -138,7 +140,7 @@ export class RpcBtwController {
 				record,
 				store,
 				abort: new AbortController(),
-				inject: cfgBtwInject.get(this.#session.settings),
+				inject: inject ?? cfgBtwInject.get(this.#session.settings),
 			};
 			this.#running = running;
 			this.#output({ type: "btw_record", record: toRpcRecord(record) });
@@ -377,11 +379,16 @@ export class RpcBtwController {
 		if (this.#running !== running) return;
 		this.#running = undefined;
 		running.record = patchLatestBtwTurn(running.record, patch);
+		const inject = running.inject ? getBtwRecordInject(running.record) : undefined;
 		// Only an answer asked with the inject instruction can be sent, even if the setting is turned on later.
-		if (running.inject && getBtwRecordInject(running.record) !== undefined) {
+		if (inject !== undefined) {
 			this.#injects.set(getBtwTurnKey(running.record), "ready");
 		}
-		this.#output({ type: "btw_record", record: this.#toRpc(running.record) });
+		this.#output({
+			type: "btw_record",
+			record: this.#toRpc(running.record),
+			...(inject === undefined ? {} : { inject }),
+		});
 		const write = running.store.upsert(running.record).then(
 			() => {
 				this.#unsaved.delete(running.record.id);
