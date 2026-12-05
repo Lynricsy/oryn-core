@@ -36,6 +36,9 @@ async function nextMacrotask(): Promise<void> {
 	await promise;
 }
 
+/** Oryn: extra `session_settled` fields, resolved after the session is judged settled and before the frame is written. */
+export type RpcSessionSettledDetails = () => Promise<Omit<RpcSessionSettledFrame, "type">>;
+
 /**
  * Emits `session_settled` once per stretch of agent activity, after the run's
  * `agent_end` and its `prompt_result` frames. Re-checks on every `agent_end` and
@@ -49,15 +52,18 @@ export class RpcSessionSettleWatcher {
 	readonly #session: SessionSettleState;
 	readonly #output: (frame: RpcSessionSettledFrame) => void;
 	readonly #scheduledTurn: RpcScheduledTurnProbe | undefined;
+	readonly #details: RpcSessionSettledDetails | undefined;
 
 	constructor(
 		session: SessionSettleState,
 		output: (frame: RpcSessionSettledFrame) => void,
 		scheduledTurn?: RpcScheduledTurnProbe,
+		details?: RpcSessionSettledDetails,
 	) {
 		this.#session = session;
 		this.#output = output;
 		this.#scheduledTurn = scheduledTurn;
+		this.#details = details;
 	}
 
 	observe(event: AgentSessionEvent): void {
@@ -84,16 +90,23 @@ export class RpcSessionSettleWatcher {
 		}
 		this.#checking = true;
 		try {
-			do {
-				this.#recheck = false;
-				// Two hops: prompt_result frames for this yield are written one macrotask
-				// after it, and session_settled must follow them.
-				await nextMacrotask();
-				await nextMacrotask();
-			} while (this.#recheck);
-			if (!this.#active || !isSessionSettled(this.#session, this.#scheduledTurn)) return;
-			this.#active = false;
-			this.#output({ type: "session_settled" });
+			for (;;) {
+				do {
+					this.#recheck = false;
+					// Two hops: prompt_result frames for this yield are written one macrotask
+					// after it, and session_settled must follow them.
+					await nextMacrotask();
+					await nextMacrotask();
+				} while (this.#recheck);
+				if (!this.#active || !isSessionSettled(this.#session, this.#scheduledTurn)) return;
+				// Oryn: fields that must arrive with the settle report itself (the idle-compaction plan).
+				const details = this.#details ? await this.#details() : undefined;
+				if (this.#recheck) continue;
+				if (!this.#active || !isSessionSettled(this.#session, this.#scheduledTurn)) return;
+				this.#active = false;
+				this.#output({ type: "session_settled", ...details });
+				return;
+			}
 		} catch (error) {
 			logger.warn("RPC session settle check failed", { error: String(error) });
 		} finally {

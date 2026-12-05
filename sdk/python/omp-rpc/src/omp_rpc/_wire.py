@@ -682,6 +682,15 @@ class UsageLimitWrapUp:
 
 
 @dataclass(slots=True, frozen=True, kw_only=True)
+class IdleMaintenancePlan:
+    """Oryn (rpc-ui): idle-compaction plan, so a host can hold off suspending the process until it is done."""
+    compacting: bool
+    """An idle compaction started by idle maintenance is running."""
+    compaction_at: int | None = None
+    """Epoch ms the armed idle compaction fires; absent when none is armed."""
+
+
+@dataclass(slots=True, frozen=True, kw_only=True)
 class SessionState:
     session_id: str
     model: ModelInfo | None = None
@@ -723,6 +732,8 @@ class SessionState:
     """Background jobs, their deliveries, child agents or queued peer messages can still wake the session."""
     is_settled: bool = False
     """Idle with nothing queued or pending; same predicate as `session_settled`."""
+    idle_maintenance: IdleMaintenancePlan | None = None
+    """Oryn (rpc-ui): when idle compaction is due and whether it is running; absent when idle maintenance is off."""
     queued_messages: QueuedMessagesState = field(default_factory=lambda: parse_queued_messages_state({"steering": [], "followUp": [], "liveSteered": 0}, "queuedMessages"))
     todo_phases: tuple[TodoPhase, ...] = ()
     system_prompt: tuple[str, ...] = ()
@@ -1514,6 +1525,8 @@ class PromptResultEvent:
 class SessionSettledEvent:
     """The session went quiet: the last run yielded and no background work can wake it."""
     type: Literal["session_settled"] = "session_settled"
+    idle_maintenance: IdleMaintenancePlan | None = None
+    """Oryn (rpc-ui): the idle-compaction plan as of this report; absent when idle maintenance is off."""
 
 
 @dataclass(slots=True, frozen=True, kw_only=True)
@@ -2530,6 +2543,14 @@ def parse_usage_limit_wrap_up(value: object, path: str = "UsageLimitWrapUp") -> 
     )
 
 
+def parse_idle_maintenance_plan(value: object, path: str = "IdleMaintenancePlan") -> IdleMaintenancePlan:
+    payload = expect_object(value, path)
+    return IdleMaintenancePlan(
+        compacting=required(payload, "compacting", decode_bool, path),
+        compaction_at=optional(payload, "compactionAt", decode_int, path),
+    )
+
+
 def parse_session_state(value: object, path: str = "SessionState") -> SessionState:
     payload = expect_object(value, path)
     return SessionState(
@@ -2562,6 +2583,7 @@ def parse_session_state(value: object, path: str = "SessionState") -> SessionSta
         queued_message_count=defaulted(payload, "queuedMessageCount", decode_int, path, 0),
         has_pending_async_work=defaulted(payload, "hasPendingAsyncWork", decode_bool, path, False),
         is_settled=defaulted(payload, "isSettled", decode_bool, path, False),
+        idle_maintenance=optional(payload, "idleMaintenance", parse_idle_maintenance_plan, path),
         queued_messages=defaulted(payload, "queuedMessages", parse_queued_messages_state, path, parse_queued_messages_state({"steering": [], "followUp": [], "liveSteered": 0}, path)),
         todo_phases=defaulted(payload, "todoPhases", array(parse_todo_phase), path, ()),
         system_prompt=defaulted(payload, "systemPrompt", scalar_or_array(decode_str), path, ()),
@@ -3400,6 +3422,7 @@ def parse_session_settled_event(value: object, path: str = "SessionSettledEvent"
     payload = expect_object(value, path)
     required(payload, "type", cast('Decoder[Literal["session_settled"]]', literal(frozenset({"session_settled"}))), path)
     return SessionSettledEvent(
+        idle_maintenance=optional(payload, "idleMaintenance", parse_idle_maintenance_plan, path),
     )
 
 
@@ -5282,6 +5305,7 @@ __all__ = [
     "HostToolDefinition",
     "HostToolResultPayload",
     "HostUriSchemeDefinition",
+    "IdleMaintenancePlan",
     "ImageContent",
     "InputUiRequest",
     "InspectJobOutputResult",
@@ -5518,6 +5542,7 @@ __all__ = [
     "parse_host_tool_definition",
     "parse_host_tool_result_payload",
     "parse_host_uri_scheme_definition",
+    "parse_idle_maintenance_plan",
     "parse_image_content",
     "parse_input_ui_request",
     "parse_inspect_job_output_result",

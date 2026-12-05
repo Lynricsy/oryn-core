@@ -62,6 +62,7 @@ import type { BtwHistoryRecord } from "../../session/btw-history";
 import type { WireSessionEvent } from "../../session/loop-end-wire";
 import type { SessionLeaseReport } from "../../session/session-storage";
 import type { CacheWarmingMode } from "../../session/cache-warmer";
+import type { IdleMaintenancePlan } from "../../session/idle-maintenance";
 import type { FileEntry, SessionEntry, SessionTreeNode } from "../../session/session-entries";
 import type { UsageLimitState } from "../../session/usage-limit";
 import type { AvailableSlashCommandSource } from "../../slash-commands/available-commands";
@@ -81,6 +82,7 @@ import type { OrynUiParityRpcCommand, OrynUiParityRpcResponse } from "./oryn-ui-
 import type { OrynToolExecRpcCommand, OrynToolExecRpcResponse } from "./oryn-tool-exec";
 export type { OrynComposerPredictionFrame } from "./oryn-composer-prediction";
 export type { OrynToolUpdateFrame } from "./oryn-tool-exec";
+export type { OrynIdleMaintenanceFrame } from "./oryn-idle-maintenance";
 import type { RpcModelPickerResult } from "./rpc-model-picker";
 
 // ============================================================================
@@ -828,6 +830,8 @@ export interface RpcSessionState {
 	hasPendingAsyncWork: boolean;
 	/** Same predicate as `session_settled`: idle with nothing queued or pending. */
 	isSettled: boolean;
+	/** Oryn (rpc-ui): when idle compaction is due and whether it is running; absent when idle maintenance is not enabled. */
+	idleMaintenance?: IdleMaintenancePlan;
 	/** Displayable queue-chip text for pending user-authored messages, mirroring
 	 *  `AgentSession.getQueuedMessages()`. Render the queue from this snapshot
 	 *  (and the `queue_update` event) instead of tracking chips independently.
@@ -979,6 +983,8 @@ export interface RpcPromptResultFrame {
  */
 export interface RpcSessionSettledFrame {
 	type: "session_settled";
+	/** Oryn (rpc-ui): the idle-compaction plan as of this settle report; absent when idle maintenance is not enabled. */
+	idleMaintenance?: IdleMaintenancePlan;
 }
 
 // ============================================================================

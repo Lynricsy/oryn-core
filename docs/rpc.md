@@ -237,6 +237,16 @@ Oryn Core only; no command. With `composer.predictions` on, RPC mode runs the TU
 
 Oryn Core only. These run a session tool without the model — Oryn's assistant drives an omp started with `--mode rpc --no-session` and no model configured. `oryn_tool_defs` returns the named tools (default: the enabled ones) with `parameters` in the same wire form as `get_state.dumpTools`; unknown and denied names are skipped. `oryn_tool_call` resolves the tool by name (the same spellings `getToolByName` accepts), drops an undeclared `i` intent field, validates the arguments against the tool's schema, and executes it with an AbortSignal tied to `callId`. A tool that throws still answers `success: true` with `result: { content: [{ type: "text", text: <message> }], isError: true }`; an unknown tool, invalid arguments, a `callId` already running, or a denied tool (`checkpoint`, `rewind`, `ask`, `task`, `todo`, `yield`, `goal`) fail the command. Partial output streams as `oryn_tool_update`, at most one frame per call every 250 ms (only the newest partial in a window is sent; one still pending when the call ends is dropped). `oryn_tool_cancel` aborts a running call and returns `false` when no call with that id is running; the call itself then answers with whatever the tool returns or throws on abort. All three commands bypass the serial command queue, so calls run concurrently and a cancel overtakes the call it stops. The update frame is not on the generated wire schema.
 
+### Oryn: idle compaction plan
+
+- `session_settled` gains `idleMaintenance?: { compactionAt?: number, compacting: boolean }`
+- `get_state` gains the same `idleMaintenance?` field
+- Frame: `{ type: "oryn_idle_maintenance", compactionAt?: number, compacting: boolean }`
+
+Oryn Core only, `--mode rpc-ui` only. Upstream enables idle maintenance (idle recap and idle compaction) only in the TUI; rpc-ui sessions now enable it with the recap turned off, whatever `recap.enabled` says, so no extra model request runs. Whether idle compaction is armed still depends on `compaction.idleEnabled` (default off), `compaction.idleThresholdTokens` and `compaction.idleTimeoutSeconds`; with a live 1-hour prompt cache it fires 5 s before the warmer's refresh point (54 min after the cached request), so the summary reads the still-warm prefix. A pending plan proposal blocks it, as the TUI's Plan Review does; answering the proposal re-arms it.
+
+`compactionAt` is the epoch ms the armed compaction fires (absent when none is armed); `compacting` is true while an idle compaction it started runs. A host that suspends the process when the session is idle (Oryn freezes the orb) should hold off until `compactionAt` has passed and `compacting` is false. To make that race-free, `session_settled` waits for idle maintenance to decide the plan of the stretch it closes (at most 1 s) and carries it in the same frame. Later changes — the plan dropped by new activity, the compaction starting or finishing, a blocker — arrive as `oryn_idle_maintenance` frames, sent only when the plan changes; `get_state.idleMaintenance` restores it after a reconnect. Plain `--mode rpc` sessions omit the field.
+
 ### Thinking
 
 - `{ id?, type: "set_thinking_level", level: ConfiguredThinkingLevel }`

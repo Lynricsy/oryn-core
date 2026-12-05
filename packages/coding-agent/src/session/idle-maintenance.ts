@@ -33,6 +33,18 @@ export interface IdleMaintenanceOptions {
 	scheduledTurn?: () => boolean;
 	/** Receives each nonblank recap reply, after it has been journaled to the history database. */
 	onRecap?: (recap: string) => void;
+	/** False: this owner never recaps, whatever `recap.enabled` says (Oryn: an RPC host with no recap surface). */
+	recap?: boolean;
+	/** Receives the idle-compaction plan whenever it changes (Oryn: the host keeps the machine awake for it). */
+	onPlan?: (plan: IdleMaintenancePlan) => void;
+}
+
+/** Oryn: when idle compaction is due and whether it is running, so a host can hold off suspending the process. */
+export interface IdleMaintenancePlan {
+	/** Epoch ms the armed idle compaction fires; absent when none is armed. */
+	compactionAt?: number;
+	/** An idle compaction started by this scheduler is running. */
+	compacting: boolean;
 }
 
 /** The session surface idle maintenance reads and drives. */
@@ -90,6 +102,13 @@ export class IdleMaintenance {
 	#recapRun: AbortController | undefined;
 	#recapTimer: NodeJS.Timeout | undefined;
 	#compactionTimer: NodeJS.Timeout | undefined;
+	/** Oryn: when `#compactionTimer` fires. */
+	#compactionAt: number | undefined;
+	#compacting = false;
+	/** Oryn: the last plan handed to `onPlan`, to report changes only. */
+	#reportedPlan = "";
+	/** Oryn: the settling check in flight, for {@link whenDecided}. */
+	#settling: Promise<void> | undefined;
 	#disposed = false;
 
 	constructor(session: IdleMaintenanceSession, options: IdleMaintenanceOptions) {
@@ -121,6 +140,31 @@ export class IdleMaintenance {
 		this.#clearTimers();
 		this.#check++;
 		this.#cancelRecap();
+		this.#reportPlan();
+	}
+
+	/** Oryn: the current idle-compaction plan. */
+	get plan(): IdleMaintenancePlan {
+		return this.#compactionAt === undefined
+			? { compacting: this.#compacting }
+			: { compactionAt: this.#compactionAt, compacting: this.#compacting };
+	}
+
+	/** Oryn: resolves once no settling check is in flight, so {@link plan} reflects the current stretch. */
+	async whenDecided(): Promise<void> {
+		for (let settling = this.#settling; settling; settling = this.#settling) {
+			await settling;
+			if (this.#settling === settling) return;
+		}
+	}
+
+	#reportPlan(): void {
+		if (this.#disposed || !this.#options.onPlan) return;
+		const plan = this.plan;
+		const key = `${plan.compactionAt ?? ""}|${plan.compacting}`;
+		if (key === this.#reportedPlan) return;
+		this.#reportedPlan = key;
+		this.#options.onPlan(plan);
 	}
 
 	dispose(): void {
@@ -140,7 +184,10 @@ export class IdleMaintenance {
 			case "agent_end":
 				this.invalidate();
 				// Nothing was generated to recap: the stretch owes no recap, however its blockers change later.
-				this.#pending = { recap: priorMessageWasGenerated(event.messages), compaction: true };
+				this.#pending = {
+					recap: this.#options.recap !== false && priorMessageWasGenerated(event.messages),
+					compaction: true,
+				};
 				this.#schedule();
 				break;
 		}
@@ -151,6 +198,7 @@ export class IdleMaintenance {
 		clearTimeout(this.#compactionTimer);
 		this.#recapTimer = undefined;
 		this.#compactionTimer = undefined;
+		this.#compactionAt = undefined;
 	}
 
 	#cancelRecap(): void {
@@ -185,10 +233,16 @@ export class IdleMaintenance {
 	#schedule(): void {
 		this.#clearTimers();
 		const check = ++this.#check;
-		if (this.#disposed || !this.#pending) return;
-		void this.#armWhenQuiet(() => this.#check === check).catch(error =>
-			logger.warn("Idle maintenance check failed", { error: String(error) }),
-		);
+		if (this.#disposed || !this.#pending) {
+			this.#reportPlan();
+			return;
+		}
+		const settling = this.#armWhenQuiet(() => this.#check === check)
+			.catch(error => logger.warn("Idle maintenance check failed", { error: String(error) }))
+			.finally(() => {
+				if (this.#settling === settling) this.#settling = undefined;
+			});
+		this.#settling = settling;
 	}
 
 	async #armWhenQuiet(isCurrent: () => boolean): Promise<void> {
@@ -200,9 +254,11 @@ export class IdleMaintenance {
 			await session.waitForAdmittedSubmissions();
 			if (!isCurrent()) return;
 		}
-		if (this.#isBlocked() || !this.#isSettled()) return;
-		this.#armRecap();
-		this.#armCompaction();
+		if (!this.#isBlocked() && this.#isSettled()) {
+			this.#armRecap();
+			this.#armCompaction();
+		}
+		this.#reportPlan();
 	}
 
 	/** Start the recap delay, if this quiet stretch still owes a recap. */
@@ -225,11 +281,10 @@ export class IdleMaintenance {
 			!this.#promptCachePersistent() &&
 			this.#contextTokens() >= idle.thresholdTokens
 		) {
-			this.#compactionTimer = setTimeout(
-				() => this.#onCompactionDue(),
-				this.#compactionDelayMs(idle.timeoutSeconds),
-			);
+			const delayMs = this.#compactionDelayMs(idle.timeoutSeconds);
+			this.#compactionTimer = setTimeout(() => this.#onCompactionDue(), delayMs);
 			this.#compactionTimer.unref?.();
+			this.#compactionAt = Date.now() + delayMs;
 		}
 	}
 
@@ -257,10 +312,17 @@ export class IdleMaintenance {
 
 	#onCompactionDue(): void {
 		this.#compactionTimer = undefined;
+		this.#compactionAt = undefined;
 		const pending = this.#pending;
-		if (!pending?.compaction) return;
+		if (!pending?.compaction) {
+			this.#reportPlan();
+			return;
+		}
 		// Blocked work stays owed: the owner's refresh re-arms it. Busy means the stretch is not over after all.
-		if (this.#isBlocked()) return;
+		if (this.#isBlocked()) {
+			this.#reportPlan();
+			return;
+		}
 		if (!this.#isSettled()) {
 			this.#schedule();
 			return;
@@ -273,10 +335,19 @@ export class IdleMaintenance {
 			this.#promptCachePersistent() ||
 			this.#contextTokens() < idle.thresholdTokens
 		) {
+			this.#reportPlan();
 			return;
 		}
 		this.#complete(pending, "compaction");
-		this.#session.runIdleCompaction().catch(error => logger.warn("Idle compaction failed", { error: String(error) }));
+		this.#compacting = true;
+		this.#reportPlan();
+		this.#session
+			.runIdleCompaction()
+			.catch(error => logger.warn("Idle compaction failed", { error: String(error) }))
+			.finally(() => {
+				this.#compacting = false;
+				this.#reportPlan();
+			});
 	}
 
 	/**

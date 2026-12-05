@@ -483,3 +483,29 @@ describe("composer prediction over RPC", () => {
 		expect(predictions(client).slice(before)).toEqual([[]]);
 	}, 60_000);
 });
+
+describe("idle compaction plan over rpc-ui", () => {
+	test("session_settled carries the armed plan and get_state reports the same plan", async () => {
+		const client = await start({ ORYN_RPC_UI: "1", ORYN_IDLE_COMPACTION: "1" });
+		const before = Date.now();
+		await client.data({ type: "prompt", message: "hello" });
+		const settled = await client.waitFor(frame => frame.type === "session_settled");
+
+		const plan = settled.idleMaintenance as { compactionAt?: number; compacting: boolean } | undefined;
+		expect(plan?.compacting).toBe(false);
+		// No long-tier cache entry: the configured one-hour delay, counted from the quiet stretch.
+		expect(plan?.compactionAt).toBeGreaterThanOrEqual(before + 3_600_000);
+		const state = await client.data<{ idleMaintenance?: unknown }>({ type: "get_state" });
+		expect(state.idleMaintenance).toEqual(plan);
+	}, 60_000);
+
+	test("plain rpc mode does not enable idle maintenance", async () => {
+		const client = await start({ ORYN_IDLE_COMPACTION: "1" });
+		await client.data({ type: "prompt", message: "hello" });
+		const settled = await client.waitFor(frame => frame.type === "session_settled");
+
+		expect(settled.idleMaintenance).toBeUndefined();
+		const state = await client.data<{ idleMaintenance?: unknown }>({ type: "get_state" });
+		expect(state.idleMaintenance).toBeUndefined();
+	}, 60_000);
+});

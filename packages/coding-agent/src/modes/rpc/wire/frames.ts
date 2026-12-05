@@ -52,7 +52,13 @@ export const frameDefs = {
 		"Terminal outcome of one accepted `prompt` / `abort_and_prompt`, keyed by request `id`.",
 	),
 	SessionSettledEvent: doc(
-		{ type: "'session_settled'" },
+		{
+			type: "'session_settled'",
+			"idleMaintenance?": doc(
+				"IdleMaintenancePlan",
+				"Oryn (rpc-ui): the idle-compaction plan as of this report; absent when idle maintenance is off.",
+			),
+		},
 		"The session went quiet: the last run yielded and no background work can wake it.",
 	),
 	ExtensionError: { type: "'extension_error'", extensionPath: "string", event: "string", error: "string" },

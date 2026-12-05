@@ -518,6 +518,14 @@ export interface UsageLimitWrapUp {
 /** Provider-neutral state of an account past its usage limit, discriminated by `stage`. */
 export type UsageLimitState = UsageLimitLowPriority | UsageLimitWrapUp;
 
+/** Oryn (rpc-ui): idle-compaction plan, so a host can hold off suspending the process until it is done. */
+export interface IdleMaintenancePlan {
+	/** An idle compaction started by idle maintenance is running. */
+	compacting: boolean;
+	/** Epoch ms the armed idle compaction fires; absent when none is armed. */
+	compactionAt?: number;
+}
+
 export interface SessionState {
 	sessionId: string;
 	model?: ModelInfo;
@@ -559,6 +567,8 @@ export interface SessionState {
 	hasPendingAsyncWork?: boolean;
 	/** Idle with nothing queued or pending; same predicate as `session_settled`. */
 	isSettled?: boolean;
+	/** Oryn (rpc-ui): when idle compaction is due and whether it is running; absent when idle maintenance is off. */
+	idleMaintenance?: IdleMaintenancePlan;
 	queuedMessages?: QueuedMessagesState;
 	todoPhases?: TodoPhase[];
 	/** System prompt sections, for session dumps. */
@@ -1289,6 +1299,8 @@ export interface PromptResultEvent {
 /** The session went quiet: the last run yielded and no background work can wake it. */
 export interface SessionSettledEvent {
 	type: "session_settled";
+	/** Oryn (rpc-ui): the idle-compaction plan as of this report; absent when idle maintenance is off. */
+	idleMaintenance?: IdleMaintenancePlan;
 }
 
 export interface ExtensionError {

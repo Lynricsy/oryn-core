@@ -263,6 +263,7 @@ import { RpcSubagentRegistry, readRpcSubagentTranscript, resolveOwnedLiveSubagen
 import { startRpcTan } from "./rpc-tan";
 import { type HostedComponentFactory, showHostedComponent } from "./rpc-custom-ui";
 import { OrynComposerPredictor } from "./oryn-composer-prediction";
+import { OrynIdleMaintenance } from "./oryn-idle-maintenance";
 import { persistRpcLeaf } from "./oryn-leaf";
 import { handleOrynMarkSessionStart, handleOrynSelectModel } from "./oryn-model-source";
 import { type OrynModelSourceData } from "./oryn-model-source";
@@ -2266,7 +2267,19 @@ export async function runRpcMode(session: AgentSession, options: RpcModeOptions 
 		() => goalController.continuationPending,
 		() => settleWatcher,
 	);
-	const settleWatcher = new RpcSessionSettleWatcher(session, output, goalTurnScheduled);
+	// Oryn：rpc-ui 会话只接入空闲压缩，计划随 session_settled 一起报给宿主（oryn-idle-maintenance.ts）。
+	const orynIdleMaintenance = setToolUIContext
+		? new OrynIdleMaintenance(session, output, {
+				isBlocked: () => planApprovalController.pending !== undefined,
+				scheduledTurn: goalTurnScheduled,
+			})
+		: undefined;
+	const settleWatcher = new RpcSessionSettleWatcher(
+		session,
+		output,
+		goalTurnScheduled,
+		orynIdleMaintenance && (() => orynIdleMaintenance.settledDetails()),
+	);
 	const promptResults = new RpcPromptResults(session, output, goalTurnScheduled, {
 		costCapRefusal: () => session.costCapRefusal,
 		settledWithoutRun: () => void settleWatcher.check(),
@@ -3665,6 +3678,7 @@ export async function runRpcMode(session: AgentSession, options: RpcModeOptions 
 					agentsPausedAt: agentPauseGate.pausedAt,
 					kind: session.sessionManager.getHeader()?.kind,
 					goal: session.getGoalModeState() ?? null,
+					idleMaintenance: session.idleMaintenancePlan,
 				};
 				return success(id, "get_state", state);
 			}
@@ -6322,6 +6336,7 @@ export async function runRpcMode(session: AgentSession, options: RpcModeOptions 
 		} finally {
 			// Oryn：clear_context、navigate_tree 等命令不经会话事件就改动上下文，撤回因此过期的预测。
 			composerPredictor.sync();
+			orynIdleMaintenance?.afterCommand();
 		}
 	};
 

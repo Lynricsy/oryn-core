@@ -478,7 +478,7 @@ import {
 	TOOL_EXECUTION_START_CUSTOM_TYPE,
 	type ToolExecutionStartData,
 } from "./exit-diagnostics";
-import { IdleMaintenance, type IdleMaintenanceOptions } from "./idle-maintenance";
+import { IdleMaintenance, type IdleMaintenanceOptions, type IdleMaintenancePlan } from "./idle-maintenance";
 import { IrcBridge, type IrcBridgeHost } from "./irc-bridge";
 import {
 	buildLaunchCompletionBatchMessage,
@@ -3763,6 +3763,16 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	 */
 	refreshIdleMaintenance(): void {
 		this.#idleMaintenance?.refresh();
+	}
+
+	/** Oryn: the idle-compaction plan; undefined until idle maintenance is enabled. */
+	get idleMaintenancePlan(): IdleMaintenancePlan | undefined {
+		return this.#idleMaintenance?.plan;
+	}
+
+	/** Oryn: resolves once idle maintenance has decided the current stretch's plan (immediately when not enabled). */
+	async whenIdleMaintenanceDecided(): Promise<void> {
+		await this.#idleMaintenance?.whenDecided();
 	}
 
 	/**
@@ -13986,7 +13996,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				sessionId,
 				this.model,
 				provider => buildSessionMetadata(sessionId, provider, this.#modelRegistry.authStorage),
-				customSystemPrompt ?? (this.#titleSystemPrompt ? withOrynTitleLanguage(this.#titleSystemPrompt) : undefined),
+				customSystemPrompt ??
+					(this.#titleSystemPrompt ? withOrynTitleLanguage(this.#titleSystemPrompt) : undefined),
 				titleSignal,
 				parentSessionId,
 				(message, prompt) => {

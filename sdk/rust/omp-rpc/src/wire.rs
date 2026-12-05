@@ -3183,6 +3183,16 @@ impl<'de> Deserialize<'de> for UsageLimitState {
 	}
 }
 
+/// Oryn (rpc-ui): idle-compaction plan, so a host can hold off suspending the process until it is done.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct IdleMaintenancePlan {
+	/// An idle compaction started by idle maintenance is running.
+	pub compacting: bool,
+	/// Epoch ms the armed idle compaction fires; absent when none is armed.
+	#[serde(rename = "compactionAt", default, skip_serializing_if = "Option::is_none")]
+	pub compaction_at: Option<i64>,
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct SessionState {
 	#[serde(rename = "sessionId")]
@@ -3254,6 +3264,9 @@ pub struct SessionState {
 	/// Idle with nothing queued or pending; same predicate as `session_settled`.
 	#[serde(rename = "isSettled", default = "default_session_state_is_settled")]
 	pub is_settled: bool,
+	/// Oryn (rpc-ui): when idle compaction is due and whether it is running; absent when idle maintenance is off.
+	#[serde(rename = "idleMaintenance", default, skip_serializing_if = "Option::is_none")]
+	pub idle_maintenance: Option<IdleMaintenancePlan>,
 	#[serde(rename = "queuedMessages", default = "default_session_state_queued_messages")]
 	pub queued_messages: QueuedMessagesState,
 	#[serde(rename = "todoPhases", default = "default_session_state_todo_phases")]
@@ -4517,7 +4530,11 @@ pub struct PromptResultEvent {
 
 /// The session went quiet: the last run yielded and no background work can wake it.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-pub struct SessionSettledEvent {}
+pub struct SessionSettledEvent {
+	/// Oryn (rpc-ui): the idle-compaction plan as of this report; absent when idle maintenance is off.
+	#[serde(rename = "idleMaintenance", default, skip_serializing_if = "Option::is_none")]
+	pub idle_maintenance: Option<IdleMaintenancePlan>,
+}
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ExtensionError {

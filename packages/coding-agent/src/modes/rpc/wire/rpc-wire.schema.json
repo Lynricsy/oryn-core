@@ -2985,6 +2985,23 @@
 			],
 			"description": "Provider-neutral state of an account past its usage limit, discriminated by `stage`."
 		},
+		"IdleMaintenancePlan": {
+			"type": "object",
+			"properties": {
+				"compacting": {
+					"type": "boolean",
+					"description": "An idle compaction started by idle maintenance is running."
+				},
+				"compactionAt": {
+					"type": "integer",
+					"description": "Epoch ms the armed idle compaction fires; absent when none is armed."
+				}
+			},
+			"required": [
+				"compacting"
+			],
+			"description": "Oryn (rpc-ui): idle-compaction plan, so a host can hold off suspending the process until it is done."
+		},
 		"SessionState": {
 			"type": "object",
 			"properties": {
@@ -3115,6 +3132,10 @@
 					"type": "boolean",
 					"description": "Idle with nothing queued or pending; same predicate as `session_settled`.",
 					"default": false
+				},
+				"idleMaintenance": {
+					"$ref": "#/$defs/IdleMaintenancePlan",
+					"description": "Oryn (rpc-ui): when idle compaction is due and whether it is running; absent when idle maintenance is off."
 				},
 				"queuedMessages": {
 					"$ref": "#/$defs/QueuedMessagesState",
@@ -5439,6 +5460,10 @@
 			"properties": {
 				"type": {
 					"const": "session_settled"
+				},
+				"idleMaintenance": {
+					"$ref": "#/$defs/IdleMaintenancePlan",
+					"description": "Oryn (rpc-ui): the idle-compaction plan as of this report; absent when idle maintenance is off."
 				}
 			},
 			"required": [

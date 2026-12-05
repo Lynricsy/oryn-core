@@ -9,6 +9,11 @@ import { cfgComposerPredictions, cfgLoopMode } from "@oh-my-pi/pi-coding-agent/m
 import { createAgentSession } from "@oh-my-pi/pi-coding-agent/sdk";
 import { AuthStorage } from "@oh-my-pi/pi-coding-agent/session/auth-storage";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
+import {
+	cfgCompactionIdleEnabled,
+	cfgCompactionIdleThresholdTokens,
+	cfgCompactionIdleTimeoutSeconds,
+} from "@oh-my-pi/pi-coding-agent/session/context-settings";
 
 // Real SDK session and RPC dispatch for the Oryn UI-parity tests; only the model is scripted
 // (every turn answers "ok"). `/oryntest-noop` is a local extension command; `/skill:hello` a skill.
@@ -18,6 +23,8 @@ import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manage
 // ORYN_RPC_HOLD_FIRST_TURN="1"：首个模型回合挂起，直到扩展命令 `/oryntest-release` 放行
 // （扩展命令流式中也立即执行），用来在流式期间确定性地提交输入。
 // ORYN_COMPOSER_PREDICTIONS="1"：打开 `composer.predictions`；预测的旁路请求同样由脚本模型回答 "ok"。
+// ORYN_RPC_UI="1"：按 `--mode rpc-ui` 运行（传 setToolUIContext）。
+// ORYN_IDLE_COMPACTION="1"：打开空闲压缩，阈值 1 token、延迟 1 小时（测试期间不会真的压缩）。
 const cwd = process.cwd();
 const authStorage = await AuthStorage.create(path.join(cwd, "auth.db"));
 authStorage.keys.setRuntime("anthropic", "test-key");
@@ -26,6 +33,11 @@ const settings = await Settings.init({ inMemory: true, cwd });
 cfgGoalContinuationModes.set(settings, ["interactive"]);
 const loopMode = Bun.env.ORYN_LOOP_MODE;
 if (loopMode === "prompt" || loopMode === "compact" || loopMode === "reset") cfgLoopMode.set(settings, loopMode);
+if (Bun.env.ORYN_IDLE_COMPACTION === "1") {
+	cfgCompactionIdleEnabled.set(settings, true);
+	cfgCompactionIdleThresholdTokens.set(settings, 1);
+	cfgCompactionIdleTimeoutSeconds.set(settings, 3600);
+}
 const firstTurnGate = Promise.withResolvers<void>();
 if (Bun.env.ORYN_RPC_HOLD_FIRST_TURN !== "1") firstTurnGate.resolve();
 const mock = createMockModel({
@@ -96,4 +108,5 @@ if (Bun.env.ORYN_RPC_JOBS === "1") {
 	manager.register("bash", "someone else's job", untilCancelled, { id: "foreign-job", ownerId: "0-Other" });
 }
 
-await runRpcMode(session);
+// rpc-ui 的标志是宿主传了 setToolUIContext（同 main.ts）。
+await runRpcMode(session, Bun.env.ORYN_RPC_UI === "1" ? { setToolUIContext: () => {} } : {});

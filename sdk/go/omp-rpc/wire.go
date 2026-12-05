@@ -2638,6 +2638,30 @@ func (v *UsageLimitState) decodeFrom(raw map[string]json.RawMessage) error {
 	return nil
 }
 
+// Oryn (rpc-ui): idle-compaction plan, so a host can hold off suspending the process until it is done.
+type IdleMaintenancePlan struct {
+	// An idle compaction started by idle maintenance is running.
+	Compacting bool `json:"compacting"`
+	// Epoch ms the armed idle compaction fires; absent when none is armed.
+	CompactionAt *int64 `json:"compactionAt,omitempty"`
+}
+
+func (v *IdleMaintenancePlan) UnmarshalJSON(data []byte) error {
+	return decodeWith(data, "IdleMaintenancePlan", v.decodeFrom)
+}
+
+func (v *IdleMaintenancePlan) decodeFrom(raw map[string]json.RawMessage) error {
+	var out IdleMaintenancePlan
+	d := fieldDecoder{raw: raw, owner: "IdleMaintenancePlan"}
+	d.required("compacting", &out.Compacting)
+	d.optional("compactionAt", &out.CompactionAt)
+	if d.err != nil {
+		return d.err
+	}
+	*v = out
+	return nil
+}
+
 type SessionState struct {
 	SessionID     string         `json:"sessionId"`
 	Model         *ModelInfo     `json:"model,omitempty"`
@@ -2678,9 +2702,11 @@ type SessionState struct {
 	// Background jobs, their deliveries, child agents or queued peer messages can still wake the session.
 	HasPendingAsyncWork bool `json:"hasPendingAsyncWork"`
 	// Idle with nothing queued or pending; same predicate as `session_settled`.
-	IsSettled      bool                `json:"isSettled"`
-	QueuedMessages QueuedMessagesState `json:"queuedMessages"`
-	TodoPhases     []TodoPhase         `json:"todoPhases"`
+	IsSettled bool `json:"isSettled"`
+	// Oryn (rpc-ui): when idle compaction is due and whether it is running; absent when idle maintenance is off.
+	IdleMaintenance *IdleMaintenancePlan `json:"idleMaintenance,omitempty"`
+	QueuedMessages  QueuedMessagesState  `json:"queuedMessages"`
+	TodoPhases      []TodoPhase          `json:"todoPhases"`
 	// System prompt sections, for session dumps.
 	SystemPrompt []string         `json:"systemPrompt"`
 	DumpTools    []ToolDescriptor `json:"dumpTools"`
@@ -2725,6 +2751,7 @@ func (v *SessionState) decodeFrom(raw map[string]json.RawMessage) error {
 	d.defaulted("queuedMessageCount", &out.QueuedMessageCount, `0`)
 	d.defaulted("hasPendingAsyncWork", &out.HasPendingAsyncWork, `false`)
 	d.defaulted("isSettled", &out.IsSettled, `false`)
+	d.optional("idleMaintenance", &out.IdleMaintenance)
 	d.defaulted("queuedMessages", &out.QueuedMessages, `{"steering":[],"followUp":[],"liveSteered":0}`)
 	d.defaulted("todoPhases", &out.TodoPhases, `[]`)
 	d.scalarOrArray("systemPrompt")
@@ -5497,7 +5524,10 @@ func (v PromptResultEvent) MarshalJSON() ([]byte, error) {
 }
 
 // The session went quiet: the last run yielded and no background work can wake it.
-type SessionSettledEvent struct{}
+type SessionSettledEvent struct {
+	// Oryn (rpc-ui): the idle-compaction plan as of this report; absent when idle maintenance is off.
+	IdleMaintenance *IdleMaintenancePlan `json:"idleMaintenance,omitempty"`
+}
 
 func (v *SessionSettledEvent) UnmarshalJSON(data []byte) error {
 	return decodeWith(data, "SessionSettledEvent", v.decodeFrom)
@@ -5507,6 +5537,7 @@ func (v *SessionSettledEvent) decodeFrom(raw map[string]json.RawMessage) error {
 	var out SessionSettledEvent
 	d := fieldDecoder{raw: raw, owner: "SessionSettledEvent"}
 	d.constant("type", "session_settled")
+	d.optional("idleMaintenance", &out.IdleMaintenance)
 	if d.err != nil {
 		return d.err
 	}

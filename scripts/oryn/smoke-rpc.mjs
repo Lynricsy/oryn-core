@@ -2,7 +2,8 @@
 // omp RPC 冒烟探针：以 `--mode rpc-ui` 启动给定二进制，验证 Oryn 依赖的握手与串行队列未卡死。
 //
 // 以 nornzach/oh-my-pi-gui 的 `scripts/smoke-sidecar.mjs`（MIT）为蓝本：
-//   ready → negotiate_protocol{2} → get_state → oryn_select_model{} / oryn_cancel_job{}（期望参数错误，证明已接线）
+//   ready → negotiate_protocol{2} → get_state（期望带 idleMaintenance，证明 rpc-ui 接入了空闲压缩）
+//   → oryn_select_model{} / oryn_cancel_job{}（期望参数错误，证明已接线）
 //   → oryn_tool_call{bash echo}（不经模型直接执行工具，期望回显）
 //   → get_available_models（≤6s）→ get_state → set_thinking_level → get_settings → set_setting 往返（结束后还原）。
 // 末行输出 `VERDICT PASS|FAIL`，失败退出码非 0。
@@ -103,8 +104,11 @@ const line = (label, r) =>
 	line("negotiate_protocol", results.at(-1));
 	const negotiatedOk = negotiated.success && negotiated.data?.protocolVersion === 2;
 
-	await send("get_state");
+	const bootState = await send("get_state");
 	line("get_state[boot]", results.at(-1));
+	// rpc-ui 接入了空闲维护（仅压缩）：get_state 带空闲压缩计划，未接线的 Core 没有这个字段。
+	const idleWired = bootState.data?.idleMaintenance?.compacting === false;
+	console.log(`${"idleMaintenance[wired]".padEnd(24)}${idleWired ? "ok " : "ERR"}`);
 
 	// 不带参数：已接线的 Core 以参数错误拒绝；旧 Core 应答 `Unknown command`。
 	const oryn = await send("oryn_select_model");
@@ -174,9 +178,11 @@ const line = (label, r) =>
 		!wedged &&
 		modelsReturned &&
 		settingsReadable &&
-		settingsPersisted;
+		settingsPersisted &&
+		idleWired;
 	if (!negotiatedOk) console.log("FAIL negotiate_protocol 未协商到 v2");
 	if (!orynWired) console.log("FAIL oryn_select_model 未接线");
+	if (!idleWired) console.log("FAIL rpc-ui 未接入空闲压缩（get_state 缺 idleMaintenance）");
 	if (!cancelJobWired) console.log("FAIL oryn_cancel_job 未接线");
 	if (!toolExecOk) console.log("FAIL oryn_tool_call 未能直接执行 bash");
 	if (!modelsReturned) console.log("FAIL get_available_models 超出时限");

@@ -105,6 +105,13 @@ export const stateDefs = {
 		"UsageLimitLowPriority | UsageLimitWrapUp",
 		"Provider-neutral state of an account past its usage limit, discriminated by `stage`.",
 	),
+	IdleMaintenancePlan: doc(
+		{
+			"compactionAt?": doc("number.integer", "Epoch ms the armed idle compaction fires; absent when none is armed."),
+			compacting: doc("boolean", "An idle compaction started by idle maintenance is running."),
+		},
+		"Oryn (rpc-ui): idle-compaction plan, so a host can hold off suspending the process until it is done.",
+	),
 	SessionState: {
 		"model?": "ModelInfo",
 		"thinkingLevel?": "ThinkingLevel",
@@ -158,6 +165,10 @@ export const stateDefs = {
 		isSettled: absentAs(
 			doc("boolean", "Idle with nothing queued or pending; same predicate as `session_settled`."),
 			false,
+		),
+		"idleMaintenance?": doc(
+			"IdleMaintenancePlan",
+			"Oryn (rpc-ui): when idle compaction is due and whether it is running; absent when idle maintenance is off.",
 		),
 		queuedMessages: absentAs("QueuedMessagesState", { steering: [], followUp: [], liveSteered: 0 }),
 		todoPhases: absentAs("TodoPhase[]", []),
