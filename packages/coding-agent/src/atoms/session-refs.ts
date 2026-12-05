@@ -1,3 +1,4 @@
+import * as path from "node:path";
 import type { AgentMessage } from "@oh-my-pi/pi-agent-core";
 import type { ImageContent, TextContent } from "@oh-my-pi/pi-ai";
 import { isRecord } from "@oh-my-pi/pi-utils";
@@ -187,11 +188,30 @@ interface PendingAttachmentNotice {
 	readonly path: string;
 }
 
-/** Build a read-only resolver for `$$IMG1$$`, `$$VID1$$`, `$$ATT1$$`, and `$$MDL1$$` across a session's messages. */
-export function buildWireReferenceResolver(
+/** Value-free metadata for one session-bound wire reference (`$$IMG1$$`, `$$VID1$$`, `$$ATT1$$`, `$$MDL1$$`, `$$SEC1$$`). */
+export interface WireReferenceSummary {
+	readonly kind: WireReferenceKind;
+	readonly n: number;
+	readonly label: string;
+	readonly detail?: string;
+	readonly sourcePath?: string;
+	readonly selector?: string;
+	readonly secretId?: string;
+	readonly ephemeral?: boolean;
+	readonly dims?: { readonly w: number; readonly h: number };
+}
+
+/** Value-free named secret descriptor passed into wire-reference collection (never accepts raw secret values). */
+export interface WireSecretDescriptor {
+	readonly id: string;
+	readonly ephemeral: boolean;
+	readonly n?: number;
+}
+
+function indexWireReferences(
 	messages: readonly AgentMessage[],
 	modelMentions: readonly ModelMention[] = [],
-): WireReferenceResolver {
+): Map<string, ResolvedWireAtom> {
 	const entries = new Map<string, ResolvedWireAtom>();
 	const key = (kind: BoundWireKind, n: number) => `${kind}:${n}`;
 	const record = (entry: ResolvedWireAtom) => entries.set(key(entry.kind, entry.n), entry);
@@ -303,6 +323,16 @@ export function buildWireReferenceResolver(
 		}
 	}
 
+	return entries;
+}
+
+/** Build a read-only resolver for `$$IMG1$$`, `$$VID1$$`, `$$ATT1$$`, and `$$MDL1$$` across a session's messages. */
+export function buildWireReferenceResolver(
+	messages: readonly AgentMessage[],
+	modelMentions: readonly ModelMention[] = [],
+): WireReferenceResolver {
+	const entries = indexWireReferences(messages, modelMentions);
+	const key = (kind: BoundWireKind, n: number) => `${kind}:${n}`;
 	return {
 		resolve(kind, n) {
 			return entries.get(key(kind, n));
@@ -311,4 +341,64 @@ export function buildWireReferenceResolver(
 			return entries.get(key(kind, n))?.atom;
 		},
 	};
+}
+
+function pasteLineCount(rich: RichText): number {
+	let text = "";
+	for (const part of flattenRichText(rich)) {
+		if (typeof part === "string") text += part;
+	}
+	if (!text) return 0;
+	return text.split(/\r\n|\r|\n/).length;
+}
+
+/** Collect serializable, value-free summaries keyed by bare wire token body (`IMG1`, `MDL1`, `SEC1`, ...). */
+export function collectWireReferences(
+	messages: readonly AgentMessage[],
+	modelMentions: readonly ModelMention[] = [],
+	secrets: readonly WireSecretDescriptor[] = [],
+): Record<string, WireReferenceSummary> {
+	const entries = indexWireReferences(messages, modelMentions);
+	const refs: Record<string, WireReferenceSummary> = {};
+	for (const entry of entries.values()) {
+		const tokenKey = `${entry.kind}${entry.n}`;
+		if (entry.atom.type === "image" || entry.atom.type === "video") {
+			const fallback = entry.kind === "VID" ? `Video #${entry.n}` : `Image #${entry.n}`;
+			const label = entry.sourcePath ? path.basename(entry.sourcePath) || fallback : fallback;
+			refs[tokenKey] = {
+				kind: entry.kind,
+				n: entry.n,
+				label,
+				...(entry.image?.mimeType ? { detail: entry.image.mimeType } : {}),
+				...(entry.sourcePath ? { sourcePath: entry.sourcePath } : {}),
+				...(entry.atom.dims ? { dims: { w: entry.atom.dims.w, h: entry.atom.dims.h } } : {}),
+			};
+		} else if (entry.atom.type === "paste") {
+			const lines = pasteLineCount(entry.atom.content);
+			refs[tokenKey] = {
+				kind: "ATT",
+				n: entry.n,
+				label: `Attachment #${entry.n}`,
+				...(lines > 0 ? { detail: `${lines} ${lines === 1 ? "line" : "lines"}` } : {}),
+			};
+		} else if (entry.atom.type === "model") {
+			refs[tokenKey] = {
+				kind: "MDL",
+				n: entry.n,
+				label: entry.atom.name || entry.atom.selector,
+				selector: entry.atom.selector,
+			};
+		}
+	}
+	for (const secret of secrets) {
+		if (secret.n === undefined || !Number.isSafeInteger(secret.n) || secret.n <= 0) continue;
+		refs[`SEC${secret.n}`] = {
+			kind: "SEC",
+			n: secret.n,
+			label: secret.ephemeral ? `Secret #${secret.n}` : `@s:${secret.id}`,
+			secretId: secret.id,
+			ephemeral: secret.ephemeral,
+		};
+	}
+	return refs;
 }

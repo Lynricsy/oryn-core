@@ -24,7 +24,7 @@ const TAB_LABELS: Record<SettingTab, string> = {
 	providers: "Providers",
 };
 import { orderedSettings } from "../../config/all-settings";
-import { cfgDisabledProviders } from "../../config/model-settings";
+import { cfgDisabledProviders, usageRefreshIntervalMs } from "../../config/model-settings";
 import { lookup as lookupSetting } from "../../config/registry";
 import type { Settings } from "../../config/settings";
 import type { AgentSession } from "../../session/agent-session";
@@ -82,9 +82,12 @@ function canonicalUsageProvider(report: UsageReport): UsageReport {
 }
 
 /** Build the structured usage result: provider reports + local session tallies. */
-export async function buildRpcUsageResult(session: AgentSession): Promise<RpcUsageResult> {
+export async function buildRpcUsageResult(session: AgentSession, force = false): Promise<RpcUsageResult> {
 	const reports: RpcUsageReport[] = [];
 	try {
+		if (force || (session.settings && usageRefreshIntervalMs(session.settings) === null)) {
+			await session.modelRegistry?.authStorage?.usage?.invalidate?.();
+		}
 		const fetched = await session.fetchUsageReports();
 		// Combine route reports while account and organization IDs are still
 		// available. Collapse shared limits afterwards, including across routes.

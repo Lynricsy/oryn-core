@@ -21,6 +21,11 @@ import { toolWireSchema } from "@oh-my-pi/pi-ai/utils/schema";
 import { providerLogo } from "@oh-my-pi/pi-catalog/compat/auth";
 import { routedModelsAreEqual } from "@oh-my-pi/pi-catalog/models";
 import { $env, isRecord, logger, Snowflake, setProjectDir, toError } from "@oh-my-pi/pi-utils";
+import { collectWireReferences } from "../../atoms/session-refs";
+import { isUnsafeSecretName } from "../../secrets/detect";
+import { generateEphemeralSecretId, normalizeSecretId } from "../../secrets/id";
+import { cfgSecretsEnabled, isSecretsPasteEnabled } from "../../secrets/settings";
+import { toSessionPinAccounts } from "../../slash-commands/helpers/session-pin";
 import { orderedSettings } from "../../config/all-settings";
 import { reportedModelLimits } from "../../config/model-discovery";
 import { resolveRoleChain } from "../../config/model-resolver";
@@ -3571,6 +3576,19 @@ export async function runRpcMode(session: AgentSession, options: RpcModeOptions 
 					slowModeEnabled: session.isSlowModeEnabled(),
 					slowModeScope: session.getSlowModeScope(),
 					usageLimit: session.getUsageLimitState(),
+					sampling: (() => {
+						const overrides = session.sessionManager.getSamplingOverrides();
+						return {
+							...(session.agent.temperature !== undefined ? { temperature: session.agent.temperature } : {}),
+							...(session.agent.topP !== undefined ? { topP: session.agent.topP } : {}),
+							...(session.agent.topK !== undefined ? { topK: session.agent.topK } : {}),
+							overrides: {
+								...(overrides?.temperature !== undefined ? { temperature: overrides.temperature } : {}),
+								...(overrides?.topP !== undefined ? { topP: overrides.topP } : {}),
+								...(overrides?.topK !== undefined ? { topK: overrides.topK } : {}),
+							},
+						};
+					})(),
 					messageCount: session.messages.length,
 					systemPrompt: session.systemPrompt,
 					dumpTools: session.agent.state.tools.map(tool => ({
@@ -3629,6 +3647,79 @@ export async function runRpcMode(session: AgentSession, options: RpcModeOptions 
 				return success(id, "set_slow_mode", {
 					enabled: session.isSlowModeEnabled(),
 				});
+			}
+
+			case "set_sampling_override": {
+				const { parameter, value } = command;
+				if (parameter !== "temperature" && parameter !== "topP" && parameter !== "topK") {
+					return error(id, "set_sampling_override", "Invalid sampling parameter.");
+				}
+				if (value !== null) {
+					if (typeof value !== "number" || !Number.isFinite(value)) {
+						return error(id, "set_sampling_override", "Sampling value must be a finite number or null.");
+					}
+					if (parameter === "temperature" && value < 0) {
+						return error(id, "set_sampling_override", "temperature must be >= 0.");
+					}
+					if (parameter === "topP" && (value < 0 || value > 1)) {
+						return error(id, "set_sampling_override", "topP must be between 0 and 1.");
+					}
+					if (parameter === "topK" && (!Number.isSafeInteger(value) || value < 0)) {
+						return error(id, "set_sampling_override", "topK must be a non-negative integer.");
+					}
+				}
+				await session.setSamplingOverride(parameter, value === null ? undefined : value);
+				const overrides = session.sessionManager.getSamplingOverrides();
+				return success(id, "set_sampling_override", {
+					...(session.agent.temperature !== undefined ? { temperature: session.agent.temperature } : {}),
+					...(session.agent.topP !== undefined ? { topP: session.agent.topP } : {}),
+					...(session.agent.topK !== undefined ? { topK: session.agent.topK } : {}),
+					overrides: {
+						...(overrides?.temperature !== undefined ? { temperature: overrides.temperature } : {}),
+						...(overrides?.topP !== undefined ? { topP: overrides.topP } : {}),
+						...(overrides?.topK !== undefined ? { topK: overrides.topK } : {}),
+					},
+				});
+			}
+
+			case "get_session_oauth_accounts": {
+				try {
+					const list = await session.listCurrentProviderOAuthAccounts();
+					if (!list) return success(id, "get_session_oauth_accounts", null);
+					const providerName =
+						getOAuthProviders().find(candidate => candidate.id === list.provider)?.name ?? list.provider;
+					const sticky = session.modelRegistry.authStorage.sessions.sticky?.(list.provider, session.sessionId);
+					const accounts = toSessionPinAccounts(list.accounts).map(account => ({
+						credentialId: account.credentialId,
+						label: account.label,
+						active: account.active,
+						...(account.email ? { email: account.email } : {}),
+						...(account.accountId ? { accountId: account.accountId } : {}),
+					}));
+					return success(id, "get_session_oauth_accounts", {
+						provider: list.provider,
+						providerName,
+						pinned: sticky?.explicit === true,
+						accounts,
+					});
+				} catch (err: unknown) {
+					return error(id, "get_session_oauth_accounts", err instanceof Error ? err.message : String(err));
+				}
+			}
+
+			case "set_session_oauth_account": {
+				if (session.isStreaming) {
+					return error(id, "set_session_oauth_account", "Cannot change account pin while streaming.");
+				}
+				if (command.credentialId === null) {
+					const changed = session.unpinCurrentProviderOAuthAccount();
+					return success(id, "set_session_oauth_account", { pinned: false, changed });
+				}
+				if (typeof command.credentialId !== "number" || !Number.isSafeInteger(command.credentialId)) {
+					return error(id, "set_session_oauth_account", "credentialId must be an integer or null.");
+				}
+				const changed = session.pinCurrentProviderOAuthAccount(command.credentialId);
+				return success(id, "set_session_oauth_account", { pinned: changed, changed });
 			}
 
 			case "goal": {
@@ -5282,7 +5373,7 @@ export async function runRpcMode(session: AgentSession, options: RpcModeOptions 
 
 			case "get_usage": {
 				try {
-					const result = await buildRpcUsageResult(session);
+					const result = await buildRpcUsageResult(session, command.force === true);
 					return success(id, "get_usage", result);
 				} catch (err: unknown) {
 					return error(id, "get_usage", err instanceof Error ? err.message : String(err));
@@ -5335,6 +5426,15 @@ export async function runRpcMode(session: AgentSession, options: RpcModeOptions 
 							registry: session.modelRegistry,
 							scopedModels: () => session.scopedModels.map(entry => entry.model),
 						},
+						secrets: {
+							isEnabled: () => isSecretsPasteEnabled(cfgSecretsEnabled.get(session.settings)),
+							listPersisted: async () => (await session.userSecretStore).listMeta(),
+							listSessionEphemeral: () =>
+								session.obfuscator
+									?.getNamedSecrets()
+									.flatMap(entry => (entry.ephemeral && entry.n !== undefined ? [{ id: entry.id, n: entry.n }] : [])) ??
+								[],
+						},
 					});
 				}
 				const token = command.token;
@@ -5358,6 +5458,105 @@ export async function runRpcMode(session: AgentSession, options: RpcModeOptions 
 							group: item.category,
 						})) ?? [],
 				});
+			}
+			case "get_atom_refs": {
+				const secrets = (session.obfuscator?.getNamedSecrets() ?? []).map(entry => ({
+					id: entry.id,
+					ephemeral: entry.ephemeral,
+					n: entry.n,
+				}));
+				const refs = collectWireReferences(session.messages, session.modelMentions, secrets);
+				return success(id, "get_atom_refs", { refs });
+			}
+			case "get_secrets": {
+				const mode = cfgSecretsEnabled.get(session.settings);
+				const enabled = isSecretsPasteEnabled(mode);
+				const named = session.obfuscator?.getNamedSecrets() ?? [];
+				const activeIds = new Set(named.map(entry => entry.id));
+				const ephemeral = named.flatMap(entry =>
+					entry.ephemeral && entry.n !== undefined ? [{ id: entry.id, n: entry.n }] : [],
+				);
+				try {
+					const store = await session.userSecretStore;
+					const saved = store.listMeta().map(meta => ({
+						...meta,
+						active: activeIds.has(meta.id),
+					}));
+					return success(id, "get_secrets", {
+						mode,
+						enabled,
+						encrypted: store.encrypted,
+						saved,
+						ephemeral,
+					});
+				} catch (err: unknown) {
+					return error(id, "get_secrets", err instanceof Error ? err.message : String(err));
+				}
+			}
+			case "save_secret": {
+				const mode = cfgSecretsEnabled.get(session.settings);
+				if (!isSecretsPasteEnabled(mode)) {
+					return error(id, "save_secret", "Secret protection is disabled. Change secrets.enabled to save a secret.");
+				}
+				const value = command.value;
+				if (!value) return error(id, "save_secret", "A secret value cannot be empty.");
+				const ephemeral = command.ephemeral === true;
+				try {
+					const activeIds = new Set((session.obfuscator?.getNamedSecrets() ?? []).map(entry => entry.id));
+					let secretId: string;
+					if (ephemeral && !command.name?.trim()) {
+						secretId = generateEphemeralSecretId(activeIds);
+					} else {
+						const rawName = command.name?.trim() ?? "";
+						const normalized = normalizeSecretId(rawName);
+						if (!normalized || isUnsafeSecretName(rawName, "")) {
+							return error(id, "save_secret", "Invalid or unsafe secret name.");
+						}
+						if (normalized === normalizeSecretId(value) || isUnsafeSecretName(rawName, value)) {
+							return error(id, "save_secret", "The secret name resembles a secret value. Choose a different name.");
+						}
+						secretId = normalized;
+					}
+					let encrypted = false;
+					if (!ephemeral) {
+						const store = await session.userSecretStore;
+						if (store.has(secretId) && !command.overwrite && store.get(secretId) !== value) {
+							return error(id, "save_secret", `A secret named "${secretId}" already exists.`);
+						}
+						store.set(secretId, value);
+						encrypted = store.encrypted;
+					}
+					const registered = await session.registerNamedSecret(secretId, value, { ephemeral });
+					mentionEngine?.invalidateSecrets();
+					return success(id, "save_secret", {
+						id: registered.id,
+						ephemeral,
+						...(registered.n !== undefined ? { n: registered.n } : {}),
+						encrypted,
+						ref: `@s:${registered.id}`,
+					});
+				} catch (err: unknown) {
+					return error(id, "save_secret", err instanceof Error ? err.message : String(err));
+				}
+			}
+			case "delete_secret": {
+				const rawName = command.name.trim();
+				const secretId = normalizeSecretId(rawName);
+				if (!secretId || isUnsafeSecretName(rawName, "")) {
+					return error(id, "delete_secret", "Invalid or unsafe secret name.");
+				}
+				try {
+					const store = await session.userSecretStore;
+					const deletedPersisted = store.delete(secretId);
+					const deletedSession = session.obfuscator?.removeNamedSecret(secretId) ?? false;
+					mentionEngine?.invalidateSecrets();
+					return success(id, "delete_secret", {
+						deleted: deletedPersisted || deletedSession,
+						id: secretId,
+					});
+				} catch (err: unknown) {
+					return error(id, "delete_secret", err instanceof Error ? err.message : String(err));
+				}
 			}
 			case "get_settings_schema": {
 				const result = buildRpcSettingsSchema(session.settings);

@@ -136,6 +136,9 @@ export type RpcCommand =
 	| { id?: string; type: "ensure_local_directory" }
 	| { id?: string; type: "set_fast_mode"; enabled: boolean; ultrafast?: boolean }
 	| { id?: string; type: "set_slow_mode"; enabled: boolean }
+	| { id?: string; type: "set_sampling_override"; parameter: "temperature" | "topP" | "topK"; value: number | null }
+	| { id?: string; type: "get_session_oauth_accounts" }
+	| { id?: string; type: "set_session_oauth_account"; credentialId: number | null }
 	| {
 			id?: string;
 			type: "goal";
@@ -371,12 +374,16 @@ export type RpcCommand =
 	| { id?: string; type: "logout"; providerId: string; credentialId: number; action?: "sign-out-local" | "disconnect" }
 
 	// Usage
-	| { id?: string; type: "get_usage" }
+	| { id?: string; type: "get_usage"; force?: boolean }
 
 	// Settings
 	| { id?: string; type: "get_settings_schema" }
 	| { id?: string; type: "review_foreign_config"; choices?: Record<string, "copy" | "symlink" | "skip"> }
 	| { id?: string; type: "get_mention_candidates"; token: string }
+	| { id?: string; type: "get_atom_refs" }
+	| { id?: string; type: "get_secrets" }
+	| { id?: string; type: "save_secret"; name?: string; value: string; ephemeral?: boolean; overwrite?: boolean }
+	| { id?: string; type: "delete_secret"; name: string }
 	| { id?: string; type: "get_workspace_presets"; cwd: string }
 	| { id?: string; type: "get_gitlab_diff_slice"; url: string }
 	| { id?: string; type: "get_settings"; paths?: string[] }
@@ -800,6 +807,8 @@ export interface RpcSessionState {
 	slowModeScope?: "session" | "global";
 	/** Usage-limit stage of the active model's account; absent outside wrap-up and low priority. */
 	usageLimit?: UsageLimitState;
+	/** Effective sampling values and session-scoped overrides (`/sampling`). */
+	sampling?: RpcSamplingState;
 	tokensPerSecond: number | null;
 	messageCount: number;
 	queuedMessageCount: number;
@@ -1708,6 +1717,12 @@ export interface RpcMcpServerInfo {
 	 * a queryable per-server error store.
 	 */
 	lastError?: string;
+	/** Configured `process.platform` restriction when present in the server config. */
+	platforms?: string[];
+	/** True when discovery skipped this server because its `platforms` list omits the host OS. */
+	platformSkipped?: boolean;
+	/** Human-readable reason when skipped by platform filter. */
+	platformReason?: string;
 	/**
 	 * OAuth credential state derived from the config and stored credentials:
 	 * "none" (no OAuth configured), "authorized" (usable credential or static
@@ -1806,6 +1821,8 @@ export interface RpcMcpServerInput {
 	headers?: Record<string, string>;
 	/** MCP request timeout in milliseconds (maps to the config's `timeout`). */
 	timeoutMs?: number;
+	/** Optional `process.platform` values the server runs on (`darwin`, `linux`, `win32`). */
+	platforms?: string[];
 }
 
 /** Result of `mcp_add`: the refreshed live view of the just-added server. */
@@ -2432,7 +2449,96 @@ export interface RpcForceToolState {
 // ============================================================================
 
 // Success responses with data
+export interface RpcAtomRefInfo {
+	kind: "IMG" | "VID" | "ATT" | "MDL" | "SEC";
+	n: number;
+	label: string;
+	detail?: string;
+	sourcePath?: string;
+	selector?: string;
+	secretId?: string;
+	ephemeral?: boolean;
+	dims?: { w: number; h: number };
+}
+
+export interface RpcAtomRefsResult {
+	refs: Record<string, RpcAtomRefInfo>;
+}
+
+export interface RpcStoredSecretMeta {
+	id: string;
+	createdAt: number;
+	updatedAt: number;
+	active?: boolean;
+}
+
+export interface RpcSessionEphemeralSecret {
+	id: string;
+	n: number;
+}
+
+export interface RpcSecretsResult {
+	mode: "auto" | "on" | "off";
+	enabled: boolean;
+	encrypted: boolean;
+	saved: RpcStoredSecretMeta[];
+	ephemeral: RpcSessionEphemeralSecret[];
+}
+
+export interface RpcSaveSecretResult {
+	id: string;
+	ephemeral: boolean;
+	n?: number;
+	encrypted: boolean;
+	ref: string;
+}
+
+export interface RpcSamplingState {
+	temperature?: number;
+	topP?: number;
+	topK?: number;
+	overrides: {
+		temperature?: number;
+		topP?: number;
+		topK?: number;
+	};
+}
+
+export interface RpcSessionOAuthAccount {
+	credentialId: number;
+	label: string;
+	active: boolean;
+	email?: string;
+	accountId?: string;
+}
+
+export interface RpcSessionOAuthAccountsResult {
+	provider: string;
+	providerName: string;
+	pinned: boolean;
+	accounts: RpcSessionOAuthAccount[];
+}
+
 export type RpcResponse =
+	| { id?: string; type: "response"; command: "set_sampling_override"; success: true; data: RpcSamplingState }
+	| {
+			id?: string;
+			type: "response";
+			command: "get_session_oauth_accounts";
+			success: true;
+			data: RpcSessionOAuthAccountsResult | null;
+	  }
+	| {
+			id?: string;
+			type: "response";
+			command: "set_session_oauth_account";
+			success: true;
+			data: { pinned: boolean; changed: boolean };
+	  }
+	| { id?: string; type: "response"; command: "get_atom_refs"; success: true; data: RpcAtomRefsResult }
+	| { id?: string; type: "response"; command: "get_secrets"; success: true; data: RpcSecretsResult }
+	| { id?: string; type: "response"; command: "save_secret"; success: true; data: RpcSaveSecretResult }
+	| { id?: string; type: "response"; command: "delete_secret"; success: true; data: { deleted: boolean; id: string } }
 	| { id?: string; type: "response"; command: "get_gitlab_diff_slice"; success: true; data: { text: string } }
 	| { id?: string; type: "response"; command: "get_workspace_presets"; success: true; data: { names: string[] } }
 	| {

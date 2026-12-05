@@ -176,9 +176,15 @@ export async function buildRpcMcpServersResult(session: AgentSession): Promise<R
 	const disabledNames = new Set(userConfig.disabledServers ?? []);
 
 	const names = new Set<string>([...configured.keys(), ...disabledNames]);
+	const drops = manager?.getBuiltinDrops();
 	if (manager) {
 		for (const name of manager.getAllServerNames()) {
 			names.add(name);
+		}
+	}
+	if (drops) {
+		for (const [name, drop] of drops) {
+			if (drop.kind === "platform") names.add(name);
 		}
 	}
 
@@ -205,6 +211,15 @@ export async function buildRpcMcpServersResult(session: AgentSession): Promise<R
 					: config.auth?.type === "oauth" || config.oauth
 						? "required"
 						: "none";
+		const platforms =
+			Array.isArray(config?.platforms) && config.platforms.length > 0 ? [...config.platforms] : undefined;
+		const drop = drops?.get(name);
+		const platformDrop = drop?.kind === "platform" ? drop : undefined;
+		const platformMismatch = platforms !== undefined && !platforms.includes(process.platform);
+		const platformSkipped = platformDrop !== undefined || platformMismatch;
+		const platformReason =
+			platformDrop?.reason ??
+			(platformMismatch ? `configured for ${platforms.join(", ")}, not ${process.platform}` : undefined);
 		servers.push({
 			name,
 			transport: config?.type ?? (config ? "stdio" : "unknown"),
@@ -215,6 +230,9 @@ export async function buildRpcMcpServersResult(session: AgentSession): Promise<R
 			...(scope !== undefined ? { scope } : {}),
 			...(config && "command" in config && config.command ? { command: config.command } : {}),
 			...(config && "url" in config && config.url ? { url: config.url } : {}),
+			...(platforms ? { platforms } : {}),
+			...(platformSkipped ? { platformSkipped: true } : {}),
+			...(platformReason ? { platformReason } : {}),
 			authState,
 		});
 	}

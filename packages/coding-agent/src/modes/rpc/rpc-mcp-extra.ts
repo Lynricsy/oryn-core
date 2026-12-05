@@ -78,6 +78,11 @@ function raceAbortSignal<T>(promise: Promise<T>, signal: AbortSignal, createErro
 /** Map the wire config form onto the on-disk MCPServerConfig shape. */
 export function rpcMcpInputToServerConfig(input: RpcMcpServerInput): MCPServerConfig {
 	const timeout = input.timeoutMs !== undefined ? { timeout: input.timeoutMs } : {};
+	const normalizedPlatforms = Array.isArray(input.platforms)
+		? input.platforms.map(item => item.trim()).filter(item => item.length > 0)
+		: [];
+	const platforms =
+		normalizedPlatforms.length > 0 ? { platforms: normalizedPlatforms as NodeJS.Platform[] } : {};
 	switch (input.transport) {
 		case "stdio":
 			return {
@@ -86,6 +91,7 @@ export function rpcMcpInputToServerConfig(input: RpcMcpServerInput): MCPServerCo
 				...(input.args ? { args: input.args } : {}),
 				...(input.env ? { env: input.env } : {}),
 				...timeout,
+				...platforms,
 			};
 		case "http":
 			return {
@@ -93,6 +99,7 @@ export function rpcMcpInputToServerConfig(input: RpcMcpServerInput): MCPServerCo
 				url: input.url ?? "",
 				...(input.headers ? { headers: input.headers } : {}),
 				...timeout,
+				...platforms,
 			};
 		case "sse":
 			return {
@@ -100,6 +107,7 @@ export function rpcMcpInputToServerConfig(input: RpcMcpServerInput): MCPServerCo
 				url: input.url ?? "",
 				...(input.headers ? { headers: input.headers } : {}),
 				...timeout,
+				...platforms,
 			};
 		default:
 			// Wire frames are cast, not shape-validated — a transport outside the
