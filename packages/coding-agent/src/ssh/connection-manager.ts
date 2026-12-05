@@ -218,17 +218,19 @@ function buildCommonArgs(host: SSHConnectionTarget, owner: ControlPathOwner, opt
 }
 
 /**
- * `ssh` arguments for an interactive login the user can watch and type into
- * (the agent's terminal sessions), running `remoteCommand` on a forced TTY.
- * It shares the ControlMaster socket the `ssh://` helpers use, so a password
- * typed there once serves both, but drops `BatchMode` and the host-key
- * override so password, passphrase, and new-host questions reach the user.
+ * `ssh` arguments for an interactive login the user can watch (and type into if
+ * needed) in the agent's terminal sessions, running `remoteCommand` on a forced
+ * TTY. Shares the ControlMaster socket the `ssh://` helpers use so an
+ * authenticated session serves both, accepts new host keys automatically
+ * (`StrictHostKeyChecking=accept-new`) while still rejecting changed keys, and
+ * drops `BatchMode` so password/passphrase auth works interactively or via the
+ * agent's `terminal` tool.
  */
 export async function buildInteractiveSshArgs(host: SSHConnectionTarget, remoteCommand: string): Promise<string[]> {
 	ensureSshBinary();
 	const target = buildSshTarget(host.username, host.host);
 	await validateKeyPermissions(host.keyPath);
-	const args = ["-tt"];
+	const args = ["-tt", "-o", "StrictHostKeyChecking=accept-new"];
 	const owner = await resolveControlPathOwner(host);
 	if (owner !== "none") {
 		if (owner === "omp") ensureSshControlDir();
@@ -822,7 +824,15 @@ export async function ensureConnection(host: SSHConnectionTarget, signal?: Abort
 		const start = await runSshSync(["-M", "-N", "-f", ...commonArgs, target], SSH_HELPER_TIMEOUT_MS, signal);
 		if (start.exitCode !== 0) {
 			const detail = start.stderr ? `: ${start.stderr}` : "";
-			throw new Error(`Failed to start SSH master for ${target}${detail}`);
+			const formattedHost = host.host.includes(":") && !host.host.startsWith("[") ? `[${host.host}]` : host.host;
+			const openDest =
+				host.name && host.name !== host.host && host.name !== target
+					? host.name
+					: `${host.username ? `${host.username}@` : ""}${formattedHost}${host.port ? `:${host.port}` : ""}`;
+			const authHint = /permission denied|authentication|publickey|password/i.test(start.stderr)
+				? ` (if this host uses password authentication and the terminal tool is available, open a session first with terminal({ action: "open", host: ${JSON.stringify(openDest)}, password }) to establish the shared ControlMaster connection)`
+				: "";
+			throw new Error(`Failed to start SSH master for ${target}${detail}${authHint}`);
 		}
 
 		activeHosts.set(key, host);

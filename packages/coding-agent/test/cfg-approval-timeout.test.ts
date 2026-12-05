@@ -63,9 +63,12 @@ describe("cfg:// approval prompt wiring", () => {
 		askTimeout: number | undefined,
 		mcpManager?: MCPManager,
 	): Promise<Array<number | undefined>> {
-		testSession = await createTestSession(
-			askTimeout === undefined ? {} : { settingsOverrides: { "ask.timeout": askTimeout } },
-		);
+		testSession = await createTestSession({
+			settingsOverrides: {
+				"tools.approvalMode": "always-ask",
+				...(askTimeout === undefined ? {} : { "ask.timeout": askTimeout }),
+			},
+		});
 		disableStartupChrome(testSession.session.settings);
 		mode = new InteractiveMode(
 			testSession.session,

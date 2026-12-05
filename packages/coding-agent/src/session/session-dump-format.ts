@@ -208,9 +208,29 @@ function appendAssistantContent(lines: string[], content: AssistantMessage["cont
 				}
 				const args: Record<string, unknown> = {};
 				let hasArgs = false;
+				const isTerminalSecretSend =
+					c.name === "terminal" &&
+					rawArgs.action === "send" &&
+					(rawArgs.secret === true || typeof rawArgs.password === "string");
 				for (const key in rawArgs) {
 					if (key === INTENT_FIELD) continue;
-					args[key] = rawArgs[key];
+					if (
+						c.name === "terminal" &&
+						key === "password" &&
+						typeof rawArgs[key] === "string" &&
+						rawArgs[key] !== ""
+					) {
+						args[key] = "••••••";
+					} else if (
+						isTerminalSecretSend &&
+						key === "text" &&
+						typeof rawArgs[key] === "string" &&
+						rawArgs[key] !== ""
+					) {
+						args[key] = "••••••";
+					} else {
+						args[key] = rawArgs[key];
+					}
 					hasArgs = true;
 				}
 				if (hasArgs) {

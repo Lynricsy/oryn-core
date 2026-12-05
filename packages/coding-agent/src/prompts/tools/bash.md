@@ -1,5 +1,5 @@
 Persistent bash 5.3.
-Each call starts in the session cwd with `set -e` off{% if hasPty %}; `pty` = interactive{% endif %}.
+Each call starts in the session cwd with `set -e` off{% if hasPty %}; `pty` = interactive (prefer the `terminal` tool when available for SSH, `sudo`, or any interactive prompt/password workflow so you can automate input without blocking){% endif %}.
 Internal URIs work as paths for builtins/coreutils, redirects, globs.
 In-process builtins, ahead of PATH: {{ builtins | join(", ") }}.
 {% if asyncEnabled %}

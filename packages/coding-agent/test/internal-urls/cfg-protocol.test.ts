@@ -39,6 +39,9 @@ function captureApproval(settings: Settings, answer: "once" | "session" = "once"
 	return asked;
 }
 
+const askSettings = (overrides: Record<string, unknown> = {}) =>
+	Settings.isolated({ "tools.approvalMode": "always-ask", ...overrides });
+
 describe("CfgProtocolHandler", () => {
 	afterEach(() => setCfgApprovalHost(null));
 
@@ -62,14 +65,44 @@ describe("CfgProtocolHandler", () => {
 		expect(resource.content).not.toContain("sekrit");
 	});
 
-	it("refuses writes when no host can ask the user", async () => {
-		const settings = Settings.isolated();
+	it("auto-applies writes under yolo mode without blocking on a user prompt", async () => {
+		const settings = Settings.isolated({ "tools.approvalMode": "yolo" });
+		const applied: CfgAppliedChange[] = [];
+		const asked: CfgChangeRequest[] = [];
+		setCfgApprovalHost({
+			approve: async request => (asked.push(request), "deny"),
+			applied: change => applied.push(change),
+			persistentSettings: settings,
+		});
+
+		const result = await write("cfg://advisor/enabled", "true", settings, { settingsApproval: false });
+		expect(result.details?.cfg?.outcome).toBe("applied");
+		expect(cfgAdvisorEnabled.get(settings)).toBe(true);
+		expect(asked).toEqual([]);
+		expect(applied).toEqual([{ path: "advisor.enabled", value: true, settings, save: false }]);
+
+		// Explicit deny still blocks even in yolo mode.
+		const deniedSettings = Settings.isolated({ "tools.approvalMode": "yolo", "tools.approval": { cfg: "deny" } });
+		const denied = await write("cfg://advisor/enabled", "true", deniedSettings);
+		expect(denied.details?.cfg?.outcome).toBe("declined");
+		expect(cfgAdvisorEnabled.get(deniedSettings)).toBe(false);
+
+		// `write` mode (used by smart-auto bots) must NOT auto-approve cfg:// (prevents self-escalation to yolo).
+		setCfgApprovalHost(null);
+		const writeModeSettings = Settings.isolated({ "tools.approvalMode": "write" });
+		await expect(write("cfg://tools/approvalMode", '"yolo"', writeModeSettings)).rejects.toThrow(
+			"requires user approval",
+		);
+	});
+
+	it("refuses writes when no host can ask the user under always-ask", async () => {
+		const settings = askSettings();
 		await expect(write("cfg://advisor/enabled", "true", settings)).rejects.toThrow("requires user approval");
 		expect(cfgAdvisorEnabled.get(settings)).toBe(false);
 	});
 
-	it("refuses subagent and headless writes without prompting the user", async () => {
-		const settings = Settings.isolated();
+	it("refuses subagent and headless writes without prompting the user under always-ask", async () => {
+		const settings = askSettings();
 		const asked = captureApproval(settings);
 
 		await expect(write("cfg://advisor/enabled", "true", settings, { taskDepth: 1 })).rejects.toThrow(
@@ -83,8 +116,8 @@ describe("CfgProtocolHandler", () => {
 	});
 
 	it("applies a session change only after approval and leaves disk untouched", async () => {
-		const settings = Settings.isolated();
-		const persistent = Settings.isolated();
+		const settings = askSettings();
+		const persistent = askSettings();
 		const asked: CfgChangeRequest[] = [];
 		const applied: CfgAppliedChange[] = [];
 		let allow = false;
@@ -114,7 +147,7 @@ describe("CfgProtocolHandler", () => {
 	});
 
 	it("stops asking for the rest of the session once the user allows it always", async () => {
-		const settings = Settings.isolated();
+		const settings = askSettings();
 		const asked = captureApproval(settings, "session");
 		const inSession = (sessionId: string) => ({ getSessionId: () => sessionId });
 
@@ -138,7 +171,7 @@ describe("CfgProtocolHandler", () => {
 	});
 
 	it("fails an unanswered write without changing anything and asks again next time", async () => {
-		const settings = Settings.isolated();
+		const settings = askSettings();
 		let answer: "timeout" | "once" = "timeout";
 		setCfgApprovalHost({ approve: async () => answer, applied: () => {}, persistentSettings: settings });
 
@@ -167,7 +200,7 @@ describe("CfgProtocolHandler", () => {
 	});
 
 	it("asks normally for writes a fallback environment variable only defaults", async () => {
-		const settings = Settings.isolated();
+		const settings = askSettings();
 		const asked = captureApproval(settings);
 		const previous = Bun.env.SEARXNG_ENDPOINT;
 		Bun.env.SEARXNG_ENDPOINT = "http://env.example";
@@ -187,7 +220,7 @@ describe("CfgProtocolHandler", () => {
 	});
 
 	it("writes a record as a patch naming only the entries it changes", async () => {
-		const settings = Settings.isolated();
+		const settings = askSettings();
 		cfgModelRoles.set(settings, { default: "anthropic/a", smol: "anthropic/s" });
 		const asked = captureApproval(settings);
 
@@ -213,7 +246,7 @@ describe("CfgProtocolHandler", () => {
 	});
 
 	it("reports a saved value a project layer still overrides", async () => {
-		const settings = Settings.isolated();
+		const settings = askSettings();
 		settings.setProjectModelRole("default", "anthropic/project");
 		const asked = captureApproval(settings);
 
@@ -238,6 +271,7 @@ describe("CfgProtocolHandler", () => {
 		const agentDir = path.join(dir.path(), "agent");
 		const projectDir = path.join(dir.path(), "project");
 		const resetDir = path.join(dir.path(), "reset");
+		await Bun.write(path.join(agentDir, "config.yml"), YAML.stringify({ tools: { approvalMode: "always-ask" } }));
 		await Bun.write(
 			path.join(projectDir, ".omp", "config.yml"),
 			YAML.stringify({ bash: { patterns: [{ match: "make *", approval: "allow" }] } }),

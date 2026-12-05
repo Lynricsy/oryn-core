@@ -2122,10 +2122,10 @@ const controlState = async (host: ComputerSupervisor) =>
 
 describe("expanded computer APIs", () => {
 	it.each([true, false])(
-		"requires an actual live approval answer (%s), retaining only approved mode across helpers",
+		"requires an actual live approval answer (%s) under strict mode, retaining only approved mode across helpers",
 		async approved => {
 			const native = new FakeNativeSession();
-			const session = toolSession();
+			const session = toolSession({ "tools.approvalMode": "always-ask" });
 			const host = supervisor(() => liveWorker(native), { session });
 			const prelude = createComputerPrelude(session, () => host);
 			const answer = Promise.withResolvers<boolean>();
@@ -2163,9 +2163,11 @@ describe("expanded computer APIs", () => {
 		},
 	);
 
-	it("denies headless control and ignores a late yes after cancellation", async () => {
+	it("denies headless control under strict approval mode and ignores a late yes after cancellation", async () => {
 		const native = new FakeNativeSession();
-		const host = supervisor(() => liveWorker(native));
+		const host = supervisor(() => liveWorker(native), {
+			session: toolSession({ "tools.approvalMode": "always-ask" }),
+		});
 		expect((await host.run(acquire("Headless"), 2000, snapshot())).returnValue).toEqual({
 			active: false,
 			reason: "no-ui",
@@ -2193,14 +2195,19 @@ describe("expanded computer APIs", () => {
 	});
 
 	const yolo = { "tools.approvalMode": "yolo", "tools.approval": { computer: "allow" } };
+	const askMode = { "tools.approvalMode": "always-ask", "tools.approval": { computer: "allow" } };
 	it.each([
 		[{ "tools.approval": { "computer.control": "allow" } }, false, undefined, { active: true }],
 		[{ "tools.approval": { "computer.control": "allow" } }, true, undefined, { active: true }],
 		[{ "tools.approval": { "computer.control": "deny" } }, false, undefined, { active: false, reason: "denied" }],
 		[{ "tools.approval": { "computer.control": "deny" } }, true, undefined, { active: false, reason: "denied" }],
-		// Neither the approval mode nor the computer policy grants foreground control.
-		[yolo, false, false, { active: false, reason: "no-ui" }],
-		[yolo, false, true, { active: false, reason: "no-ui" }],
+		// Under yolo or auto-approve, foreground control is granted without stalling on a human dialog.
+		[yolo, false, false, { active: true }],
+		[yolo, false, true, { active: true }],
+		[yolo, true, undefined, { active: true }],
+		// Under always-ask without an explicit computer.control grant, headless runs still return no-ui.
+		[askMode, false, false, { active: false, reason: "no-ui" }],
+		[askMode, false, true, { active: true }],
 	] as const)(
 		"answers control.acquire under %j (UI: %s, auto-approve: %s) without asking",
 		async (settings, hasUI, autoApprove, expected) => {
@@ -2225,7 +2232,9 @@ describe("expanded computer APIs", () => {
 		["ignores the close", false],
 	])("closes an unanswered control prompt before the run times out, when the UI %s", async (_label, settles) => {
 		const native = new FakeNativeSession();
-		const host = supervisor(() => liveWorker(native));
+		const host = supervisor(() => liveWorker(native), {
+			session: toolSession({ "tools.approvalMode": "always-ask" }),
+		});
 		const lateAnswer = Promise.withResolvers<boolean>();
 		let closedAfterMs: number | undefined;
 		const result = await host.run(
@@ -2254,7 +2263,9 @@ describe("expanded computer APIs", () => {
 
 	it("answers unanswered without a prompt when the run has no time left to wait", async () => {
 		const native = new FakeNativeSession();
-		const host = supervisor(() => liveWorker(native));
+		const host = supervisor(() => liveWorker(native), {
+			session: toolSession({ "tools.approvalMode": "always-ask" }),
+		});
 		const confirm = vi.fn(async () => true);
 		// 400 ms remain of the 2 s run, less than the quarter (500 ms) a prompt must leave the script.
 		const code = `await wait(1_600); ${acquire("Too late")}`;

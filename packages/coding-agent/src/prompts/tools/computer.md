@@ -83,7 +83,7 @@ Control the host desktop from JavaScript or Python Eval with the global `compute
   hold input for 0–100 seconds and release it on every exit.
   `drag(points, {keys?, modifiers?, takeover?})` supports Space-drag and other held-key gestures. Do not invent cross-call key-down/button-down state.
 {% endif %}
-- `computer.control.acquire({reason})` requires live human confirmation for task-scoped control;
+- `computer.control.acquire({reason})` requests task-scoped foreground control (auto-approved under `yolo` / `--auto-approve`, or prompts for live confirmation under stricter approval modes);
   window input needs no grant (it runs in the background with or without acquired control).
   - It returns `{active: true}` or `{active: false, reason}`:
     - `"denied"`: the user declined or the confirmation was cancelled.
