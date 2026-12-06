@@ -259,11 +259,11 @@ Oryn Core only. Commands that carry the same `orynKey` run once per Core process
 
 Oryn Core only; the frame is not part of the generated wire schema. Message frames and session file entries reach the host through two channels; this frame tells the host which entry took over an in-flight message, so the host hands over by id instead of matching `(role, timestamp)`.
 
-1. Sent exactly once for every message that had a `message_end` frame written and was persisted as an entry of the main session file (`message` or `custom_message`). `messageId` is the one on that message's `message_*` frames; `entryId` is the entry's `id`.
-2. Sent after the entry is persisted, and no later than just before the next session event frame; with no further event, on the next event-loop tick. It therefore always precedes the run's `agent_end` frame.
-3. Messages that are not persisted (refused turns, empty error turns, one-run context injections) get no commit frame. A message still without a commit frame after `agent_end` will not be persisted.
+1. Sent exactly once for every message that had a `message_end` frame written and was recorded as an entry of the main session (`message` or `custom_message`). `messageId` is the one on that message's `message_*` frames; `entryId` is the entry's `id`.
+2. Sent once the session manager has recorded the entry (its id is assigned), and no later than just before the next session event frame; with no further event, on the next event-loop tick. It therefore always precedes the run's `agent_end` frame. Recording is not the file write: a new session's file is created only at its first durable output, and a failed write or a rolled-back atomic batch never reaches the file. The frame may thus precede the entry on disk by a while, or name an entry that never lands.
+3. Messages that are not recorded (refused turns, empty error turns, one-run context injections) get no commit frame. A message still without a commit frame after `agent_end` will not be recorded.
 4. Not affected by `set_event_filter`; a message whose `message_end` frame was filtered out gets no commit frame.
-5. Receiver rule: in-flight message M is covered ⇔ `commit{M, E}` has arrived and entry E has been ingested. The commit frame and the entry may arrive in either order and both must be handled; only entries of the main session file count.
+5. Receiver rule: in-flight message M is covered ⇔ `commit{M, E}` has arrived and entry E has been ingested from the session file. The commit frame alone never covers M. The commit frame and the entry may arrive in either order and both must be handled; only entries of the main session file count. An entry that never lands leaves M in flight until the next `message_start` or reset.
 
 ### Thinking
 
