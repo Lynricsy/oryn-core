@@ -264,6 +264,7 @@ import { startRpcTan } from "./rpc-tan";
 import { type HostedComponentFactory, showHostedComponent } from "./rpc-custom-ui";
 import { OrynCommandDedupe } from "./oryn-command-dedupe";
 import { OrynComposerPredictor } from "./oryn-composer-prediction";
+import { OrynEntryCommit } from "./oryn-entry-commit";
 import { OrynIdleMaintenance } from "./oryn-idle-maintenance";
 import { persistRpcLeaf } from "./oryn-leaf";
 import { handleOrynMarkSessionStart, handleOrynSelectModel } from "./oryn-model-source";
@@ -2286,7 +2287,8 @@ export async function runRpcMode(session: AgentSession, options: RpcModeOptions 
 		costCapRefusal: () => session.costCapRefusal,
 		settledWithoutRun: () => void settleWatcher.check(),
 	});
-	const sessionEvents = new RpcSessionEventForwarder(output);
+	const orynEntryCommit = new OrynEntryCommit(session, output);
+	const sessionEvents = new RpcSessionEventForwarder(frame => orynEntryCommit.forward(frame));
 	const orynShellPseudo = new OrynShellPseudoProjector();
 
 	const pendingExtensionRequests = new RpcPendingExtensionRequests();
@@ -2864,6 +2866,8 @@ export async function runRpcMode(session: AgentSession, options: RpcModeOptions 
 
 		// Output all agent events as JSON; prompt results follow the frame that settled them.
 		session.subscribe(event => {
+			// Oryn：先补报已落盘的在途消息（oryn-entry-commit.ts）
+			orynEntryCommit.before(event);
 			// Forward through the single filter/stamping path (agent_end messages get
 			// their persisted entry ids), then observe for prompt completion and settling.
 			// Oryn：bash 运行帧补上 details.orynPseudo（oryn-shell-pseudo.ts）

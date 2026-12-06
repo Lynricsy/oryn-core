@@ -253,6 +253,18 @@ Oryn Core only, `--mode rpc-ui` only. Upstream enables idle maintenance (idle re
 
 Oryn Core only. Commands that carry the same `orynKey` run once per Core process: a repeat that arrives while the first is still running waits for it, and a repeat after it finished gets the stored result; either way the repeat is answered with the same response as the first, with `id` replaced by the repeat's own `id`. Oryn sets the key so that a browser resending an unanswered command after the Oryn control plane restarted does not run it twice. A key that is not a string, is empty or is longer than 128 characters is ignored (the command runs normally and nothing is recorded). A command whose handler throws is not recorded, so a repeat runs it again. The process keeps the 512 most recently inserted keys; nothing survives a Core restart, so a command resent after Core itself restarted runs again.
 
+### Oryn: entry commit frames
+
+- `{ type: "oryn_entry_committed", messageId: string, entryId: string }` (frame, stdout)
+
+Oryn Core only; the frame is not part of the generated wire schema. Message frames and session file entries reach the host through two channels; this frame tells the host which entry took over an in-flight message, so the host hands over by id instead of matching `(role, timestamp)`.
+
+1. Sent exactly once for every message that had a `message_end` frame written and was persisted as an entry of the main session file (`message` or `custom_message`). `messageId` is the one on that message's `message_*` frames; `entryId` is the entry's `id`.
+2. Sent after the entry is persisted, and no later than just before the next session event frame; with no further event, on the next event-loop tick. It therefore always precedes the run's `agent_end` frame.
+3. Messages that are not persisted (refused turns, empty error turns, one-run context injections) get no commit frame. A message still without a commit frame after `agent_end` will not be persisted.
+4. Not affected by `set_event_filter`; a message whose `message_end` frame was filtered out gets no commit frame.
+5. Receiver rule: in-flight message M is covered ⇔ `commit{M, E}` has arrived and entry E has been ingested. The commit frame and the entry may arrive in either order and both must be handled; only entries of the main session file count.
+
 ### Thinking
 
 - `{ id?, type: "set_thinking_level", level: ConfiguredThinkingLevel }`

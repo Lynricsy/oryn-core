@@ -83,6 +83,7 @@ import type { OrynToolExecRpcCommand, OrynToolExecRpcResponse } from "./oryn-too
 export type { OrynComposerPredictionFrame } from "./oryn-composer-prediction";
 export type { OrynToolUpdateFrame } from "./oryn-tool-exec";
 export type { OrynIdleMaintenanceFrame } from "./oryn-idle-maintenance";
+export type { OrynEntryCommittedFrame } from "./oryn-entry-commit";
 import type { RpcModelPickerResult } from "./rpc-model-picker";
 
 // ============================================================================
