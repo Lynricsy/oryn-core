@@ -262,6 +262,7 @@ import { applyRpcManageSkill, buildRpcSkillDetail } from "./rpc-skills";
 import { RpcSubagentRegistry, readRpcSubagentTranscript, resolveOwnedLiveSubagent } from "./rpc-subagents";
 import { startRpcTan } from "./rpc-tan";
 import { type HostedComponentFactory, showHostedComponent } from "./rpc-custom-ui";
+import { OrynCommandDedupe } from "./oryn-command-dedupe";
 import { OrynComposerPredictor } from "./oryn-composer-prediction";
 import { OrynIdleMaintenance } from "./oryn-idle-maintenance";
 import { persistRpcLeaf } from "./oryn-leaf";
@@ -2258,6 +2259,7 @@ export async function runRpcMode(session: AgentSession, options: RpcModeOptions 
 	const btw = new RpcBtwController(session, output);
 	const composerPredictor = new OrynComposerPredictor(session, output);
 	const orynToolExec = new OrynToolExecutor(session, output);
+	const orynCommandDedupe = new OrynCommandDedupe();
 	const composerPrediction = new RpcComposerPrediction(session, output);
 	// A continuation abandoned while waiting leaves nothing to end the activity stretch: re-check settlement.
 	const goalController = new RpcGoalController(session, () => void settleWatcher.check());
@@ -6366,7 +6368,7 @@ export async function runRpcMode(session: AgentSession, options: RpcModeOptions 
 		handleCommand: async command => {
 			const failure = await startup.promise;
 			if (failure) throw failure;
-			return handleCommand(command);
+			return orynCommandDedupe.run(command, () => handleCommand(command));
 		},
 		output,
 		errorResponse: error,

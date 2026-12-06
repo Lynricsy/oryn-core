@@ -247,6 +247,12 @@ Oryn Core only, `--mode rpc-ui` only. Upstream enables idle maintenance (idle re
 
 `compactionAt` is the epoch ms the armed compaction fires (absent when none is armed); `compacting` is true while an idle compaction it started runs. A host that suspends the process when the session is idle (Oryn freezes the orb) should hold off until `compactionAt` has passed and `compacting` is false. To make that race-free, `session_settled` waits for idle maintenance to decide the plan of the stretch it closes (at most 1 s) and carries it in the same frame. Later changes — the plan dropped by new activity, the compaction starting or finishing, a blocker — arrive as `oryn_idle_maintenance` frames, sent only when the plan changes; `get_state.idleMaintenance` restores it after a reconnect. Plain `--mode rpc` sessions omit the field.
 
+### Oryn: command idempotency key
+
+- Any command may carry `orynKey?: string`
+
+Oryn Core only. Commands that carry the same `orynKey` run once per Core process: a repeat that arrives while the first is still running waits for it, and a repeat after it finished gets the stored result; either way the repeat is answered with the same response as the first, with `id` replaced by the repeat's own `id`. Oryn sets the key so that a browser resending an unanswered command after the Oryn control plane restarted does not run it twice. A key that is not a string, is empty or is longer than 128 characters is ignored (the command runs normally and nothing is recorded). A command whose handler throws is not recorded, so a repeat runs it again. The process keeps the 512 most recently inserted keys; nothing survives a Core restart, so a command resent after Core itself restarted runs again.
+
 ### Thinking
 
 - `{ id?, type: "set_thinking_level", level: ConfiguredThinkingLevel }`
