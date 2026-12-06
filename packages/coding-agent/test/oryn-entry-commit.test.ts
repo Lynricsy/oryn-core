@@ -43,12 +43,11 @@ function harness(): Harness {
 	const out: object[] = [];
 	const session = {
 		getPersistedMessageEntryId: (m: AgentMessage) => ids.get(m),
-		// 假的会话文件：总在盘上、条目都在、没有写盘错误
+		// 假的会话文件：条目都在、全部已写进文件
 		sessionManager: {
 			getBranch: () => branch,
 			getEntry: (id: string) => ({ id }) as unknown as SessionEntry,
-			isSessionConfirmedOnDisk: () => true,
-			onPersistenceError: () => () => {},
+			isSessionFileCurrent: () => true,
 		},
 	};
 	const commit = new OrynEntryCommit(
@@ -239,14 +238,7 @@ describe("OrynEntryCommit + SessionManager", () => {
 	it("写盘失败：不报", async () => {
 		using dir = TempDir.createSync("@pi-oryn-entry-commit-");
 		const manager = SessionManager.create(dir.path(), dir.join("sessions"));
-		const failure = (): never => {
-			throw Object.assign(new Error("ENOSPC: no space left on device"), { code: "ENOSPC" });
-		};
-		const spies = [
-			spyOn(fs, "writeSync").mockImplementation(failure),
-			spyOn(fs, "writeFileSync").mockImplementation(failure),
-			spyOn(fs.promises, "writeFile").mockImplementation(failure as never),
-		];
+		const restoreWrites = failWrites();
 		try {
 			const { h, record, out, deferred } = realHarness(manager);
 			const u = message("hi");
@@ -259,8 +251,66 @@ describe("OrynEntryCommit + SessionManager", () => {
 			deliver(h, agentEnd);
 			expect(commits(out)).toEqual([]);
 		} finally {
-			for (const spy of spies) spy.mockRestore();
+			restoreWrites();
+			await manager.close().catch(() => undefined);
+		}
+	});
+
+	it("已有文件 → 追加失败不报 → 下一次重写恢复后补报，此后照常发", async () => {
+		using dir = TempDir.createSync("@pi-oryn-entry-commit-");
+		const manager = SessionManager.create(dir.path(), dir.join("sessions"));
+		try {
+			const { h, record, out, deferred } = realHarness(manager);
+			const u = message("hi");
+			record(u);
+			deliver(h, messageEnd(u), "msg-1");
+			const a1 = assistant("one");
+			record(a1);
+			deliver(h, messageEnd(a1), "msg-2");
+			expect(commits(out)).toHaveLength(2);
+
+			const restoreWrites = failWrites();
+			const a2 = assistant("two");
+			try {
+				record(a2);
+				expect(manager.isSessionFileCurrent()).toBe(false);
+				deliver(h, messageEnd(a2), "msg-3");
+				for (const fn of deferred.splice(0)) fn();
+				expect(commits(out)).toHaveLength(2);
+			} finally {
+				restoreWrites();
+			}
+
+			// 下一条记下时整份重写，失败期间的 a2 一并进文件
+			const a3 = assistant("three");
+			record(a3);
+			expect(manager.isSessionFileCurrent()).toBe(true);
+			deliver(h, messageEnd(a3), "msg-4");
+			expect(commits(out).slice(2)).toEqual([
+				{ type: "oryn_entry_committed", messageId: "msg-3", entryId: h.ids.get(a2) },
+				{ type: "oryn_entry_committed", messageId: "msg-4", entryId: h.ids.get(a3) },
+			]);
+			const file = await Bun.file(manager.getSessionFile()!).text();
+			expect(file).toContain(`"id":"${h.ids.get(a2)}"`);
+			expect(file).toContain(`"id":"${h.ids.get(a3)}"`);
+		} finally {
 			await manager.close().catch(() => undefined);
 		}
 	});
 });
+
+/** 让会话文件的同步 / 异步写入全部以 ENOSPC 失败；返回恢复函数。 */
+function failWrites(): () => void {
+	const failure = (): never => {
+		throw Object.assign(new Error("ENOSPC: no space left on device"), { code: "ENOSPC" });
+	};
+	const spies = [
+		spyOn(fs, "writeSync").mockImplementation(failure),
+		spyOn(fs, "writeFileSync").mockImplementation(failure),
+		spyOn(fs, "appendFileSync").mockImplementation(failure),
+		spyOn(fs.promises, "writeFile").mockImplementation(failure as never),
+	];
+	return () => {
+		for (const spy of spies) spy.mockRestore();
+	};
+}

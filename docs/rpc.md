@@ -265,7 +265,7 @@ Oryn Core only; the frame is not part of the generated wire schema. Message fram
 4. Not affected by `set_event_filter`; a message whose `message_end` frame was filtered out gets no commit frame.
 5. Receiver rule: in-flight message M is covered ⇔ `commit{M, E}` has arrived and entry E has been ingested. The commit frame and the entry may arrive in either order and both must be handled; only entries of the main session file count.
 
-"In the file" uses only public `SessionManager` state: the session file is confirmed on disk (`isSessionConfirmedOnDisk`), the entry is still in the session (`getEntry`, which excludes rolled-back batches), and the process has not seen a persistence error (`onPersistenceError`; after one, no further commit frames are sent and receivers fall back to the next `message_start` or reset). Appends are written by a background writer, so a write error that surfaces after the frame was sent cannot be retracted.
+"In the file" is the session manager's current write state: `isSessionFileCurrent()` (every in-memory entry has been written synchronously to the file — false before a new session's first durable output, between a failed write and the next successful rewrite, and during an atomic batch; true again after recovery), and the entry is still in the session (`getEntry`, which excludes rolled-back batches). Messages recorded while a write is failing stay pending and are reported once a rewrite in the same run puts them in the file. File-backed appends are synchronous, so a failure is latched before the append returns.
 
 ### Thinking
 

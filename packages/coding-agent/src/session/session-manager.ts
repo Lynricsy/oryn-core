@@ -3713,6 +3713,22 @@ export class SessionManager {
 	}
 
 	/**
+	 * Oryn：内存里的全部条目此刻是否都已同步写进会话文件——文件是当前的、没有待做的重写、没有锁存的写盘错误，
+	 * 且存储同步落盘（不排队发布）。新会话首个持久输出之前、写盘失败到下一次成功重写之间、原子批次进行中都为 false；
+	 * 恢复后随之回到 true。`oryn_entry_committed` 据此判断条目是否进了文件（见 modes/rpc/oryn-entry-commit.ts）。
+	 */
+	isSessionFileCurrent(): boolean {
+		return (
+			this.#persist &&
+			!!this.#sessionFile &&
+			!this.#storage.defersSyncPublish &&
+			this.#fileIsCurrent &&
+			!this.#rewriteRequired &&
+			this.#diskFailure === undefined
+		);
+	}
+
+	/**
 	 * Whether another live omp process owns this session, so this process's
 	 * next write would move it to a sibling (`"open-elsewhere"`) instead of
 	 * appending. Claims the session when it is free, as a write would.
