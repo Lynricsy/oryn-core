@@ -95,6 +95,8 @@ export interface Usage {
 	aiu?: Record<string, unknown>;
 	/** The model reports AI credits and this call's billing frame never arrived. */
 	aiuMissing?: boolean;
+	/** The provider reported no token counts: they and `cost` are unknown, not zero. */
+	tokensMissing?: boolean;
 }
 
 /** Parent-agent IRC message carried by a steer; render it instead of the model-facing `content` envelope. */
@@ -530,6 +532,8 @@ export interface SessionState {
 	steeringMode?: QueueMode;
 	followUpMode?: QueueMode;
 	interruptMode?: InterruptMode;
+	/** Texts that, submitted alone, are omp's continue shortcut: clients send `resume` instead of a prompt. Absent from hosts that predate it, where they are `.` and `c`. */
+	continueShortcuts?: string[];
 	sessionFile?: string;
 	sessionName?: string;
 	autoCompactionEnabled?: boolean;
@@ -834,6 +838,8 @@ export interface SessionStats {
 	localDirectory?: string;
 	sessionFile?: string;
 	credits?: SessionCredits;
+	/** Calls whose provider reported no token counts: `tokens` and `cost` undercount them. */
+	tokensMissingCalls?: number;
 	/** Server-reported AI credits of the session and its subagent tree. */
 	aiu?: SessionAiu;
 	routedModels?: Record<string, number>;

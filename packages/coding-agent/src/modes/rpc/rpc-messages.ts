@@ -1,5 +1,5 @@
 import type { AgentMessage } from "@oh-my-pi/pi-agent-core";
-import { isRecord } from "@oh-my-pi/pi-utils";
+import { isRecord, stringifyJsonLine } from "@oh-my-pi/pi-utils";
 import type { SessionEntry } from "../../session/session-entries";
 import { sameMessageContent, sessionMessagePersistenceKey } from "../../session/turn-persistence";
 
@@ -152,7 +152,7 @@ export function pageRpcMessages(
 	let pageBytes = 2;
 	while (offset + page.length < messages.length && page.length < limit) {
 		const message = messages[offset + page.length];
-		const messageBytes = Buffer.byteLength(JSON.stringify(message), "utf8") + (page.length === 0 ? 0 : 1);
+		const messageBytes = Buffer.byteLength(stringifyJsonLine(message), "utf8") + (page.length === 0 ? 0 : 1);
 		if (page.length > 0 && pageBytes + messageBytes > MAX_RPC_MESSAGE_PAGE_BYTES) break;
 		page.push(message);
 		pageBytes += messageBytes;

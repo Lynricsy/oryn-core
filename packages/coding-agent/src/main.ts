@@ -34,6 +34,7 @@ import {
 	validateToolNames,
 } from "./cli/args";
 import { applyExtensionFlags, type ExtensionFlagSink } from "./cli/extension-flags";
+import { isSessionPathArg } from "./cli/flag-tables";
 import type * as FileProcessor from "./cli/file-processor";
 import { buildInitialMessage } from "./cli/initial-message";
 import { KeybindingsManager } from "./config/keybindings/keybindings";
@@ -53,7 +54,7 @@ import {
 	recordSessionPreset,
 	restoreSessionPreset,
 } from "./config/model-presets";
-import { formatModelSelectorValue } from "./config/model-selector";
+import { formatModelSelectorValue, MAX_THINKING_SUFFIX_OPTIONS, splitThinkingSuffix } from "./config/model-selector";
 import { registerDebugSignal } from "./debug/debug-request";
 import { type ConfiguredThinkingLevel, sanitizeDisplayWarnings } from "./utils/render-utils";
 import {
@@ -1005,11 +1006,6 @@ function isForeignSessionImport(parsed: Pick<Args, "fromClaude" | "fromCodex">):
 	return parsed.fromClaude === true || parsed.fromCodex === true;
 }
 
-/** A session arg naming a file rather than an id. */
-function isSessionPathArg(arg: string): boolean {
-	return arg.includes("/") || arg.includes("\\") || arg.endsWith(".jsonl");
-}
-
 const SESSION_NOT_FOUND_HINT =
 	"Run `omp --resume` without an argument to pick from recent sessions, or `omp` to start a new one.";
 
@@ -1506,6 +1502,15 @@ export function applyResolvedSystemPromptInputs(
 }
 
 /**
+ * A missed `--model` defers to post-extension resolution unless it ends in a
+ * thinking suffix (`id:high`). A colon that is part of the id (`auto:eea`,
+ * `org/model:tag`) does not block it: an extension may register that id.
+ */
+function thinkingSuffixBlocksDeferral(selector: string): boolean {
+	return selector.includes(":") && splitThinkingSuffix(selector, -1, MAX_THINKING_SUFFIX_OPTIONS).level !== undefined;
+}
+
+/**
  * Builds startup session options from parsed CLI flags, scoped models, and resolved session lineage.
  * Non-fatal warnings go to `warn`, which an interactive launch points at its UI's startup notices.
  */
@@ -1559,7 +1564,7 @@ export async function buildSessionOptions(
 			discoveredOverride?.kind === "text"
 				? Promise.resolve(discoveredOverride.content)
 				: resolvePromptInput(systemPromptSource, "system prompt"),
-			resolvePromptInput(appendPromptSource, "append system prompt"),
+			resolvePromptInput(appendPromptSource, "append system prompt", { expandAtImports: true }),
 			resolvePromptInput(titleSystemPromptSource, "title system prompt"),
 			// Discovered templates arrive pre-loaded; only explicit CLI paths hit the strict file loader.
 			discoveredOverride?.kind === "template" && parsed.systemPromptTemplate === undefined
@@ -1627,7 +1632,7 @@ export async function buildSessionOptions(
 		} else if (resolved.error) {
 			if (
 				parsed.provider &&
-				!selector.includes(":") &&
+				!thinkingSuffixBlocksDeferral(selector) &&
 				// Provider-level knowledge: a discovery provider may hold no rows until refresh.
 				(modelRegistry.hasProvider(parsed.provider) || modelRegistry.hasProvider(parsed.provider.toLowerCase()))
 			) {
@@ -1635,7 +1640,10 @@ export async function buildSessionOptions(
 				options.modelPattern = selector.toLowerCase().startsWith(`${parsed.provider.toLowerCase()}/`)
 					? selector
 					: `${parsed.provider}/${selector}`;
-			} else if (!parsed.provider && ((resolved.configuredPatterns?.length ?? 0) > 0 || !selector.includes(":"))) {
+			} else if (
+				!parsed.provider &&
+				((resolved.configuredPatterns?.length ?? 0) > 0 || !thinkingSuffixBlocksDeferral(selector))
+			) {
 				// Extensions may still register the model: defer resolution until they load.
 				options.modelPattern = selector;
 			} else {
@@ -1756,6 +1764,7 @@ export async function buildSessionOptions(
 	} else if (parsed.skills && parsed.skills.length > 0) {
 		cfgSkillsIncludeSkills.override(activeSettings, parsed.skills as string[]);
 	}
+	if (parsed.skillPaths && parsed.skillPaths.length > 0) options.skillPaths = parsed.skillPaths;
 	if (parsed.noRules) options.rules = [];
 	if (parsed.noContextFiles) options.noContextFiles = true;
 
@@ -2237,8 +2246,10 @@ export async function runRootCommand(
 				allowSessionModelFallback: isInteractive,
 				settingsApproval: isInteractive,
 				tuiTranscript: isInteractive,
+				printMode: !isInteractive && !isProtocolMode,
 				// An rpc-ui host shows session titles, as the TUI does, and has no way to name a session itself.
 				autoTitle: isInteractive || mode === "rpc-ui",
+				showsTitle: isProtocolMode,
 				deferHintCompression: isInteractive,
 				settings: settingsInstance,
 				telemetry: startupTelemetry,

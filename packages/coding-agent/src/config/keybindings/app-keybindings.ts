@@ -67,6 +67,7 @@ interface AppKeybindings {
 	"app.session.family": true;
 	"app.tree.previousBranch": true;
 	"app.tree.nextBranch": true;
+	"app.tree.graph": true;
 	"app.plan.toggle": true;
 	"app.history.search": true;
 	"app.links.hint": true;
@@ -179,7 +180,7 @@ export const KEYBINDINGS = {
 		// Enter chords (Ctrl/Alt/Cmd+Enter), which various terminals swallow or
 		// fold into plain Enter. The idle "F5 to Retry" status row advertises it.
 		defaultKeys: ["f5", "alt+r"],
-		description: "Retry last failed assistant turn",
+		description: "Retry last failed assistant turn, or abort and retry the request in flight",
 	},
 	"app.message.dequeue": {
 		// Shift+Up is listed alongside Alt+Up because macOS Terminal.app consumes Option
@@ -348,6 +349,10 @@ export const KEYBINDINGS = {
 	"app.tree.nextBranch": {
 		defaultKeys: [],
 		description: "Jump to the next branch in /tree",
+	},
+	"app.tree.graph": {
+		defaultKeys: "alt+b",
+		description: "Swap /tree between its branch graph and its entry list",
 	},
 	"app.plan.toggle": {
 		defaultKeys: "alt+shift+p",
