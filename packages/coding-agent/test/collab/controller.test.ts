@@ -43,6 +43,7 @@ import { stopPendingStartupComposer } from "@oh-my-pi/pi-coding-agent/modes/star
 import { AgentStorage } from "@oh-my-pi/pi-coding-agent/session/agent-storage";
 import { AuthStorage } from "@oh-my-pi/pi-coding-agent/session/auth-storage";
 import { HistoryStorage } from "@oh-my-pi/pi-coding-agent/session/history-storage";
+import { cfgToolsApprovalMode } from "@oh-my-pi/pi-coding-agent/tools/settings";
 import { closeSessionIndex } from "@oh-my-pi/pi-coding-agent/session/session-index";
 import { executeBuiltinSlashCommand } from "@oh-my-pi/pi-coding-agent/slash-commands/builtin-registry";
 import type { ToolSession } from "@oh-my-pi/pi-coding-agent/tools";
@@ -443,6 +444,7 @@ describe("interactive collaboration startup", () => {
 			if (frame.t === "ui-request") asked.resolve(frame);
 		});
 		const settings = testSession.session.settings;
+		cfgToolsApprovalMode.override(settings, "always-ask");
 		const session = { settings, hasUI: true, settingsApproval: true, taskDepth: 0 } as unknown as ToolSession;
 		const write = new CfgProtocolHandler().write(parseInternalUrl("cfg://advisor/enabled"), "true", { session });
 		const { request } = await asked.promise;

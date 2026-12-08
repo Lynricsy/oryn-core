@@ -23,6 +23,7 @@ export interface RpcChatConfig {
  */
 import type { AgentMessage, AgentToolResult, ThinkingLevel, ToolLoadMode } from "@oh-my-pi/pi-agent-core";
 import type { CompactionResult } from "@oh-my-pi/pi-agent-core/compaction";
+import type { RichText } from "@oh-my-pi/pi-wire";
 import type {
 	AssistantMessage,
 	AssistantMessageEvent,
@@ -1319,6 +1320,7 @@ export interface RpcDequeueResult {
 export interface RpcQueuedMessage {
 	id: string;
 	text: string;
+	richText?: RichText;
 	images?: ImageContent[];
 	editable: boolean;
 	timestamp: number;

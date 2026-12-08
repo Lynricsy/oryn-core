@@ -351,7 +351,7 @@ describe("TanCommandController", () => {
 		const planPath = path.join(harness.parentArtifactsDir, "local", "PLAN.md");
 		await Bun.write(planPath, "the plan");
 		harness.fork.mockRejectedValue(new Error("fork failed"));
-		expect(await new TanCommandController(harness.ctx).start("write the plan")).toBe(false);
+		expect(await new TanCommandController(harness.ctx).start("write the plan")).toBeUndefined();
 		expect(harness.ctx.showError).toHaveBeenCalledWith("fork failed");
 		expect(await Bun.file(planPath).exists()).toBe(true);
 		expect(await Bun.file(planPath).text()).toBe("the plan");

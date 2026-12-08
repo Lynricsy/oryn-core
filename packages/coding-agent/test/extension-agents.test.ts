@@ -404,7 +404,10 @@ describe("ExtensionContext.startAgent", () => {
 			sessionFile,
 			status: "running",
 		});
-		const roster = { getSubagents: () => [{ id: "Opening", status: "running", sessionFile }] as never };
+		const roster = {
+			getReportedSubagent: (subagentId: string) =>
+				subagentId === "Opening" ? ({ id: "Opening", status: "running", sessionFile } as never) : undefined,
+		};
 		expect(await handleRpcCancelSubagent(roster, "Opening")).toBe(false);
 		expect(AgentRegistry.global().get("Opening")?.status).toBe("running");
 	});
@@ -606,8 +609,10 @@ describe("ExtensionContext.startAgent", () => {
 
 	/** An RPC roster listing `id` as running with its transcript, as `get_subagents` does from the frames. */
 	const rpcRoster = (id: string) => ({
-		getSubagents: () =>
-			[{ id, status: "running", sessionFile: AgentRegistry.global().get(id)?.sessionFile }] as never,
+		getReportedSubagent: (subagentId: string) =>
+			subagentId === id
+				? ({ id, status: "running", sessionFile: AgentRegistry.global().get(id)?.sessionFile } as never)
+				: undefined,
 	});
 
 	it("takes operator chat through onMessage, marked as the operator, from the Hub, RPC and the shared helper", async () => {
