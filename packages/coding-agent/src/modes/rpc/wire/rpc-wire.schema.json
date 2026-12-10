@@ -33,7 +33,7 @@
 			},
 			{
 				"name": "get_mention_candidates",
-				"doc": "Complete a composer mention in the current session.",
+				"doc": "Complete a composer mention in the current session. Oryn: `lock` keeps the results to one category (the palette's scope); a bare `@` defaults to `files`.",
 				"params": "GetMentionCandidatesParams",
 				"result": "GetMentionCandidatesResult",
 				"nullable": false,
@@ -7620,6 +7620,18 @@
 			"type": "object",
 			"properties": {
 				"token": {
+					"type": "string"
+				},
+				"lock": {
+					"enum": [
+						"files",
+						"models",
+						"chat",
+						"vcs",
+						"mcp",
+						"ssh",
+						"secrets"
+					],
 					"type": "string"
 				}
 			},

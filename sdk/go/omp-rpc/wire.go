@@ -9680,14 +9680,40 @@ func (c Commands) GetWorkspacePresets(ctx context.Context, p GetWorkspacePresets
 
 // GetMentionCandidatesCommand holds the parameters of "get_mention_candidates".
 type GetMentionCandidatesCommand struct {
-	Token string `json:"token"`
+	Token string                           `json:"token"`
+	Lock  *GetMentionCandidatesCommandLock `json:"lock,omitempty"`
 }
 
-// GetMentionCandidates sends "get_mention_candidates": Complete a composer mention in the current session.
+// GetMentionCandidates sends "get_mention_candidates": Complete a composer mention in the current session. Oryn: `lock` keeps the results to one category (the palette's scope); a bare `@` defaults to `files`.
 func (c Commands) GetMentionCandidates(ctx context.Context, p GetMentionCandidatesCommand) (GetMentionCandidatesResult, error) {
 	var out GetMentionCandidatesResult
 	err := c.call(ctx, "get_mention_candidates", p, 0, &out)
 	return out, err
+}
+
+type GetMentionCandidatesCommandLock string
+
+const (
+	GetMentionCandidatesCommandLockFiles   GetMentionCandidatesCommandLock = "files"
+	GetMentionCandidatesCommandLockModels  GetMentionCandidatesCommandLock = "models"
+	GetMentionCandidatesCommandLockChat    GetMentionCandidatesCommandLock = "chat"
+	GetMentionCandidatesCommandLockVcs     GetMentionCandidatesCommandLock = "vcs"
+	GetMentionCandidatesCommandLockMcp     GetMentionCandidatesCommandLock = "mcp"
+	GetMentionCandidatesCommandLockSsh     GetMentionCandidatesCommandLock = "ssh"
+	GetMentionCandidatesCommandLockSecrets GetMentionCandidatesCommandLock = "secrets"
+)
+
+func (v *GetMentionCandidatesCommandLock) UnmarshalJSON(data []byte) error {
+	s, err := decodeString(data, "GetMentionCandidatesCommandLock")
+	if err != nil {
+		return err
+	}
+	switch value := GetMentionCandidatesCommandLock(s); value {
+	case GetMentionCandidatesCommandLockFiles, GetMentionCandidatesCommandLockModels, GetMentionCandidatesCommandLockChat, GetMentionCandidatesCommandLockVcs, GetMentionCandidatesCommandLockMcp, GetMentionCandidatesCommandLockSsh, GetMentionCandidatesCommandLockSecrets:
+		*v = value
+		return nil
+	}
+	return unknownValue("GetMentionCandidatesCommandLock", s)
 }
 
 // ReviewForeignConfigCommand holds the parameters of "review_foreign_config".

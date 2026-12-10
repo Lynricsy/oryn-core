@@ -280,6 +280,12 @@ Oryn Core only. Authorizes `value` for the current session under `secretId`, the
 5. Registrations live in memory only. A Core restart drops them, and a session change (`new_session`, `switch_session`, `open_session`, …) can drop them: the registry is rebuilt for the new transcript, and a named id comes back only from the local vault. The host re-registers the ids a message uses before sending it, and all of a thread's ids once the agent is ready.
 6. The value is never written to logs, responses or error messages.
 
+### Oryn: mention candidate scope lock
+
+- `{ id?, type: "get_mention_candidates", token: string, lock?: "files" | "models" | "chat" | "vcs" | "mcp" | "ssh" | "secrets" }` → `{ items: MentionCandidate[] }`
+
+Oryn Core only adds `lock`. Upstream locks the query to files only when `token` is exactly `@`; a typed query such as `@app` mixes files, models, sessions, git refs and the rest. With `lock`, the candidates come from that one category, as when the TUI palette's scope bar is locked (the Git scope is `vcs`); each item's `group` is that category. A token that names its own namespace (`@m:`, `@s:`, …) keeps that namespace. Without `lock` the behavior is upstream's. Any other value fails with `get_mention_candidates lock must be one of: files, models, chat, vcs, mcp, ssh, secrets`.
+
 ### Thinking
 
 - `{ id?, type: "set_thinking_level", level: ConfiguredThinkingLevel }`

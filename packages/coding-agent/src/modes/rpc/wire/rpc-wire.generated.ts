@@ -1929,6 +1929,7 @@ export interface GetWorkspacePresetsResult {
 
 export interface GetMentionCandidatesParams {
 	token: string;
+	lock?: "files" | "models" | "chat" | "vcs" | "mcp" | "ssh" | "secrets";
 }
 
 export interface GetMentionCandidatesResult {

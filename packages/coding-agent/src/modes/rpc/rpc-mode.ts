@@ -267,6 +267,7 @@ import { OrynComposerPredictor } from "./oryn-composer-prediction";
 import { OrynEntryCommit } from "./oryn-entry-commit";
 import { OrynIdleMaintenance } from "./oryn-idle-maintenance";
 import { persistRpcLeaf } from "./oryn-leaf";
+import { orynMentionLock } from "./oryn-mention-lock";
 import { handleOrynMarkSessionStart, handleOrynSelectModel } from "./oryn-model-source";
 import { type OrynModelSourceData } from "./oryn-model-source";
 import { OrynPlanModelController } from "./oryn-plan-model";
@@ -5503,7 +5504,7 @@ export async function runRpcMode(session: AgentSession, options: RpcModeOptions 
 					token.length,
 					controller.signal,
 					undefined,
-					token === "@" ? "files" : undefined,
+					orynMentionLock(token, command.lock),
 				);
 				return success(id, command.type, {
 					items:

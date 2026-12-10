@@ -77,6 +77,7 @@ import type { RpcBrowserHostInfo } from "./rpc-browser-host";
 import type { RpcGoalOp, RpcGoalResult } from "./rpc-goal";
 import type { RpcMessagesPage } from "./rpc-messages";
 import type { OrynRpcCommand, OrynRpcResponse } from "./oryn-model-source";
+import type { OrynMentionLock } from "./oryn-mention-lock";
 import type { RpcPlanExecutionTier } from "./oryn-plan-tiers";
 import type { OrynSecretsRpcCommand, OrynSecretsRpcResponse } from "./oryn-secrets";
 import type { OrynUiParityRpcCommand, OrynUiParityRpcResponse } from "./oryn-ui-parity";
@@ -389,7 +390,7 @@ export type RpcCommand =
 	// Settings
 	| { id?: string; type: "get_settings_schema" }
 	| { id?: string; type: "review_foreign_config"; choices?: Record<string, "copy" | "symlink" | "skip"> }
-	| { id?: string; type: "get_mention_candidates"; token: string }
+	| { id?: string; type: "get_mention_candidates"; token: string; lock?: OrynMentionLock }
 	| { id?: string; type: "get_workspace_presets"; cwd: string }
 	| { id?: string; type: "get_gitlab_diff_slice"; url: string }
 	| { id?: string; type: "get_settings"; paths?: string[] }

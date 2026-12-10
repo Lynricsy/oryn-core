@@ -5901,6 +5901,8 @@ pub struct GetWorkspacePresetsResult {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct GetMentionCandidatesParams {
 	pub token: String,
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	pub lock: Option<GetMentionCandidatesParamsLock>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -7221,6 +7223,39 @@ impl HostUriResultContentType {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum GetMentionCandidatesParamsLock {
+	#[serde(rename = "files")]
+	Files,
+	#[serde(rename = "models")]
+	Models,
+	#[serde(rename = "chat")]
+	Chat,
+	#[serde(rename = "vcs")]
+	Vcs,
+	#[serde(rename = "mcp")]
+	Mcp,
+	#[serde(rename = "ssh")]
+	Ssh,
+	#[serde(rename = "secrets")]
+	Secrets,
+}
+
+impl GetMentionCandidatesParamsLock {
+	/// Wire value.
+	pub fn as_str(self) -> &'static str {
+		match self {
+			Self::Files => "files",
+			Self::Models => "models",
+			Self::Chat => "chat",
+			Self::Vcs => "vcs",
+			Self::Mcp => "mcp",
+			Self::Ssh => "ssh",
+			Self::Secrets => "secrets",
+		}
+	}
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum SetSubagentSelectionParamsField {
 	#[serde(rename = "model")]
 	Model,
@@ -7498,10 +7533,12 @@ impl Command for GetWorkspacePresetsCommand {
 	}
 }
 
-/// Complete a composer mention in the current session.
+/// Complete a composer mention in the current session. Oryn: `lock` keeps the results to one category (the palette's scope); a bare `@` defaults to `files`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct GetMentionCandidatesCommand {
 	pub token: String,
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	pub lock: Option<GetMentionCandidatesParamsLock>,
 }
 
 impl Command for GetMentionCandidatesCommand {

@@ -4353,10 +4353,12 @@ class WireClient:
         params["cwd"] = cwd
         return parse_get_workspace_presets_result(self._command("get_workspace_presets", params), "get_workspace_presets")
 
-    def get_mention_candidates(self, token: str) -> GetMentionCandidatesResult:
-        """Complete a composer mention in the current session."""
+    def get_mention_candidates(self, token: str, *, lock: Literal["files", "models", "chat", "vcs", "mcp", "ssh", "secrets"] | None = None) -> GetMentionCandidatesResult:
+        """Complete a composer mention in the current session. Oryn: `lock` keeps the results to one category (the palette's scope); a bare `@` defaults to `files`."""
         params: dict[str, object] = {}
         params["token"] = token
+        if lock is not None:
+            params["lock"] = lock
         return parse_get_mention_candidates_result(self._command("get_mention_candidates", params), "get_mention_candidates")
 
     def review_foreign_config(self, choices: dict[str, MigrationChoice] | None = None) -> ReviewForeignConfigResult:
