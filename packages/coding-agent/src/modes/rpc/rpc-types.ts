@@ -78,6 +78,7 @@ import type { RpcGoalOp, RpcGoalResult } from "./rpc-goal";
 import type { RpcMessagesPage } from "./rpc-messages";
 import type { OrynRpcCommand, OrynRpcResponse } from "./oryn-model-source";
 import type { RpcPlanExecutionTier } from "./oryn-plan-tiers";
+import type { OrynSecretsRpcCommand, OrynSecretsRpcResponse } from "./oryn-secrets";
 import type { OrynUiParityRpcCommand, OrynUiParityRpcResponse } from "./oryn-ui-parity";
 import type { OrynToolExecRpcCommand, OrynToolExecRpcResponse } from "./oryn-tool-exec";
 export type { OrynComposerPredictionFrame } from "./oryn-composer-prediction";
@@ -772,7 +773,8 @@ export type RpcCommand =
 	| { id?: string; type: "cancel_scheduled_prompt"; promptId?: number; all?: boolean }
 	| OrynRpcCommand
 	| OrynUiParityRpcCommand
-	| OrynToolExecRpcCommand;
+	| OrynToolExecRpcCommand
+	| OrynSecretsRpcCommand;
 
 // ============================================================================
 // RPC State
@@ -3975,6 +3977,7 @@ export type RpcResponse =
 	| OrynRpcResponse
 	| OrynUiParityRpcResponse
 	| OrynToolExecRpcResponse
+	| OrynSecretsRpcResponse
 
 	// Error response (any command can fail); `code` is an optional machine-readable reason.
 	| {

@@ -441,6 +441,17 @@
 				"clientOmit": []
 			},
 			{
+				"name": "oryn_register_secret",
+				"doc": "Oryn: authorize a secret value for this session so `@s:<secretId>` in later messages resolves to it; idempotent. `n` numbers ephemeral secrets.",
+				"params": "OrynRegisterSecretParams",
+				"result": "OrynRegisterSecretResult",
+				"nullable": false,
+				"unwrap": null,
+				"timeoutMs": null,
+				"completion": null,
+				"clientOmit": []
+			},
+			{
 				"name": "inspect_job_output",
 				"doc": "Read a bounded tail for a background job and list its available output streams.",
 				"params": "InspectJobOutputParams",
@@ -8257,6 +8268,38 @@
 			},
 			"required": [
 				"cancelled"
+			]
+		},
+		"OrynRegisterSecretParams": {
+			"type": "object",
+			"properties": {
+				"secretId": {
+					"type": "string"
+				},
+				"value": {
+					"type": "string"
+				},
+				"ephemeral": {
+					"type": "boolean"
+				}
+			},
+			"required": [
+				"secretId",
+				"value"
+			]
+		},
+		"OrynRegisterSecretResult": {
+			"type": "object",
+			"properties": {
+				"id": {
+					"type": "string"
+				},
+				"n": {
+					"type": "integer"
+				}
+			},
+			"required": [
+				"id"
 			]
 		},
 		"InspectJobOutputParams": {

@@ -267,6 +267,19 @@ Oryn Core only; the frame is not part of the generated wire schema. Message fram
 
 "In the file" is the session manager's current write state: `isSessionFileCurrent()` (every in-memory entry has been written synchronously to the file — false before a new session's first durable output, between a failed write and the next successful rewrite, and during an atomic batch; true again after recovery), and the entry is still in the session (`getEntry`, which excludes rolled-back batches). Messages recorded while a write is failing stay pending and are reported once a rewrite in the same run puts them in the file. File-backed appends are synchronous, so a failure is latched before the append returns.
 
+### Oryn: secret registration
+
+- `{ id?, type: "oryn_register_secret", secretId: string, value: string, ephemeral?: boolean }` → `{ id: string, n?: number }`
+
+Oryn Core only. Authorizes `value` for the current session under `secretId`, the same grant the TUI makes when a pasted secret is saved or kept for the session (`AgentSession.registerNamedSecret`); the local secret vault is neither read nor written. Afterwards an `@s:<secretId>` in the text of a user message (`prompt`, `steer`, `follow_up`, `abort_and_prompt`) resolves to that secret: the user message stores a value-free `secret` atom in `richText`, the model sees a `$$SEC<k>$$` alias, and tools get the real value at execution. A text mention resolves against the session's registrations first, so an id registered with `ephemeral: true` (Oryn uses `e-xxxxxx` for thread-only secrets) resolves to its ephemeral atom (`{ type: "secret", id, n, ephemeral: true }`) instead of reporting an unknown secret.
+
+1. `secretId` must match `^[a-z0-9][a-z0-9._-]{0,63}$` and `value` must be a non-empty string; `ephemeral` defaults to `false`. When `secrets.enabled` is `off` the command fails with `Secret protection is disabled`.
+2. The response's `id` is `secretId`; `n` is present for ephemeral secrets and numbers them within the session (registering the same id again keeps its number).
+3. Idempotent: registering the same id with the same value and `ephemeral` changes nothing; a different value replaces the earlier one.
+4. Serial: the command is not backgrounded, and message commands start through the same serial queue, so a message frame written right after the register frame always sees the registration. The host does not have to wait for the response.
+5. Registrations live in memory only. A Core restart drops them, and a session change (`new_session`, `switch_session`, `open_session`, …) can drop them: the registry is rebuilt for the new transcript, and a named id comes back only from the local vault. The host re-registers the ids a message uses before sending it, and all of a thread's ids once the agent is ready.
+6. The value is never written to logs, responses or error messages.
+
 ### Thinking
 
 - `{ id?, type: "set_thinking_level", level: ConfiguredThinkingLevel }`

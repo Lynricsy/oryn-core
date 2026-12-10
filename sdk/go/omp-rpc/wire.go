@@ -9031,6 +9031,27 @@ func (v *OrynToolCancelResult) decodeFrom(raw map[string]json.RawMessage) error 
 	return nil
 }
 
+type OrynRegisterSecretResult struct {
+	ID string `json:"id"`
+	N  *int64 `json:"n,omitempty"`
+}
+
+func (v *OrynRegisterSecretResult) UnmarshalJSON(data []byte) error {
+	return decodeWith(data, "OrynRegisterSecretResult", v.decodeFrom)
+}
+
+func (v *OrynRegisterSecretResult) decodeFrom(raw map[string]json.RawMessage) error {
+	var out OrynRegisterSecretResult
+	d := fieldDecoder{raw: raw, owner: "OrynRegisterSecretResult"}
+	d.required("id", &out.ID)
+	d.optional("n", &out.N)
+	if d.err != nil {
+		return d.err
+	}
+	*v = out
+	return nil
+}
+
 type InspectJobOutputResult struct {
 	Streams   []JobOutputStream `json:"streams"`
 	Truncated bool              `json:"truncated"`
@@ -10070,6 +10091,20 @@ func (c Commands) OrynToolCancel(ctx context.Context, p OrynToolCancelCommand) (
 	var out OrynToolCancelResult
 	err := c.call(ctx, "oryn_tool_cancel", p, 0, &out)
 	return out.Cancelled, err
+}
+
+// OrynRegisterSecretCommand holds the parameters of "oryn_register_secret".
+type OrynRegisterSecretCommand struct {
+	SecretID  string `json:"secretId"`
+	Value     string `json:"value"`
+	Ephemeral *bool  `json:"ephemeral,omitempty"`
+}
+
+// OrynRegisterSecret sends "oryn_register_secret": Oryn: authorize a secret value for this session so `@s:<secretId>` in later messages resolves to it; idempotent. `n` numbers ephemeral secrets.
+func (c Commands) OrynRegisterSecret(ctx context.Context, p OrynRegisterSecretCommand) (OrynRegisterSecretResult, error) {
+	var out OrynRegisterSecretResult
+	err := c.call(ctx, "oryn_register_secret", p, 0, &out)
+	return out, err
 }
 
 // InspectJobOutputCommand holds the parameters of "inspect_job_output".

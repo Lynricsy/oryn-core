@@ -6199,6 +6199,22 @@ pub struct OrynToolCancelResult {
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct OrynRegisterSecretParams {
+	#[serde(rename = "secretId")]
+	pub secret_id: String,
+	pub value: String,
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	pub ephemeral: Option<bool>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct OrynRegisterSecretResult {
+	pub id: String,
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	pub n: Option<i64>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct InspectJobOutputParams {
 	#[serde(rename = "jobId")]
 	pub job_id: String,
@@ -8118,6 +8134,26 @@ impl Command for OrynToolCancelCommand {
 
 	fn decode(data: Option<Value>) -> Result<Self::Output, serde_json::Error> {
 		serde_json::from_value::<OrynToolCancelResult>(data.unwrap_or_else(|| Value::Object(Map::new()))).map(|result| result.cancelled)
+	}
+}
+
+/// Oryn: authorize a secret value for this session so `@s:<secretId>` in later messages resolves to it; idempotent. `n` numbers ephemeral secrets.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct OrynRegisterSecretCommand {
+	#[serde(rename = "secretId")]
+	pub secret_id: String,
+	pub value: String,
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	pub ephemeral: Option<bool>,
+}
+
+impl Command for OrynRegisterSecretCommand {
+	const NAME: &'static str = "oryn_register_secret";
+	const TIMEOUT_MS: Option<u64> = None;
+	type Output = OrynRegisterSecretResult;
+
+	fn decode(data: Option<Value>) -> Result<Self::Output, serde_json::Error> {
+		serde_json::from_value::<OrynRegisterSecretResult>(data.unwrap_or_else(|| Value::Object(Map::new())))
 	}
 }
 

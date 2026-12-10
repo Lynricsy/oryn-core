@@ -2118,6 +2118,12 @@ class ClearContextResult:
 
 
 @dataclass(slots=True, frozen=True, kw_only=True)
+class OrynRegisterSecretResult:
+    id: str
+    n: int | None = None
+
+
+@dataclass(slots=True, frozen=True, kw_only=True)
 class InspectJobOutputResult:
     streams: tuple[JobOutputStream, ...]
     truncated: bool
@@ -4093,6 +4099,14 @@ def parse_clear_context_result(value: object, path: str = "ClearContextResult") 
     )
 
 
+def parse_oryn_register_secret_result(value: object, path: str = "OrynRegisterSecretResult") -> OrynRegisterSecretResult:
+    payload = expect_object(value, path)
+    return OrynRegisterSecretResult(
+        id=required(payload, "id", decode_str, path),
+        n=optional(payload, "n", decode_int, path),
+    )
+
+
 def parse_inspect_job_output_result(value: object, path: str = "InspectJobOutputResult") -> InspectJobOutputResult:
     payload = expect_object(value, path)
     return InspectJobOutputResult(
@@ -4551,6 +4565,15 @@ class WireClient:
         params: dict[str, object] = {}
         params["callId"] = call_id
         return required(expect_object(self._command("oryn_tool_cancel", params), "oryn_tool_cancel"), "cancelled", decode_bool, "oryn_tool_cancel")
+
+    def oryn_register_secret(self, secret_id: str, value: str, *, ephemeral: bool | None = None) -> OrynRegisterSecretResult:
+        """Oryn: authorize a secret value for this session so `@s:<secretId>` in later messages resolves to it; idempotent. `n` numbers ephemeral secrets."""
+        params: dict[str, object] = {}
+        params["secretId"] = secret_id
+        params["value"] = value
+        if ephemeral is not None:
+            params["ephemeral"] = ephemeral
+        return parse_oryn_register_secret_result(self._command("oryn_register_secret", params), "oryn_register_secret")
 
     def inspect_job_output(self, job_id: str, *, stream_id: str | None = None) -> InspectJobOutputResult:
         """Read a bounded tail for a background job and list its available output streams."""
@@ -5352,6 +5375,7 @@ __all__ = [
     "OpenSessionResult",
     "OpenUrlUiRequest",
     "OrynMarkSessionStartResult",
+    "OrynRegisterSecretResult",
     "OrynSelectModelResult",
     "ParentIrc",
     "PromoteQueuedMessageResult",
@@ -5583,6 +5607,7 @@ __all__ = [
     "parse_open_session_result",
     "parse_open_url_ui_request",
     "parse_oryn_mark_session_start_result",
+    "parse_oryn_register_secret_result",
     "parse_oryn_select_model_result",
     "parse_parent_irc",
     "parse_promote_queued_message_result",

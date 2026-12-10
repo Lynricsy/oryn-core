@@ -265,6 +265,12 @@ export const rpcCommands: readonly RpcCommandSpec[] = [
 		unwrap: "cancelled",
 	},
 	{
+		name: "oryn_register_secret",
+		doc: "Oryn: authorize a secret value for this session so `@s:<secretId>` in later messages resolves to it; idempotent. `n` numbers ephemeral secrets.",
+		params: { secretId: "string", value: "string", "ephemeral?": "boolean" },
+		result: { id: "string", "n?": "number.integer" },
+	},
+	{
 		name: "inspect_job_output",
 		doc: "Read a bounded tail for a background job and list its available output streams.",
 		params: { jobId: "string", "streamId?": "string" },
