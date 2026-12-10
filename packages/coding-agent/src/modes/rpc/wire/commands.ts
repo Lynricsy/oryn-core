@@ -271,6 +271,13 @@ export const rpcCommands: readonly RpcCommandSpec[] = [
 		result: { id: "string", "n?": "number.integer" },
 	},
 	{
+		name: "oryn_unregister_secret",
+		doc: "Oryn: revoke a secret registered with `oryn_register_secret` from this session; false when the id was not registered.",
+		params: { secretId: "string" },
+		result: { removed: "boolean" },
+		unwrap: "removed",
+	},
+	{
 		name: "inspect_job_output",
 		doc: "Read a bounded tail for a background job and list its available output streams.",
 		params: { jobId: "string", "streamId?": "string" },

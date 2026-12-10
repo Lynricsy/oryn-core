@@ -9052,6 +9052,25 @@ func (v *OrynRegisterSecretResult) decodeFrom(raw map[string]json.RawMessage) er
 	return nil
 }
 
+type OrynUnregisterSecretResult struct {
+	Removed bool `json:"removed"`
+}
+
+func (v *OrynUnregisterSecretResult) UnmarshalJSON(data []byte) error {
+	return decodeWith(data, "OrynUnregisterSecretResult", v.decodeFrom)
+}
+
+func (v *OrynUnregisterSecretResult) decodeFrom(raw map[string]json.RawMessage) error {
+	var out OrynUnregisterSecretResult
+	d := fieldDecoder{raw: raw, owner: "OrynUnregisterSecretResult"}
+	d.required("removed", &out.Removed)
+	if d.err != nil {
+		return d.err
+	}
+	*v = out
+	return nil
+}
+
 type InspectJobOutputResult struct {
 	Streams   []JobOutputStream `json:"streams"`
 	Truncated bool              `json:"truncated"`
@@ -10131,6 +10150,18 @@ func (c Commands) OrynRegisterSecret(ctx context.Context, p OrynRegisterSecretCo
 	var out OrynRegisterSecretResult
 	err := c.call(ctx, "oryn_register_secret", p, 0, &out)
 	return out, err
+}
+
+// OrynUnregisterSecretCommand holds the parameters of "oryn_unregister_secret".
+type OrynUnregisterSecretCommand struct {
+	SecretID string `json:"secretId"`
+}
+
+// OrynUnregisterSecret sends "oryn_unregister_secret": Oryn: revoke a secret registered with `oryn_register_secret` from this session; false when the id was not registered.
+func (c Commands) OrynUnregisterSecret(ctx context.Context, p OrynUnregisterSecretCommand) (bool, error) {
+	var out OrynUnregisterSecretResult
+	err := c.call(ctx, "oryn_unregister_secret", p, 0, &out)
+	return out.Removed, err
 }
 
 // InspectJobOutputCommand holds the parameters of "inspect_job_output".

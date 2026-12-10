@@ -270,6 +270,7 @@ Oryn Core only; the frame is not part of the generated wire schema. Message fram
 ### Oryn: secret registration
 
 - `{ id?, type: "oryn_register_secret", secretId: string, value: string, ephemeral?: boolean }` → `{ id: string, n?: number }`
+- `{ id?, type: "oryn_unregister_secret", secretId: string }` → `{ removed: boolean }`
 
 Oryn Core only. Authorizes `value` for the current session under `secretId`, the same grant the TUI makes when a pasted secret is saved or kept for the session (`AgentSession.registerNamedSecret`); the local secret vault is neither read nor written. Afterwards an `@s:<secretId>` in the text of a user message (`prompt`, `steer`, `follow_up`, `abort_and_prompt`) resolves to that secret: the user message stores a value-free `secret` atom in `richText`, the model sees a `$$SEC<k>$$` alias, and tools get the real value at execution. A text mention resolves against the session's registrations first, so an id registered with `ephemeral: true` (Oryn uses `e-xxxxxx` for thread-only secrets) resolves to its ephemeral atom (`{ type: "secret", id, n, ephemeral: true }`) instead of reporting an unknown secret.
 
@@ -279,6 +280,7 @@ Oryn Core only. Authorizes `value` for the current session under `secretId`, the
 4. Serial: the command is not backgrounded, and message commands start through the same serial queue, so a message frame written right after the register frame always sees the registration. The host does not have to wait for the response.
 5. Registrations live in memory only. A Core restart drops them, and a session change (`new_session`, `switch_session`, `open_session`, …) can drop them: the registry is rebuilt for the new transcript, and a named id comes back only from the local vault. The host re-registers the ids a message uses before sending it, and all of a thread's ids once the agent is ready.
 6. The value is never written to logs, responses or error messages.
+7. `oryn_unregister_secret` revokes a registered id (named or ephemeral), as `/secrets rm` does in the TUI (`obfuscator.removeNamedSecret`): placeholders minted for it no longer restore the value, and a later `@s:<secretId>` is looked up in the local vault only — when it is not there (Oryn never stores it there), Core emits an `Unknown secret @s:<secretId>` warning notice and the reference stays as plain text. The value is no longer masked either, unless the scanner or another registered id covers it. `removed` is `false` when the id was not registered; `secretId` is validated as for registration. It is serial too, and re-registering the id afterwards assigns a new ephemeral number.
 
 ### Oryn: mention candidate scope lock
 

@@ -2155,6 +2155,14 @@ export interface OrynRegisterSecretResult {
 	n?: number;
 }
 
+export interface OrynUnregisterSecretParams {
+	secretId: string;
+}
+
+export interface OrynUnregisterSecretResult {
+	removed: boolean;
+}
+
 export interface InspectJobOutputParams {
 	jobId: string;
 	streamId?: string;
@@ -2541,6 +2549,7 @@ export interface RpcWireCommands {
 	oryn_tool_call: { params: OrynToolCallParams; result: OrynToolCallResult };
 	oryn_tool_cancel: { params: OrynToolCancelParams; result: OrynToolCancelResult };
 	oryn_register_secret: { params: OrynRegisterSecretParams; result: OrynRegisterSecretResult };
+	oryn_unregister_secret: { params: OrynUnregisterSecretParams; result: OrynUnregisterSecretResult };
 	inspect_job_output: { params: InspectJobOutputParams; result: InspectJobOutputResult };
 	set_subagent_selection: { params: SetSubagentSelectionParams; result: SetSubagentSelectionResult };
 	steer_subagent: { params: SteerSubagentParams; result: undefined };

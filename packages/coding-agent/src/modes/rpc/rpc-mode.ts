@@ -272,7 +272,7 @@ import { handleOrynMarkSessionStart, handleOrynSelectModel } from "./oryn-model-
 import { type OrynModelSourceData } from "./oryn-model-source";
 import { OrynPlanModelController } from "./oryn-plan-model";
 import { createOrynPlanExecutionTiers } from "./oryn-plan-tiers";
-import { handleOrynRegisterSecret } from "./oryn-secrets";
+import { handleOrynRegisterSecret, handleOrynUnregisterSecret } from "./oryn-secrets";
 import { OrynShellPseudoProjector } from "./oryn-shell-pseudo";
 import { OrynToolExecutor } from "./oryn-tool-exec";
 import { handleOrynCancelJob, isOrynLoopPromptCandidate, orynPlanModeConflict } from "./oryn-ui-parity";
@@ -6032,6 +6032,14 @@ export async function runRpcMode(session: AgentSession, options: RpcModeOptions 
 					return success(id, "oryn_register_secret", await handleOrynRegisterSecret(session, command));
 				} catch (err) {
 					return error(id, "oryn_register_secret", err instanceof Error ? err.message : String(err));
+				}
+			}
+
+			case "oryn_unregister_secret": {
+				try {
+					return success(id, "oryn_unregister_secret", handleOrynUnregisterSecret(session, command));
+				} catch (err) {
+					return error(id, "oryn_unregister_secret", err instanceof Error ? err.message : String(err));
 				}
 			}
 

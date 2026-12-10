@@ -4577,6 +4577,12 @@ class WireClient:
             params["ephemeral"] = ephemeral
         return parse_oryn_register_secret_result(self._command("oryn_register_secret", params), "oryn_register_secret")
 
+    def oryn_unregister_secret(self, secret_id: str) -> bool:
+        """Oryn: revoke a secret registered with `oryn_register_secret` from this session; false when the id was not registered."""
+        params: dict[str, object] = {}
+        params["secretId"] = secret_id
+        return required(expect_object(self._command("oryn_unregister_secret", params), "oryn_unregister_secret"), "removed", decode_bool, "oryn_unregister_secret")
+
     def inspect_job_output(self, job_id: str, *, stream_id: str | None = None) -> InspectJobOutputResult:
         """Read a bounded tail for a background job and list its available output streams."""
         params: dict[str, object] = {}

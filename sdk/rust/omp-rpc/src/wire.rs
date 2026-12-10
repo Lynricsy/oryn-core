@@ -6217,6 +6217,17 @@ pub struct OrynRegisterSecretResult {
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct OrynUnregisterSecretParams {
+	#[serde(rename = "secretId")]
+	pub secret_id: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct OrynUnregisterSecretResult {
+	pub removed: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct InspectJobOutputParams {
 	#[serde(rename = "jobId")]
 	pub job_id: String,
@@ -8191,6 +8202,23 @@ impl Command for OrynRegisterSecretCommand {
 
 	fn decode(data: Option<Value>) -> Result<Self::Output, serde_json::Error> {
 		serde_json::from_value::<OrynRegisterSecretResult>(data.unwrap_or_else(|| Value::Object(Map::new())))
+	}
+}
+
+/// Oryn: revoke a secret registered with `oryn_register_secret` from this session; false when the id was not registered.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct OrynUnregisterSecretCommand {
+	#[serde(rename = "secretId")]
+	pub secret_id: String,
+}
+
+impl Command for OrynUnregisterSecretCommand {
+	const NAME: &'static str = "oryn_unregister_secret";
+	const TIMEOUT_MS: Option<u64> = None;
+	type Output = bool;
+
+	fn decode(data: Option<Value>) -> Result<Self::Output, serde_json::Error> {
+		serde_json::from_value::<OrynUnregisterSecretResult>(data.unwrap_or_else(|| Value::Object(Map::new()))).map(|result| result.removed)
 	}
 }
 

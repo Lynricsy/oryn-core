@@ -4,7 +4,7 @@ import { unregisterCustomApis } from "@oh-my-pi/pi-ai/api-registry";
 import { createMockModel, registerMockApi } from "@oh-my-pi/pi-ai/providers/mock";
 import { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
-import { handleOrynRegisterSecret } from "@oh-my-pi/pi-coding-agent/modes/rpc/oryn-secrets";
+import { handleOrynRegisterSecret, handleOrynUnregisterSecret } from "@oh-my-pi/pi-coding-agent/modes/rpc/oryn-secrets";
 import { RpcInputDispatcher, type RpcInputFrameDeps } from "@oh-my-pi/pi-coding-agent/modes/rpc/rpc-mode";
 import type { RpcCommand, RpcResponse } from "@oh-my-pi/pi-coding-agent/modes/rpc/rpc-types";
 import * as sdk from "@oh-my-pi/pi-coding-agent/sdk";
@@ -31,7 +31,7 @@ function userRichText(session: AgentSession): unknown[] {
 	return (user as { richText?: unknown[] } | undefined)?.richText ?? [];
 }
 
-describe("oryn_register_secret", () => {
+describe("oryn_register_secret / oryn_unregister_secret", () => {
 	const sessions = new Set<AgentSession>();
 	let dir: TempDir | undefined;
 	let authStorage: AuthStorage | undefined;
@@ -227,5 +227,40 @@ describe("oryn_register_secret", () => {
 		const failure = handleOrynRegisterSecret(session, { secretId: "github-token", value: NAMED_VALUE });
 		await expect(failure).rejects.toThrow("Secret protection is disabled");
 		await failure.catch(error => expect(String(error)).not.toContain(NAMED_VALUE));
+	});
+
+	it.each([
+		["github-token", false],
+		["e-abc123", true],
+	] as const)("unregistering %s stops @s: resolution and placeholder restoration", async (secretId, ephemeral) => {
+		const model = createMockModel({ handler: { content: ["ok"] } });
+		const session = await openSession(model);
+		const notices: string[] = [];
+		session.subscribe(event => {
+			if (event.type === "notice") notices.push(event.message);
+		});
+		await handleOrynRegisterSecret(session, { secretId, value: NAMED_VALUE, ephemeral });
+		const placeholder = session.obfuscator!.placeholderForNamedSecret(secretId)!;
+		expect(session.obfuscator!.deobfuscate(placeholder)).toBe(NAMED_VALUE);
+
+		expect(handleOrynUnregisterSecret(session, { secretId })).toEqual({ removed: true });
+		expect(handleOrynUnregisterSecret(session, { secretId })).toEqual({ removed: false });
+		expect(session.obfuscator!.deobfuscate(placeholder)).toBe(placeholder);
+
+		await session.prompt(`Use @s:${secretId}`);
+		// 本地密钥库里没有这个 id：提示 Unknown secret，引用原样留在正文里。
+		expect(notices.some(message => message.startsWith(`Unknown secret @s:${secretId}`))).toBe(true);
+		expect(userRichText(session).filter(part => typeof part !== "string")).toEqual([]);
+		const request = JSON.stringify(model.calls[0]?.context.messages);
+		expect(request).toContain(`Use @s:${secretId}`);
+		expect(request).not.toContain("$$SEC");
+	});
+
+	it("unregister of an unknown id is false; an invalid id is an error", async () => {
+		const session = await openSession(createMockModel());
+		expect(handleOrynUnregisterSecret(session, { secretId: "never-registered" })).toEqual({ removed: false });
+		expect(() => handleOrynUnregisterSecret(session, { secretId: "Bad Id" })).toThrow(
+			"oryn_unregister_secret requires a secretId",
+		);
 	});
 });

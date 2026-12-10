@@ -452,6 +452,17 @@
 				"clientOmit": []
 			},
 			{
+				"name": "oryn_unregister_secret",
+				"doc": "Oryn: revoke a secret registered with `oryn_register_secret` from this session; false when the id was not registered.",
+				"params": "OrynUnregisterSecretParams",
+				"result": "OrynUnregisterSecretResult",
+				"nullable": false,
+				"unwrap": "removed",
+				"timeoutMs": null,
+				"completion": null,
+				"clientOmit": []
+			},
+			{
 				"name": "inspect_job_output",
 				"doc": "Read a bounded tail for a background job and list its available output streams.",
 				"params": "InspectJobOutputParams",
@@ -8312,6 +8323,28 @@
 			},
 			"required": [
 				"id"
+			]
+		},
+		"OrynUnregisterSecretParams": {
+			"type": "object",
+			"properties": {
+				"secretId": {
+					"type": "string"
+				}
+			},
+			"required": [
+				"secretId"
+			]
+		},
+		"OrynUnregisterSecretResult": {
+			"type": "object",
+			"properties": {
+				"removed": {
+					"type": "boolean"
+				}
+			},
+			"required": [
+				"removed"
 			]
 		},
 		"InspectJobOutputParams": {
