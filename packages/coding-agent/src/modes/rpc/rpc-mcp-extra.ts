@@ -81,8 +81,7 @@ export function rpcMcpInputToServerConfig(input: RpcMcpServerInput): MCPServerCo
 	const normalizedPlatforms = Array.isArray(input.platforms)
 		? input.platforms.map(item => item.trim()).filter(item => item.length > 0)
 		: [];
-	const platforms =
-		normalizedPlatforms.length > 0 ? { platforms: normalizedPlatforms as NodeJS.Platform[] } : {};
+	const platforms = normalizedPlatforms.length > 0 ? { platforms: normalizedPlatforms as NodeJS.Platform[] } : {};
 	switch (input.transport) {
 		case "stdio":
 			return {

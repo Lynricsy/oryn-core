@@ -338,4 +338,40 @@ describe("prefix-aware idle compaction routing", () => {
 			maintenance.dispose();
 		}
 	});
+
+	it.each([
+		[true, 1],
+		[false, 0],
+	])("with `recap: %p`, compacts an idle session after generating %d recaps", async (recap, recaps) => {
+		const { session } = harness.create({
+			settings: {
+				"recap.enabled": true,
+				"recap.idleSeconds": 10,
+				"compaction.idleEnabled": true,
+				"compaction.idleMethodOrder": ["soft"],
+				"compaction.idleThresholdTokens": 1,
+				"compaction.idleTimeoutSeconds": IDLE_TIMEOUT_MS / 1000,
+			},
+		});
+		vi.spyOn(session, "getContextUsage").mockReturnValue({
+			tokens: 250_000,
+			contextWindow: 400_000,
+			percent: 62,
+		});
+		const runIdle = vi.spyOn(session, "runIdleCompaction").mockResolvedValue();
+		const runRecap = vi.spyOn(session, "runEphemeralTurn").mockRejectedValue(new Error("no reply"));
+		const messages = [userMessage("do it"), assistantMessage("done")];
+		session.agent.replaceMessages(messages);
+		const maintenance = new IdleMaintenance(session, { recap });
+		try {
+			vi.useFakeTimers();
+			session.agent.emitExternalEvent({ type: "agent_end", messages });
+			await flushSettlingCheck();
+			vi.advanceTimersByTime(IDLE_TIMEOUT_MS);
+			expect(runRecap).toHaveBeenCalledTimes(recaps);
+			expect(runIdle).toHaveBeenCalledTimes(1);
+		} finally {
+			maintenance.dispose();
+		}
+	});
 });

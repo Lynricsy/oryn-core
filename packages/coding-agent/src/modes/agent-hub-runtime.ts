@@ -141,8 +141,11 @@ export function sumSubagentTreeCost(args: {
  * a charge or missed its frame.
  */
 export function sessionTreeAiu(
-	usage: Pick<UsageStatistics, "aiuNano" | "aiuUnknownCalls">,
+	usage: Pick<UsageStatistics, "aiuNano" | "aiuReportedZero" | "aiuUnknownCalls">,
 	tree: AgentTreeSpend,
 ): AiuTotals | undefined {
-	return sessionAiu({ nano: usage.aiuNano, unknownCalls: usage.aiuUnknownCalls }, tree.aiu);
+	return sessionAiu(
+		{ nano: usage.aiuNano, unknownCalls: usage.aiuUnknownCalls, reportedZero: usage.aiuReportedZero },
+		tree.aiu,
+	);
 }

@@ -231,6 +231,14 @@ describe("o2ctl namespaces", () => {
 		expect(mounts.map(call => call.name)).toEqual(["local"]);
 	});
 
+	it("offers services to a desktop client's session", async () => {
+		const { session } = mcpSession();
+		const desktop: ToolSession = { ...session, backgroundLifecycle: "desktop" };
+		const help = await runO2ctlCommand(desktop, { ...request([]), argv: ["services", "--help"] }, BOTH);
+		expect(help.exitCode).toBe(0);
+		expect(help.stdout).toContain("o2ctl services add");
+	});
+
 	it("answers a disabled mcp namespace with usage naming the enabled ones", async () => {
 		const { session, mounts } = mcpSession();
 		const interactive: ToolSession = { ...session, backgroundLifecycle: "interactive" };

@@ -809,15 +809,7 @@ export default function() {
 
 	it("routes a provider's login-warning acceptance to the host before any auth URL (#19523)", async () => {
 		await using temp = await TempDir.create("@rpc-login-warning-");
-		const child = spawnChild(temp, [
-			CLI,
-			"--mode",
-			"rpc",
-			"--provider",
-			"anthropic",
-			"--model",
-			"claude-sonnet-4-5",
-		]);
+		const child = spawnChild(temp, [CLI, "--mode", "rpc", "--provider", "anthropic", "--model", "claude-sonnet-4-5"]);
 		const inputTitles: string[] = [];
 		const rpc = rpcClient(child, frame => {
 			if (frame.method !== "input") return undefined;

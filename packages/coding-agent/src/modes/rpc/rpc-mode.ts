@@ -28,7 +28,6 @@ import { resolveRoleChain } from "../../config/model-resolver";
 import { roleCandidatePool } from "../../config/model-roles";
 import { lookup as lookupSetting } from "../../config/registry";
 import { resolveConfigHeaders } from "../../config/resolve-config-value";
-import { clearPluginRootsAndCaches, resolveActiveProjectRegistryPath } from "../../discovery/helpers";
 import { isUnsafeSecretName } from "../../secrets/detect";
 import { generateEphemeralSecretId, normalizeSecretId } from "../../secrets/id";
 import { cfgSecretsEnabled, isSecretsPasteEnabled } from "../../secrets/settings";
@@ -260,7 +259,6 @@ import {
 	applyRpcShakeContext,
 } from "./rpc-session-actions";
 import { RpcSessionEventForwarder } from "./rpc-session-events";
-import { isSessionSettled } from "../../session/session-settle";
 import { type HostedComponentFactory, showHostedComponent } from "./rpc-custom-ui";
 import { applyRpcForkFrom, applyRpcSwitchLeaf } from "./rpc-session-extra";
 import { RpcSessionSettleWatcher, watchedScheduledTurnProbe } from "./rpc-session-settle";
@@ -2291,7 +2289,10 @@ export async function runRpcMode(session: AgentSession, options: RpcModeOptions 
 	const btw = new RpcBtwController(session, output);
 	const composerPrediction = new RpcComposerPrediction(session, output);
 	// A continuation abandoned while waiting leaves nothing to end the activity stretch: re-check settlement.
-	const goalController = new RpcGoalController(session, () => void settleWatcher.check());
+	const goalController = new RpcGoalController(session, () => {
+		void settleWatcher.check();
+		session.refreshIdleMaintenance();
+	});
 	// A scheduled or held goal turn will start a turn: every settle report treats it as busy,
 	// and any report of "not settled" for that reason is later closed by `session_settled`.
 	const goalTurnScheduled = watchedScheduledTurnProbe(
@@ -2908,6 +2909,14 @@ export async function runRpcMode(session: AgentSession, options: RpcModeOptions 
 			});
 			if (event.type === "agent_end") loopModeController.onAgentEnd();
 		});
+		// A desktop client keeps the session open between turns, so `compaction.idle*` applies as it does in the TUI.
+		if (setToolUIContext) {
+			session.enableIdleMaintenance({
+				recap: false,
+				isBlocked: () => collabController.isGuest,
+				scheduledTurn: () => goalController.continuationPending,
+			});
+		}
 		// A chat without settings of its own follows the `chat.*` defaults: announce a change,
 		// including one another process wrote to the config file, so the host re-reads them.
 		if (session.sessionManager.getHeader()?.kind === "chat") {
@@ -5510,8 +5519,9 @@ export async function runRpcMode(session: AgentSession, options: RpcModeOptions 
 							listSessionEphemeral: () =>
 								session.obfuscator
 									?.getNamedSecrets()
-									.flatMap(entry => (entry.ephemeral && entry.n !== undefined ? [{ id: entry.id, n: entry.n }] : [])) ??
-								[],
+									.flatMap(entry =>
+										entry.ephemeral && entry.n !== undefined ? [{ id: entry.id, n: entry.n }] : [],
+									) ?? [],
 						},
 					});
 				}
@@ -5570,7 +5580,11 @@ export async function runRpcMode(session: AgentSession, options: RpcModeOptions 
 			case "save_secret": {
 				const mode = cfgSecretsEnabled.get(session.settings);
 				if (!isSecretsPasteEnabled(mode)) {
-					return error(id, "save_secret", "Secret protection is disabled. Change secrets.enabled to save a secret.");
+					return error(
+						id,
+						"save_secret",
+						"Secret protection is disabled. Change secrets.enabled to save a secret.",
+					);
 				}
 				const value = typeof command.value === "string" ? command.value : "";
 				if (!value) return error(id, "save_secret", "A secret value cannot be empty.");
@@ -5590,7 +5604,11 @@ export async function runRpcMode(session: AgentSession, options: RpcModeOptions 
 							return error(id, "save_secret", "Invalid or unsafe secret name.");
 						}
 						if (normalized === normalizeSecretId(value) || isUnsafeSecretName(rawName, value)) {
-							return error(id, "save_secret", "The secret name resembles a secret value. Choose a different name.");
+							return error(
+								id,
+								"save_secret",
+								"The secret name resembles a secret value. Choose a different name.",
+							);
 						}
 						secretId = normalized;
 					}
@@ -5833,7 +5851,7 @@ export async function runRpcMode(session: AgentSession, options: RpcModeOptions 
 
 			case "tan": {
 				try {
-					return success(id, "tan", await startRpcTan(session, command.work));
+					return success(id, "tan", await startRpcTan(session, command.work, subagentEventBus));
 				} catch (err: unknown) {
 					return error(id, "tan", err instanceof Error ? err.message : String(err));
 				}

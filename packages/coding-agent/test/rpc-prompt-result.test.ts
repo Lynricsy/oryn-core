@@ -757,7 +757,10 @@ describe("RpcPromptResults", () => {
 		// Agent loop stripped the failed post-tool assistant message, leaving only the prior toolUse turn.
 		results.observe(
 			agentEnd([
-				assistant({ stopReason: "toolUse", content: [{ type: "toolCall", id: "t1", name: "read", arguments: {} }] }),
+				assistant({
+					stopReason: "toolUse",
+					content: [{ type: "toolCall", id: "t1", name: "read", arguments: {} }],
+				}),
 				{ role: "toolResult", toolCallId: "t1", toolName: "read", content: [], isError: false, timestamp: 1 },
 			]),
 		);

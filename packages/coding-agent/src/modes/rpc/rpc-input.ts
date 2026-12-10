@@ -54,7 +54,8 @@ export async function readRpcInputFrames(
 	maxRecordBytesOrSignal: number | AbortSignal = MAX_RPC_REASSEMBLED_BYTES,
 	signalArg?: AbortSignal,
 ): Promise<void> {
-	const maxRecordBytes = typeof maxRecordBytesOrSignal === "number" ? maxRecordBytesOrSignal : MAX_RPC_REASSEMBLED_BYTES;
+	const maxRecordBytes =
+		typeof maxRecordBytesOrSignal === "number" ? maxRecordBytesOrSignal : MAX_RPC_REASSEMBLED_BYTES;
 	const signal = typeof maxRecordBytesOrSignal === "number" ? signalArg : maxRecordBytesOrSignal;
 	const decoder = new TextDecoder("utf-8", { fatal: true });
 	const parseRecord = (bytes: Uint8Array): void => {

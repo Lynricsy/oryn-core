@@ -149,6 +149,8 @@ describe("RPC model catalog freshness", () => {
 			cwd: packageRoot,
 			env: {
 				...Bun.env,
+				// Test processes never reach the network, and this one has to reach the local server.
+				PI_TEST_RUNTIME: "0",
 				PI_CODING_AGENT_DIR: agentDir.path(),
 				PI_NO_PTY: "1",
 				PI_NO_TITLE: "1",

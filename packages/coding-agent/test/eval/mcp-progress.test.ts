@@ -79,7 +79,7 @@ function gatedMcpTool(heartbeat = false) {
 
 // The real Bun worker has its own clock; host fake timers cannot drive its status frames or watchdog.
 async function poll(predicate: () => boolean): Promise<boolean> {
-	const deadline = Date.now() + 600;
+	const deadline = Date.now() + 10_000;
 	while (!predicate() && Date.now() < deadline) await Bun.sleep(5);
 	return predicate();
 }

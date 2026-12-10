@@ -245,8 +245,9 @@ When a shell command returns, any jobs it leaves running (such as `cmd &` or
 open, even with `--wait-async`. Use `wait` before answering if you need their results.
 
 Interactive sessions stop unregistered background work at session end, even
-with `nohup` or `disown`. Print, JSON, RPC, and ACP do not perform this cleanup
-and do not offer `o2ctl services`. Shell builtins still running in the background
+with `nohup` or `disown`. Print, JSON, RPC, and ACP do not perform this cleanup.
+Of those, only `--mode rpc-ui` offers `o2ctl services` and lets a finished
+background job start a new turn. Shell builtins still running in the background
 end when omp exits. Named services launched with bash's `name` option are
 available in every mode when `launch.enabled` is on.
 

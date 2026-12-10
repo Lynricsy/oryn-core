@@ -19,6 +19,12 @@
 - RPC `get_usage` keeps each account's own label and merges duplicate quota reports from different routes without combining separate organizations ([#72](https://github.com/nornzach/oh-my-pi-gui/issues/72)).
 - RPC hosts can remove a global settings override again, restoring the value from the remaining configuration layers.
 - Custom compiled distributions can include their HTML session viewer so exports open without an upstream-hosted viewer release.
+- Background shell jobs resume the conversation when they finish in a desktop session, where `o2ctl services` is available again.
+- Idle compaction (`compaction.idleEnabled`) runs in desktop sessions.
+- Desktop clients follow a `/tan` run's progress as it works.
+- Cancelling an SSH connection attempt no longer waits for a stalled `ssh` configuration lookup.
+- Model discovery no longer reports itself finished while the startup catalog is still loading.
+- The headless browser reports the same languages from web workers as from the page on systems whose language isn't US English.
 
 ## [19.4.11] - 2026-12-10
 

@@ -219,10 +219,7 @@ export async function buildRpcMcpServersResult(session: AgentSession): Promise<R
 		const drop = drops?.get(name);
 		const platformDrop = drop?.kind === "platform" ? drop : undefined;
 		const platformMismatch =
-			!forced &&
-			status === "disconnected" &&
-			rawPlatforms !== undefined &&
-			!rawPlatforms.includes(process.platform);
+			!forced && status === "disconnected" && rawPlatforms !== undefined && !rawPlatforms.includes(process.platform);
 		const platformSkipped = platformDrop !== undefined || platformMismatch;
 		const platformReason =
 			platformDrop?.reason ??

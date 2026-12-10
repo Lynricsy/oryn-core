@@ -30,6 +30,7 @@ import {
 	type JobNotify,
 } from "../../async/job-manager";
 import type { JobOutputLines, JobOutputReadRequest, JobOutputStreamInfo, JobResultTail } from "../../async/job-output";
+import type { BackgroundLifecycle } from "../../exec/background-lifecycle";
 import type { JobWidgetBrief } from "../../job-widgets/types";
 import type { HandedOffJob } from "../../session/agent-session-types";
 import type { RpcMethod } from "../rpc";
@@ -155,7 +156,7 @@ export type AsyncJobManagerProtocol = {
 	latestGeneration: RpcMethod<[], number>;
 	retireShellJob: RpcMethod<[id: string, generation: number], boolean>;
 	notifyJob: RpcMethod<[batch: JobNotify], void>;
-	closeOwnerJobs: RpcMethod<[ownerId: string, lifecycle: "interactive" | "externalHost", reason?: unknown], void>;
+	closeOwnerJobs: RpcMethod<[ownerId: string, lifecycle: BackgroundLifecycle, reason?: unknown], void>;
 	listOutputs: RpcMethod<[id: string, generation: number], readonly JobOutputStreamInfo[] | undefined>;
 	readOutputLines: RpcMethod<
 		[id: string, stream: number, request: JobOutputReadRequest, generation: number],

@@ -261,8 +261,7 @@ export class RpcPromptResults {
 		this.#failedAutoRetryError = undefined;
 		if (this.#open.size === 0) return;
 		// A request the cost gate refused during this run is its outcome, whatever message ended it.
-		const outcome =
-			this.#costCapOutcome(this.#refusalAtRunStart) ?? runOutcome(event.messages, failedAutoRetryError);
+		const outcome = this.#costCapOutcome(this.#refusalAtRunStart) ?? runOutcome(event.messages, failedAutoRetryError);
 		// A joined prompt with no message of its own on a queue waits until no steer/follow-up stays queued.
 		const queueDrained = this.#session.queuedMessageCount === 0;
 		for (const [ticket, open] of this.#open) {

@@ -99,52 +99,53 @@ describe("upgradeJsonSchemaTo202012", () => {
 describe.each([["normalizeSchemaForGoogle", normalizeSchemaForGoogle]] as const)(
 	"empty enum values on %s",
 	(_name, normalize) => {
-	type Normalized = { properties: Record<string, Record<string, unknown>>; required?: string[] };
+		type Normalized = { properties: Record<string, Record<string, unknown>>; required?: string[] };
 
-	it("drops them so Gemini doesn't reject the request, and leaves a valid enum alone", () => {
-		const { properties } = normalize({
-			type: "object",
-			properties: {
-				kind: { type: "string", enum: ["", "cron", "once"] },
-				only: { type: "string", enum: [""] },
-				mode: { type: "string", enum: ["read", "write"] },
-				literal: { const: "" },
-				list: { type: "array", items: { type: "string", enum: ["", "a"] } },
-			},
-		}) as Normalized;
+		it("drops them so Gemini doesn't reject the request, and leaves a valid enum alone", () => {
+			const { properties } = normalize({
+				type: "object",
+				properties: {
+					kind: { type: "string", enum: ["", "cron", "once"] },
+					only: { type: "string", enum: [""] },
+					mode: { type: "string", enum: ["read", "write"] },
+					literal: { const: "" },
+					list: { type: "array", items: { type: "string", enum: ["", "a"] } },
+				},
+			}) as Normalized;
 
-		expect(properties.kind).toEqual({ type: "string", enum: ["cron", "once"] });
-		expect(properties.only).toEqual({ type: "string" });
-		expect(properties.mode).toEqual({ type: "string", enum: ["read", "write"] });
-		expect(properties.literal).not.toHaveProperty("enum");
-		expect(properties.list.items).toEqual({ type: "string", enum: ["a"] });
-	});
+			expect(properties.kind).toEqual({ type: "string", enum: ["cron", "once"] });
+			expect(properties.only).toEqual({ type: "string" });
+			expect(properties.mode).toEqual({ type: "string", enum: ["read", "write"] });
+			expect(properties.literal).not.toHaveProperty("enum");
+			expect(properties.list.items).toEqual({ type: "string", enum: ["a"] });
+		});
 
-	it("stops requiring a field that listed the empty value, so a model can decline to set it", () => {
-		const schema = normalize({
-			type: "object",
-			properties: {
-				action: { type: "string", enum: ["list", "update"] },
-				title: { type: "string" },
-				scheduleKind: { type: "string", enum: ["", "cron"] },
-				choice: { anyOf: [{ const: "" }, { const: "a" }] },
-			},
-			required: ["action", "title", "scheduleKind", "choice"],
-		}) as Normalized;
+		it("stops requiring a field that listed the empty value, so a model can decline to set it", () => {
+			const schema = normalize({
+				type: "object",
+				properties: {
+					action: { type: "string", enum: ["list", "update"] },
+					title: { type: "string" },
+					scheduleKind: { type: "string", enum: ["", "cron"] },
+					choice: { anyOf: [{ const: "" }, { const: "a" }] },
+				},
+				required: ["action", "title", "scheduleKind", "choice"],
+			}) as Normalized;
 
-		expect(schema.required).toEqual(["action", "title"]);
-	});
+			expect(schema.required).toEqual(["action", "title"]);
+		});
 
-	it("drops `required` entirely when no field is left in it", () => {
-		const schema = normalize({
-			type: "object",
-			properties: { kind: { type: "string", enum: ["", "cron"] } },
-			required: ["kind"],
-		}) as Normalized;
+		it("drops `required` entirely when no field is left in it", () => {
+			const schema = normalize({
+				type: "object",
+				properties: { kind: { type: "string", enum: ["", "cron"] } },
+				required: ["kind"],
+			}) as Normalized;
 
-		expect(schema).not.toHaveProperty("required");
-	});
-});
+			expect(schema).not.toHaveProperty("required");
+		});
+	},
+);
 
 describe("empty enum values outside Google", () => {
 	const input = {

@@ -40,7 +40,10 @@ function createRpcHost(output: (event: object) => void = () => {}): RpcCollabCon
 	return controller;
 }
 
-async function joinAsGuest(link: string, name: string): Promise<{ socket: CollabSocket; nextFrame(): Promise<CollabFrame> }> {
+async function joinAsGuest(
+	link: string,
+	name: string,
+): Promise<{ socket: CollabSocket; nextFrame(): Promise<CollabFrame> }> {
 	const parsed = parseCollabLink(link);
 	if ("error" in parsed) throw new Error(parsed.error);
 	const writeToken = parsed.writeToken ? Buffer.from(parsed.writeToken).toString("base64url") : undefined;

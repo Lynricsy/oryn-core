@@ -51,6 +51,7 @@ import type { WorkPoolYieldItem } from "../task/workpool-yield";
 import type { EventBus } from "../utils/event-bus";
 import { WebSearchTool } from "../web/search";
 import type { WorkspaceTree } from "../workspace-tree";
+import type { BackgroundLifecycle } from "../exec/background-lifecycle";
 import { DSM_REFERENCES, type DsmReferenceOwner } from "../disasm/reference-owner";
 import { AskTool } from "./ask";
 import { AstEditTool } from "./ast-edit";
@@ -198,7 +199,7 @@ export interface ToolSession {
 	/** Allow ordinary bash/eval calls to promote after their foreground window (default true). */
 	timedPromotion?: boolean;
 	/** Inherited from the root host, including in subagents. Omitted by headless embeddings. */
-	readonly backgroundLifecycle?: "interactive" | "externalHost";
+	readonly backgroundLifecycle?: BackgroundLifecycle;
 	/** A subagent that cannot hand off must finish its anonymous jobs. */
 	readonly strictJobScope?: boolean;
 	/** Whether this session has begun disposal. */

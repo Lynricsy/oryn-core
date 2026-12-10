@@ -770,6 +770,8 @@ export function buildHeadlessLaunchArgs(
 		// Chromium 157 removed `WebMCPTesting`, which used to imply `WebMCP`.
 		"--enable-features=WebMCP,WebMCPTesting,DevToolsWebMCPSupport",
 		`--window-size=${window.width},${window.height}`,
+		// Workers ignore the page's language override and would report the system's languages instead.
+		`--accept-lang=${STEALTH_ACCEPT_LANGUAGE}`,
 		...RENDERER_PRIORITY_ARGS,
 	];
 	if (features.headless) launchArgs.push(headlessScreenInfo(window, platform));

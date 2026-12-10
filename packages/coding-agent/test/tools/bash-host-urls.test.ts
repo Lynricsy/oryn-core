@@ -114,7 +114,7 @@ describe("hostCommandUrls", () => {
 	});
 });
 
-type InteractiveUi = Pick<NonNullable<AgentToolContext["ui"]>, "custom">;
+type InteractiveUi = Pick<NonNullable<AgentToolContext["ui"]>, "custom" | "supportsCustom">;
 
 /** A UI whose `custom()` runs the pty console's factory on a headless 100×30 host and resolves with its result. */
 function headlessUi(): InteractiveUi {
@@ -128,7 +128,7 @@ function headlessUi(): InteractiveUi {
 		);
 		return promise;
 	};
-	return { custom };
+	return { custom, supportsCustom: true };
 }
 
 const ptyUnavailable = process.platform === "win32" || Bun.env.PI_NO_PTY === "1" || !fs.existsSync("/bin/bash");

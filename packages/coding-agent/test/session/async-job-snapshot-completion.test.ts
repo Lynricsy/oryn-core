@@ -9,7 +9,7 @@ import { useSessionHarness } from "../helpers/agent-session-8";
 
 describe.skipIf(process.platform === "win32")("native shell children on session dispose", () => {
 	const harness = useSessionHarness();
-	it.each(["interactive", "externalHost"] as const)(
+	it.each(["interactive", "desktop", "externalHost"] as const)(
 		"applies the %s policy to an unregistered nohup job",
 		async lifecycle => {
 			const manager = new AsyncJobManager({ backgroundLifecycle: lifecycle });
@@ -56,6 +56,54 @@ describe.skipIf(process.platform === "win32")("native shell children on session 
 			}
 		},
 	);
+
+	// A desktop client shows the conversation live, so the agent may end its turn and be resumed by the
+	// result; a script has taken the final answer and left.
+	it.each([
+		["desktop", "resumes"],
+		["externalHost", "does not resume"],
+	] as const)("on a %s, a job that fails after the final answer %s the session", async (lifecycle, outcome) => {
+		const manager = new AsyncJobManager({ backgroundLifecycle: lifecycle });
+		const sessionManager = SessionManager.inMemory(harness.cwd);
+		const tools: ToolSession = {
+			settings: Settings.isolated(),
+			asyncJobManager: manager,
+			backgroundLifecycle: lifecycle,
+			cwd: harness.cwd,
+			hasUI: false,
+			getAgentId: () => "Main",
+			getSessionId: () => sessionManager.getSessionId(),
+			getSessionFile: () => null,
+			getSessionSpawns: () => "*",
+		};
+		const resumed = Promise.withResolvers<void>();
+		const { session } = harness.create({
+			sessionManager,
+			mock: {
+				handler: () => {
+					resumed.resolve();
+					return { content: ["Looking into it."] };
+				},
+			},
+			config: { agentId: "Main", asyncJobManager: manager, evalToolSession: tools },
+		});
+		try {
+			await new BashTool(tools).execute("launch", { command: "(sleep 0.05; exit 4) &" });
+			await manager.waitForAll();
+			if (outcome === "resumes") {
+				await resumed.promise;
+				await session.waitForRunEnd();
+				expect(JSON.stringify(session.messages)).toContain("exit 4");
+			} else {
+				await manager.drainDeliveries({ timeoutMs: 2_000 });
+				await session.waitForIdle();
+				expect(session.messages).toEqual([]);
+			}
+		} finally {
+			await session.dispose();
+			await manager.dispose();
+		}
+	});
 });
 
 // Extensions read a running subagent's completion self-estimate off the snapshot; a collided job id

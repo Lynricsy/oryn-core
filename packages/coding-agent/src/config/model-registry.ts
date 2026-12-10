@@ -1537,7 +1537,8 @@ export class ModelRegistry {
 							error: error instanceof Error ? error.message : String(error),
 						});
 					} finally {
-						this.#markInitialRefreshSettled();
+						// A chained startup replay still has to run before the first refresh counts as settled.
+						if (this.#backgroundRefresh === drainPromise) this.#markInitialRefreshSettled();
 					}
 				}
 			})

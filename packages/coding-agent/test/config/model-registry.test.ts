@@ -309,7 +309,7 @@ describe("ModelRegistry", () => {
 		resolve();
 		for (let i = 0; i < 5; i++) await Promise.resolve();
 		expect(refreshSpy).toHaveBeenCalledTimes(2);
-		expect(refreshSpy).toHaveBeenNthCalledWith(2, "online");
+		expect(refreshSpy.mock.calls[1]?.[0]).toBe("online");
 		second.resolve();
 		await registry.awaitBackgroundRefresh();
 

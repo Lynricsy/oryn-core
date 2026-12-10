@@ -2246,7 +2246,7 @@ export async function runRootCommand(
 				allowSessionModelFallback: isInteractive,
 				settingsApproval: isInteractive,
 				tuiTranscript: isInteractive,
-				backgroundLifecycle: isInteractive ? "interactive" : "externalHost",
+				backgroundLifecycle: isInteractive ? "interactive" : mode === "rpc-ui" ? "desktop" : "externalHost",
 				printMode: !isInteractive && !isProtocolMode,
 				// An rpc-ui host shows session titles, as the TUI does, and has no way to name a session itself.
 				autoTitle: isInteractive || mode === "rpc-ui",
@@ -2514,8 +2514,7 @@ export async function runRootCommand(
 				const previous = desktopPreset;
 				if (previous) {
 					cfgModelRoles.clearOverride(settingsInstance);
-					if (previous.defaultThinkingLevel !== undefined)
-						cfgDefaultThinkingLevel.clearOverride(settingsInstance);
+					if (previous.defaultThinkingLevel !== undefined) cfgDefaultThinkingLevel.clearOverride(settingsInstance);
 				}
 				desktopPreset = restoreSessionPreset(settingsInstance, manager);
 				if (!previous && !desktopPreset) return false;
@@ -2707,9 +2706,7 @@ export async function runRootCommand(
 			const { runRpcMode } = await import("./modes/rpc/rpc-mode");
 			const advisorConfigWarnings = session.getAdvisorConfigWarnings();
 			if (advisorConfigWarnings.length > 0) {
-				session.configWarnings.push(
-					`WATCHDOG.yml: ${sanitizeDisplayWarnings(advisorConfigWarnings).join("; ")}`,
-				);
+				session.configWarnings.push(`WATCHDOG.yml: ${sanitizeDisplayWarnings(advisorConfigWarnings).join("; ")}`);
 			}
 			for (const notify of notifs) {
 				if (notify && notify.kind !== "info") session.configWarnings.push(notify.message);

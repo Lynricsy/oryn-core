@@ -165,7 +165,7 @@ export async function runEvalShell(args: unknown, options: EvalShellBridgeOption
 	});
 	if (truncated) chunks.push(`\n[output truncated: sh() keeps the first ${MAX_OUTPUT_CHARS} characters]\n`);
 	const promoted = result.backgroundJobs?.length
-		? shellJobNotice(result.backgroundJobs, session.backgroundLifecycle === "interactive")
+		? shellJobNotice(result.backgroundJobs, session.backgroundLifecycle)
 		: undefined;
 	if (promoted) chunks.push("\n\n", promoted);
 	const output = chunks.join("");

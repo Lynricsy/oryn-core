@@ -463,8 +463,14 @@ describe("AgentSession derived queued custom display", () => {
 		});
 
 		expect(session.clearQueueWithDelivery()).toEqual([
-			{ text: "older follow-up", images: undefined, mode: "followUp", timestamp: 100 },
-			{ text: "newer steer", images: undefined, mode: "steer", timestamp: 200 },
+			{
+				text: "older follow-up",
+				richText: ["older follow-up"],
+				images: undefined,
+				mode: "followUp",
+				timestamp: 100,
+			},
+			{ text: "newer steer", richText: ["newer steer"], images: undefined, mode: "steer", timestamp: 200 },
 		]);
 		expect(session.agent.hasQueuedMessages()).toBe(false);
 	});

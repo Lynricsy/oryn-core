@@ -113,7 +113,7 @@ describe("BashTool execution results", () => {
 		const text = output(result);
 		expect(result.isError).toBeFalsy();
 		expect(text).toContain("pty-fallback-ok");
-		expect(text).toContain("pty requested but unavailable");
+		expect(text).toContain("[pty unavailable; ran without]");
 	});
 
 	it("runs a pty request in the RPC host's terminal with an interactive environment", async () => {
@@ -134,7 +134,7 @@ describe("BashTool execution results", () => {
 
 		const text = output(result);
 		expect(text).toContain("host-terminal-ok");
-		expect(text).not.toContain("pty requested but unavailable");
+		expect(text).not.toContain("[pty unavailable; ran without]");
 		expect(requests).toHaveLength(1);
 		expect(requests[0]).toMatchObject({ command: "sudo true", env: { TERM: "xterm-256color" } });
 		// A user is at the keyboard: the non-interactive guards are gone.

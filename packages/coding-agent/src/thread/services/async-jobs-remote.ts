@@ -34,6 +34,7 @@ import type {
 } from "../../async/job-manager";
 import type { JobOutputSet, JobResultTail } from "../../async/job-output";
 import { TailCursorStore } from "../../async/wait-output";
+import type { BackgroundLifecycle } from "../../exec/background-lifecycle";
 import type { JobTextSource, JobWidgetInputs, JobWidgetRegistry } from "../../job-widgets/types";
 import { type RemoteObject, remoteClass } from "../rpc";
 import {
@@ -399,7 +400,7 @@ export class RemoteAsyncJobManager
 		this.#remote.callSync("cancelAll", filter, toWireReason(reason));
 	}
 
-	closeOwnerJobs(ownerId: string, lifecycle: "interactive" | "externalHost", reason?: unknown): void {
+	closeOwnerJobs(ownerId: string, lifecycle: BackgroundLifecycle, reason?: unknown): void {
 		this.#remote.callSync("closeOwnerJobs", ownerId, lifecycle, toWireReason(reason));
 	}
 

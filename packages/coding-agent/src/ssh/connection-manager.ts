@@ -732,18 +732,16 @@ export async function buildRemoteCommand(
 
 let registered = false;
 
-async function waitForPendingConnection(pending: Promise<void>, signal?: AbortSignal): Promise<void> {
-	if (!signal) {
-		await pending;
-		return;
-	}
+/** Wait for work other callers share, so `signal` gives up this caller's wait without stopping the work. */
+async function waitForShared<T>(pending: Promise<T>, signal?: AbortSignal): Promise<T> {
+	if (!signal) return await pending;
 	signal.throwIfAborted();
-	const aborted = Promise.withResolvers<void>();
+	const aborted = Promise.withResolvers<never>();
 	const onAbort = () =>
 		aborted.reject(signal.reason instanceof Error ? signal.reason : new Error("SSH connection aborted"));
 	signal.addEventListener("abort", onAbort, { once: true });
 	try {
-		await Promise.race([pending, aborted.promise]);
+		return await Promise.race([pending, aborted.promise]);
 	} finally {
 		signal.removeEventListener("abort", onAbort);
 	}
@@ -779,7 +777,7 @@ export async function ensureConnection(host: SSHConnectionTarget, signal?: Abort
 	}
 	const pending = pendingConnections.get(key);
 	if (pending) {
-		await waitForPendingConnection(pending, signal);
+		await waitForShared(pending, signal);
 		return;
 	}
 
@@ -796,7 +794,7 @@ export async function ensureConnection(host: SSHConnectionTarget, signal?: Abort
 		}
 
 		const target = buildSshTarget(host.username, host.host);
-		const owner = await resolveControlPathOwner(host);
+		const owner = await waitForShared(resolveControlPathOwner(host), signal);
 		if (owner === "none") {
 			// Multiplexing turned off mid-session: stop the master omp started for the previous target.
 			const previous = activeHosts.get(key);

@@ -2,6 +2,7 @@
 import * as fs from "node:fs/promises";
 import type { ShellCommandRequest, ShellCommandResult } from "@oh-my-pi/pi-natives";
 import { isEnoent } from "@oh-my-pi/pi-utils";
+import { resumesForJobs } from "../exec/background-lifecycle";
 import type { ToolSession } from "../tools";
 import {
 	adoptService,
@@ -22,9 +23,9 @@ export function canLaunchNamed(session: ToolSession): boolean {
 	return cfgLaunchEnabled.get(session.settings) && (session.isToolActive?.("bash") ?? true);
 }
 
-/** Only an interactive host manages or adopts processes through the shell namespace. */
+/** Only a host with a user at it manages or adopts processes through the shell namespace. */
 export function canManageServices(session: ToolSession): boolean {
-	return session.backgroundLifecycle === "interactive" && canLaunchNamed(session);
+	return resumesForJobs(session.backgroundLifecycle) && canLaunchNamed(session);
 }
 
 /** `o2ctl services` usage lines, without the `usage:` lead. */

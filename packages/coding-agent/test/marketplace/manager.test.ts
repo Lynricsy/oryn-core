@@ -659,7 +659,12 @@ describe("MarketplaceManager", () => {
 	it("rejects a second catalog id that would replace an installed runtime package", async () => {
 		await installHelloIn("user");
 		await manager.addMarketplace(
-			namedMarketplace(path.join(root, "colliding-marketplace"), "other-marketplace", "other-plugin", "hello-plugin"),
+			namedMarketplace(
+				path.join(root, "colliding-marketplace"),
+				"other-marketplace",
+				"other-plugin",
+				"hello-plugin",
+			),
 		);
 
 		await expect(manager.installPlugin("other-plugin", "other-marketplace")).rejects.toThrow(
@@ -864,9 +869,7 @@ describe("MarketplaceManager", () => {
 		}
 
 		const registeredNames = async () =>
-			(await readMarketplacesRegistry(path.join(root, "marketplaces.json"))).marketplaces
-				.map(m => m.name)
-				.sort();
+			(await readMarketplacesRegistry(path.join(root, "marketplaces.json"))).marketplaces.map(m => m.name).sort();
 
 		afterEach(() => fetchSpy?.mockRestore());
 

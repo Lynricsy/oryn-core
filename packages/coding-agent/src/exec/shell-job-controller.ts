@@ -9,6 +9,7 @@ import {
 } from "../async/job-manager";
 import { jobOutputSources, primaryOutputSource, RESULT_TAIL_LINES, shellJobOutputs } from "../async/job-output";
 import { type NotifyAllowance, type NotifyPattern, OutputNotifier } from "../async/notify";
+import { type BackgroundLifecycle, resumesForJobs } from "./background-lifecycle";
 import bashPromoted from "../prompts/tools/bash-promoted.md" with { type: "text" };
 import type { ToolSession } from "../tools/registry";
 import { formatTimeoutNotice } from "../tools/details/bash";
@@ -30,7 +31,7 @@ export interface ShellJobLaunch {
 	strictScope: boolean;
 	/** In strict scope even the default (or a capped zero) shares the effective, pausable root deadline. */
 	commandDeadline?: ShellDeadline;
-	lifecycle: "interactive" | "externalHost";
+	lifecycle: BackgroundLifecycle;
 	notify?: NotifyPattern;
 	notifyAllowance?: NotifyAllowance;
 	openAsyncNotify?: ToolSession["openAsyncNotify"];
@@ -95,7 +96,7 @@ export interface PublishedShellJob {
 	readonly streams: boolean;
 }
 
-export function shellJobNotice(jobs: readonly PublishedShellJob[], interactive: boolean): string {
+export function shellJobNotice(jobs: readonly PublishedShellJob[], lifecycle: BackgroundLifecycle | undefined): string {
 	const now = Date.now();
 	return prompt
 		.render(bashPromoted, {
@@ -109,7 +110,8 @@ export function shellJobNotice(jobs: readonly PublishedShellJob[], interactive: 
 						? "no deadline"
 						: `deadline in ${formatDuration(Math.max(0, deadlineAt - now))}`,
 			})),
-			interactive,
+			interactive: lifecycle === "interactive",
+			desktop: lifecycle === "desktop",
 		})
 		.trim();
 }
@@ -190,7 +192,7 @@ export class ShellJobController {
 		// starve every fork of a busy shell until its foreground command finished.
 		if (shell && launch) {
 			transport(shell);
-			if (launch.lifecycle === "interactive") this.#launches.set(shell, launch);
+			if (resumesForJobs(launch.lifecycle)) this.#launches.set(shell, launch);
 		}
 		return {
 			jobLimit: this.manager.availableSlots,
@@ -253,7 +255,7 @@ export class ShellJobController {
 		const label = formatAsyncJobLabel(command);
 		const streams = shell.jobStreams(token) ?? undefined;
 		const outputs = shellJobOutputs(shell, token, launch.sanitize);
-		const holdsRun = launch.lifecycle === "interactive" && (launch.strictScope || launch.timeout.kind === "finite");
+		const holdsRun = resumesForJobs(launch.lifecycle) && (launch.strictScope || launch.timeout.kind === "finite");
 		const parent = launch.parentJobId ? manager.getJob(launch.parentJobId) : undefined;
 		if (launch.parentJobId && !parent) throw new Error(RETIRED_SHELL_PARENT);
 		const ownerId = parent ? parent.ownerId : launch.ownerId;
@@ -304,7 +306,7 @@ export class ShellJobController {
 								{ ...launch, parentJobId: jobId },
 								deadlineAt,
 							);
-							text += `\n\n${shellJobNotice(children, launch.lifecycle === "interactive")}`;
+							text += `\n\n${shellJobNotice(children, launch.lifecycle)}`;
 						}
 					}
 					try {

@@ -24,6 +24,7 @@ import {
 	liveOwnedServiceNames,
 	waitForOwnedServiceCompletion,
 } from "../launch/services";
+import { resumesForJobs } from "../exec/background-lifecycle";
 import { USER_AWAIT_ID } from "../registry/agent-awaits";
 import type { AgentRegistryApi } from "../registry/agent-registry";
 import type { PromptCacheEntry } from "../session/cache-warmer";
@@ -371,7 +372,7 @@ export class WaitTool implements AgentTool<typeof waitSchema, CoordinationDetail
 		if (idleTimeout !== this.#descriptionFor) {
 			this.#description = prompt.render(waitDescription, {
 				endTurn: this.#endTurn,
-				externalHost: this.session.backgroundLifecycle !== "interactive",
+				externalHost: !resumesForJobs(this.session.backgroundLifecycle),
 				subagent: (this.session.taskDepth ?? 0) > 0,
 				ladder: idleTimeout === "ladder",
 				untilNews: idleTimeout === "none",
@@ -763,7 +764,7 @@ export class WaitTool implements AgentTool<typeof waitSchema, CoordinationDetail
 					const report = result.content.find(block => block.type === "text")?.text ?? "";
 					const blocking = this.#blockedOnIdleCaller(messaging, jobs, serviceRunning);
 					const watchedOnly =
-						this.session.backgroundLifecycle !== "interactive" && liveJobs.every(job => job.holdsRun === false);
+						!resumesForJobs(this.session.backgroundLifecycle) && liveJobs.every(job => job.holdsRun === false);
 					const text = `${report}\n\n${elapsedReport("No job finished", span, this.#endTurn, blocking, watchedOnly)}`;
 					const picks = elapsedTails?.picks.filter(pick =>
 						liveJobs.some(job => job.id === pick.key.jobId && job.generation === pick.key.generation),
@@ -795,7 +796,7 @@ export class WaitTool implements AgentTool<typeof waitSchema, CoordinationDetail
 							this.#endTurn,
 							blocking,
 						)
-					: `${elapsedReport("No service finished", span, this.#endTurn, blocking, this.session.backgroundLifecycle !== "interactive")} Read ${idList(liveOwnedServiceNames(this.session).map(name => `proc://${name}`)) || "proc://"} for status and logs.`;
+					: `${elapsedReport("No service finished", span, this.#endTurn, blocking, !resumesForJobs(this.session.backgroundLifecycle))} Read ${idList(liveOwnedServiceNames(this.session).map(name => `proc://${name}`)) || "proc://"} for status and logs.`;
 				// A wait that ran out with nothing to report is an idle poll.
 				const result: AgentToolResult<CoordinationDetails> = {
 					content: [{ type: "text", text }],

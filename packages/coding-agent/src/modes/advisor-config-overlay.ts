@@ -36,10 +36,7 @@ export interface AdvisorConfigOverlayHost {
 }
 
 /** Load the project WATCHDOG.yml and build its reactive editor node; `close` runs when the user leaves it. */
-export async function createAdvisorConfigOverlay(
-	host: AdvisorConfigOverlayHost,
-	close: () => void,
-): Promise<JSXNode> {
+export async function createAdvisorConfigOverlay(host: AdvisorConfigOverlayHost, close: () => void): Promise<JSXNode> {
 	const { session, settings, cwd } = host;
 	const agentDir = getAgentDir() ?? getProjectDir();
 	const initialScope: AdvisorConfigScope = "project";

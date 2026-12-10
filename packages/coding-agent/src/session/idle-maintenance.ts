@@ -32,6 +32,8 @@ export interface IdleMaintenanceOptions {
 	isBlocked?: () => boolean;
 	/** True while the owner has decided to start a turn it has not yet admitted (for example a scheduled goal continuation). */
 	scheduledTurn?: () => boolean;
+	/** False when the owner has nowhere to show a recap: none is generated, whatever `recap.*` says. Default: true. */
+	recap?: boolean;
 	/** Receives each nonblank recap reply, after it has been journaled to the history database. */
 	onRecap?: (recap: string) => void;
 }
@@ -136,7 +138,10 @@ export class IdleMaintenance {
 			case "agent_end":
 				this.invalidate();
 				// Nothing was generated to recap: the stretch owes no recap, however its blockers change later.
-				this.#pending = { recap: priorMessageWasGenerated(event.messages), compaction: true };
+				this.#pending = {
+					recap: this.#options.recap !== false && priorMessageWasGenerated(event.messages),
+					compaction: true,
+				};
 				this.#schedule();
 				break;
 		}

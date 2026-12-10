@@ -2,6 +2,7 @@ import type { ImageContent } from "@oh-my-pi/pi-ai";
 import type { PipeStreams } from "@oh-my-pi/pi-natives";
 import { isRecord, logger, truncate } from "@oh-my-pi/pi-utils";
 import { collapseCommand } from "../cli/ps-model";
+import type { BackgroundLifecycle } from "../exec/background-lifecycle";
 import type { StructuredSubagentOutput } from "../task/task-details";
 import type { OutputMeta } from "../tools/output-meta-format";
 import type { ShellTrace } from "@oh-my-pi/pi-wire";
@@ -287,7 +288,7 @@ export interface AsyncJobProcess {
 export type AsyncJobDeliverySink = (jobId: string, text: string, job?: AsyncJob) => void | Promise<void>;
 
 export interface AsyncJobManagerOptions {
-	backgroundLifecycle?: "interactive" | "externalHost";
+	backgroundLifecycle?: BackgroundLifecycle;
 	/**
 	 * Delivery sink for UNOWNED completions (jobs registered without an
 	 * `ownerId`). Owned deliveries route exclusively through
@@ -517,7 +518,7 @@ export interface AsyncJobManagerApi {
 	isJobResultConsumed(jobId: string): boolean;
 	/** Cancel running jobs (scoped by `filter`), aborting each with `reason`. */
 	cancelAll(filter?: AsyncJobFilter, reason?: unknown): void;
-	closeOwnerJobs(ownerId: string, lifecycle: "interactive" | "externalHost", reason?: unknown): void;
+	closeOwnerJobs(ownerId: string, lifecycle: BackgroundLifecycle, reason?: unknown): void;
 	/**
 	 * Hand all of a finishing subagent's running bash jobs to its parent, atomically
 	 * with respect to registration. Returns the rows the parent must hear about.
@@ -1179,7 +1180,7 @@ export class AsyncJobManager implements AsyncJobManagerApi {
 		return this.#evictJob(id);
 	}
 
-	closeOwnerJobs(ownerId: string, lifecycle: "interactive" | "externalHost", reason?: unknown): void {
+	closeOwnerJobs(ownerId: string, lifecycle: BackgroundLifecycle, reason?: unknown): void {
 		this.#closeJobs({ ownerId }, lifecycle === "interactive", reason);
 	}
 

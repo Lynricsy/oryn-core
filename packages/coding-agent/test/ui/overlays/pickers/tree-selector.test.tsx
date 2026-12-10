@@ -71,9 +71,12 @@ test("a session thousands of entries deep opens on its newest entry", () => {
 
 test("the key help wraps instead of cutting off the keys past the panel width", () => {
 	const { roots, leaf } = build();
-	const screen = withPainted(tree(roots, leaf), paint => paint(80)).join("\n");
-	expect(screen).toContain("Ctrl+O: filter.");
-	expect(screen).toContain("Type to search");
+	// Unwrapped again: the keys' names (`Ctrl+O`, or `⌃O` on macOS) decide where the lines break.
+	const help = withPainted(tree(roots, leaf), paint => paint(80))
+		.map(row => row.replaceAll("│", "").trim())
+		.join(" ");
+	expect(help).toMatch(/(Ctrl\+|⌃)O: filter\./);
+	expect(help).toContain("Type to search");
 });
 
 pickerSuite({

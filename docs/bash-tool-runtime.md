@@ -107,7 +107,7 @@ PTY eligibility is decided by `canUseInteractiveBashPty(pty, ctx)` (`src/tools/b
 - `PI_NO_PTY !== "1"`
 - tool context has UI (`ctx.hasUI === true` and `ctx.ui` set)
 
-If `pty` is requested but unavailable, the call falls back to non-PTY and appends a `pty requested but unavailable …` notice.
+If `pty` is requested but unavailable, the call falls back to non-PTY and appends a `[pty unavailable; ran without]` notice.
 
 A pty command runs as a shell process (`src/exec/shell-process.ts`): the embedded engine with the tool profile in a process of its own, leading the overlay's pseudo-terminal, so its programs own that terminal (`/dev/tty`, terminal signals, resize). It starts from the session shell's exports, functions and aliases, and its `local://` (spills included), `skill://` and `attachment://` paths resolve to the session's host files; other schemes are missing there.
 
@@ -131,11 +131,11 @@ The result carries `details.service` (`name`, `state`, `ready`, `timedOut`, opti
 
 ### The `o2ctl` shell command
 
-The embedded `o2ctl` shell command serves only enabled namespaces: `services` only on an interactive host that can launch services, `mcp` when the session has an MCP manager. An unknown namespace prints usage naming the enabled ones and exits 2. The command exists only in the embedded shell, not in a PTY command or a service’s own shell.
+The embedded `o2ctl` shell command serves only enabled namespaces: `services` only on an interactive or `rpc-ui` host that can launch services, `mcp` when the session has an MCP manager. An unknown namespace prints usage naming the enabled ones and exits 2. The command exists only in the embedded shell, not in a PTY command or a service’s own shell.
 
 #### `o2ctl services`
 
-The interactive `services` namespace reaches the same project-scoped registry as `name`. When adoption succeeds for a published shell child, `services add` names the transfer and retires the bash ID. The service now owns cancellation; adoption itself is not a successful command exit. If the daemon refuses the adoption, the bash ID and its deadline stay in effect.
+The `services` namespace reaches the same project-scoped registry as `name`. When adoption succeeds for a published shell child, `services add` names the transfer and retires the bash ID. The service now owns cancellation; adoption itself is not a successful command exit. If the daemon refuses the adoption, the bash ID and its deadline stay in effect.
 
 - `o2ctl services add <name> <pid|%job>` adopts an intentionally backgrounded process (`cmd &`, `nohup cmd &`) as service `<name>` without restarting it (`adoptService()`; the daemon's `open` with `adopt: <pid>`). A `%job` spec names a job of the calling shell that runs a program (the shell passes the program's pid with the request, as `jobs -x` would substitute it). The service is owned by the session and held like a started one (session lifetime, or persistent under `launch.persist`); it is never restarted. The daemon watches it by pid like a detached service, and when its stdout (else stderr) is a regular file (`nohup.out`, `> log`), that file is linked in as the service's output log, so `read proc://<name>` and the service output view show it. Fails when the name belongs to a live service, the pid is not a live process of the user, or it is already a service's process.
 - `o2ctl services list` (or `ls`) lists the project's services; `status <name>` shows one service's current state.
@@ -330,7 +330,7 @@ In the embedded shell, `a & b & echo started` returns the launcher’s output an
 
 An omitted `timeout` limits the root command to 300 s by default. Surviving children are observed without a run hold, subject only to a positive `tools.maxTimeout`. A positive explicit timeout gives each child the time remaining on the launching command. Strict workers (cannot hand off their jobs) give all survivors the finite command budget and reject explicitly unbounded unnamed work. Other workers can hand their running bash jobs to the parent. Quick, unattended successes need not start a turn; `wait` and `proc://` still expose the outcome.
 
-On an interactive host, unregistered children survive turns but end with the session, `nohup` included. A non-interactive host does not issue leftover notices or kill children at disconnect, and no shell child keeps its final answer open. An external program started with `&` can keep running after omp exits; it does not need `nohup`. Redirect its output to a file if it will keep writing.
+On an interactive host, unregistered children survive turns but end with the session, `nohup` included. A non-interactive host does not issue leftover notices or kill children at disconnect, and no shell child keeps its final answer open; an `rpc-ui` host differs only there, as its jobs hold and resume the run like interactive ones. An external program started with `&` can keep running after omp exits; it does not need `nohup`. Redirect its output to a file if it will keep writing.
 
 Shell loops and bare `sh -c` normally run inside omp’s embedded shell and stop when omp exits. To keep a loop running on POSIX, launch a separate OS shell, for example `/bin/sh -c 'while ./step; do sleep 1; done' >run.log 2>&1 &`. Use `name` for a supervised service in a durable workspace.
 
