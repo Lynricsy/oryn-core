@@ -10,10 +10,6 @@ import { cfgEnabledModels } from "@oh-my-pi/pi-coding-agent/config/model-setting
 import { lookup } from "@oh-my-pi/pi-coding-agent/config/registry";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { clearOmpExtensionCliRoots } from "@oh-my-pi/pi-coding-agent/discovery/omp-extension-roots";
-import {
-	cfgBashAutoBackgroundEnabled,
-	cfgBashAutoBackgroundThresholdMs,
-} from "@oh-my-pi/pi-coding-agent/exec/settings";
 import { type RunRootCommandDependencies, runRootCommand } from "@oh-my-pi/pi-coding-agent/main";
 import { createAcpConnection } from "@oh-my-pi/pi-coding-agent/modes/acp/acp-mode";
 import {
@@ -25,7 +21,6 @@ import type { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-sessi
 import type { AuthStorage } from "@oh-my-pi/pi-coding-agent/session/auth-storage";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import {
-	cfgAsyncEnabled,
 	cfgAsyncMaxJobs,
 	cfgTodoEager,
 	cfgTodoEnabled,
@@ -256,16 +251,10 @@ describe("ACP lazy startup", () => {
 	it("applies schema defaults for ACP background jobs", async () => {
 		const settings = Settings.isolated();
 		const observed = await observeProtocolStartup("acp", settings, () => ({
-			asyncEnabled: cfgAsyncEnabled.get(settings),
 			asyncMaxJobs: cfgAsyncMaxJobs.get(settings),
-			bashAutoBackground: cfgBashAutoBackgroundEnabled.get(settings),
-			bashAutoBackgroundThresholdMs: cfgBashAutoBackgroundThresholdMs.get(settings),
 		}));
 		expect(observed).toEqual({
-			asyncEnabled: true,
 			asyncMaxJobs: 100,
-			bashAutoBackground: true,
-			bashAutoBackgroundThresholdMs: 60000,
 		});
 	});
 
@@ -292,10 +281,7 @@ describe("ACP lazy startup", () => {
 			"todo.enabled": false,
 			"todo.reminders": false,
 			"todo.eager": "always",
-			"async.enabled": false,
 			"async.maxJobs": 7,
-			"bash.autoBackground.enabled": false,
-			"bash.autoBackground.thresholdMs": 5_000,
 		};
 		for (const mode of ["rpc", "rpc-ui", "acp"] as const) {
 			const settings = Settings.isolated(explicit);

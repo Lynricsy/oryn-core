@@ -39,6 +39,7 @@ const VIRTUAL_CAPABILITIES: TerminalCapabilities = {
 	background: null,
 	dark: true,
 	cell: null,
+	cellAspect: null,
 	multiplexer: null,
 	tsp: false,
 };

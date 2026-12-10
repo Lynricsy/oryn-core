@@ -248,9 +248,14 @@ export class RpcCollabController {
 			autoCompactionLoader: undefined,
 			retryLoader: undefined,
 			eventController: {
-				dispatchSessionEvent: async (event: AgentSessionEvent) => {
+				dispatchMainEvent: async (event: AgentSessionEvent) => {
 					this.#options.output(event);
 				},
+				// Run status, terminal progress, and working rows are the TUI's: the client
+				// follows the host's run from the events and `collab_state` it is sent.
+				reconcileMainRun: () => {},
+				reconcileHostViewActivity: async () => {},
+				resetMainRun: () => {},
 				takeDisplaceableComponents: () => [],
 				resetTranscriptAnchors: () => {},
 			},

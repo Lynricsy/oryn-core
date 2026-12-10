@@ -21,31 +21,33 @@ import { MCPManager } from "../../mcp";
 import { loadAllMCPConfigs } from "../../mcp/config";
 import { readMCPConfigFile, removeMCPServer, setMcpServerEnabled } from "../../mcp/config-writer";
 import type { AgentSession } from "../../session/agent-session";
-import { cfgDisabledExtensions } from "../../extensibility/settings";
 import { cfgMcpEnableProjectConfig } from "../../mcp/settings";
 import { cfgBrowserEnabled } from "../../tools/browser/settings";
+import { createExtensionDashboardRuntime } from "../components/extensions/dashboard-runtime";
 import { createDomainMarketplaceManager } from "./rpc-domains";
 import { capturePluginActivationState, classifyPluginActivation } from "./rpc-marketplace";
 import { serializeMcpReload } from "./rpc-mcp-extra";
 import type { RpcMcpActionResult, RpcPluginSetEnabledResult } from "./rpc-types";
 
 /**
- * Toggle an extension id in the `disabledExtensions` setting, mirroring
- * `ExtensionDashboard.#handleExtensionToggle`. Returns false when the setting
- * already reflected the requested state (no write performed).
+ * Toggle an extension id in the global `disabledExtensions` list through the
+ * extension dashboard's runtime. Returns false when the id already was in the
+ * requested state (no write performed).
+ *
+ * @throws Error when another config layer decides the id's state, so a global write could not change it.
  */
 async function persistDisabledExtensionsToggle(
 	session: AgentSession,
 	extensionId: string,
 	enabled: boolean,
 ): Promise<boolean> {
-	const settings = session.settings;
-	const disabled = [...cfgDisabledExtensions.get(settings)];
-	const index = disabled.indexOf(extensionId);
-	if (enabled === (index === -1)) return false;
-	if (enabled) disabled.splice(index, 1);
-	else disabled.push(extensionId);
-	cfgDisabledExtensions.set(settings, disabled);
+	const { settings } = session;
+	const dashboard = createExtensionDashboardRuntime({ cwd: session.sessionManager.getCwd(), settings });
+	if (dashboard.getDisabledExtensions().includes(extensionId) !== enabled) return false;
+	const blocks = dashboard.getToggleBlocks();
+	const block = blocks.all ?? blocks.ids.get(extensionId);
+	if (block) throw new Error(`Cannot ${enabled ? "enable" : "disable"} ${extensionId}: ${block}`);
+	dashboard.setExtensionDisabled(extensionId, !enabled);
 	await settings.flush();
 	return true;
 }

@@ -88,6 +88,7 @@ const BOOLEAN_FIELDS = {
 	"-c": "continue",
 	"--from-claude": "fromClaude",
 	"--from-codex": "fromCodex",
+	"--from-agy": "fromAgy",
 	"--no-session": "noSession",
 	/** Ignore the persistent autoResume setting for this launch and start fresh. */
 	"--no-auto-resume": "noAutoResume",
@@ -325,6 +326,7 @@ const ONE_SHOT_LAUNCH_FLAGS: Readonly<Record<string, true>> = {
 	"--fork": true,
 	"--from-claude": true,
 	"--from-codex": true,
+	"--from-agy": true,
 	"--goal": true,
 	// The relaunch reopens its session with `--restore`, which `--session-id` cannot accompany.
 	"--session-id": true,
