@@ -6,7 +6,8 @@ import { describe, expect, it } from "bun:test";
 import { RunTrace, Shell } from "@oh-my-pi/pi-natives";
 import { attachShellTrace } from "../src/tools/shell-viz";
 import { isShellTrace, type ShellTrace } from "@oh-my-pi/pi-wire";
-import { type OrynPseudo, OrynShellPseudoProjector } from "../src/modes/rpc/oryn-shell-pseudo";
+import { maskOrynPseudo, type OrynPseudo, OrynShellPseudoProjector } from "../src/modes/rpc/oryn-shell-pseudo";
+import { SecretObfuscator } from "../src/secrets/obfuscator";
 import type { AgentSessionEvent } from "../src/session/agent-session";
 
 function snapshot(trace: RunTrace): ShellTrace {
@@ -107,5 +108,52 @@ describe("OrynShellPseudoProjector", () => {
 			partialResult: { content: [], details: {} },
 		};
 		expect(projector.project(noTrace)).toBe(noTrace);
+	});
+
+	it("执行器还原过的密钥在转发的 pseudo 里遮成占位（命令文本与变量值都不留真值）", async () => {
+		const secret = "tok-4111111111111111";
+		const command = `x=${secret}\nprintf '%s' "$x" > /dev/null`;
+		const trace = new RunTrace(command);
+		await new Shell().run({ command, trace });
+		const shot = snapshot(trace);
+		const plain = pseudoOf(new OrynShellPseudoProjector().project(update(shot)));
+		expect(JSON.stringify(plain)).toContain(secret);
+
+		const obfuscator = new SecretObfuscator([{ type: "plain", content: secret }]);
+		const masked = pseudoOf(new OrynShellPseudoProjector(() => obfuscator).project(update(shot)));
+		expect(masked).toBeDefined();
+		expect(JSON.stringify(masked)).not.toContain(secret);
+		expect(JSON.stringify(masked)).toContain(obfuscator.obfuscate(secret));
+	});
+
+	it("跨片段的密钥整行遮；跨行遮不到时不发 pseudo", () => {
+		const secret = "abc-4111111111111111";
+		const obfuscator = new SecretObfuscator([{ type: "plain", content: secret }]);
+		const split: OrynPseudo = {
+			v: 1,
+			rows: [
+				{
+					depth: 0,
+					state: "ok",
+					segments: [{ text: "--key=", style: "op" }, { text: "abc-4111" }, { text: "111111111111" }],
+				},
+				{ depth: 0, segments: [{ text: "echo ok", style: "cmd" }] },
+			],
+		};
+		const out = maskOrynPseudo(split, obfuscator);
+		expect(out?.rows[0]?.segments).toEqual([{ text: `--key=${obfuscator.obfuscate(secret)}`, state: "ok" }]);
+		expect(out?.rows[1]).toEqual(split.rows[1]);
+
+		const multiline = "line-one-4111\nline-two-1111";
+		const across = new SecretObfuscator([{ type: "plain", content: multiline }]);
+		const rows: OrynPseudo = {
+			v: 1,
+			rows: [
+				{ depth: 0, segments: [{ text: "line-one-4111" }] },
+				{ depth: 0, segments: [{ text: "line-two-1111" }] },
+			],
+		};
+		expect(maskOrynPseudo(rows, across)).toBeUndefined();
+		expect(maskOrynPseudo(rows, undefined)).toBe(rows);
 	});
 });

@@ -2291,7 +2291,7 @@ export async function runRpcMode(session: AgentSession, options: RpcModeOptions 
 	});
 	const orynEntryCommit = new OrynEntryCommit(session, output);
 	const sessionEvents = new RpcSessionEventForwarder(frame => orynEntryCommit.forward(frame));
-	const orynShellPseudo = new OrynShellPseudoProjector();
+	const orynShellPseudo = new OrynShellPseudoProjector(() => session.obfuscator);
 
 	const pendingExtensionRequests = new RpcPendingExtensionRequests();
 	// OAuth UI bridge for mcp_reauth (C1): the browser URL rides the EXISTING

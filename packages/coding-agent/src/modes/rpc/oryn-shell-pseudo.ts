@@ -11,6 +11,9 @@
  * 且至多每 80 毫秒一次，若沿用旧结果，紧接着的一条无输出长命令会在整段运行里都显示成上一条。
  * 只改转发出去的帧，不碰会话里的事件对象（TUI、扩展与持久化看到的仍是原样）。
  *
+ * 活轨迹是执行器实际跑的脚本：命令里的密钥占位已在工具执行时还原成真值，而会话对工具输出与 `details.trace`
+ * 的遮掩管不到这里重新渲染出的文本。所以渲染结果转发前要再过一遍会话的密钥遮掩（`maskOrynPseudo`）。
+ *
  * 最终结果的 Pseudo 由 Oryn 的 orb 扩展在 `tool_result` 里写入（Runner 用的是用户自己的 omp，只能靠扩展），
  * 两处的数据格式必须一致：`{ v: 1, rows, omittedRows?, message?, running? }`。
  */
@@ -18,6 +21,7 @@ import { isRecord, logger } from "@oh-my-pi/pi-utils";
 import { attachedShellVisualization, defaultShellVizPreferences, readShellPresentation } from "../../tools/shell-viz";
 import { isShellTrace, type ShellTrace, type ShellVizPresentation } from "@oh-my-pi/pi-wire";
 import type { AgentSessionEvent } from "../../session/agent-session";
+import type { SecretObfuscator } from "../../secrets/obfuscator";
 
 /** 超出的行只计数，不发送。 */
 export const ORYN_PSEUDO_MAX_ROWS = 400;
@@ -101,16 +105,64 @@ export function compactOrynPseudo(presentation: ShellVizPresentation): OrynPseud
 	return pseudo;
 }
 
+/** pseudo 里全部可见文本（片段、行尾读数、变量值、消息），按行用换行连起来；用来判断还有没有漏遮的密钥。 */
+function pseudoText(pseudo: OrynPseudo): string {
+	const parts: string[] = [];
+	for (const row of pseudo.rows) {
+		parts.push(row.segments.map(s => s.text).join(""));
+		if (row.meta) parts.push(row.meta);
+		for (const a of row.annotations ?? []) parts.push(a.value);
+	}
+	if (pseudo.message) parts.push(pseudo.message);
+	return parts.join("\n");
+}
+
+/**
+ * 把 pseudo 的可见文本过一遍会话的密钥遮掩，换成与工具输出相同的占位。密钥可能被高亮拆到几个片段里（如 `--key=`
+ * 与值），所以按整行遮：遮出了东西的行并成一个片段，放弃这一行的高亮。跨行的密钥逐行遮不到，最后对全部文本再查
+ * 一次，仍有就不发 pseudo（返回 undefined，帧照常转发，只是没有这一视图）。会话没在遮掩时原样返回。
+ */
+export function maskOrynPseudo(pseudo: OrynPseudo, obfuscator: SecretObfuscator | undefined): OrynPseudo | undefined {
+	if (!obfuscator?.obfuscates()) return pseudo;
+	const full = pseudoText(pseudo);
+	if (obfuscator.obfuscate(full) === full) return pseudo;
+	const mask = (text: string) => obfuscator.obfuscate(text);
+	const rows = pseudo.rows.map(row => {
+		const out: OrynPseudoRow = { ...row };
+		const joined = row.segments.map(s => s.text).join("");
+		const masked = mask(joined);
+		if (masked !== joined) {
+			const segment: OrynPseudoSegment = { text: masked };
+			if (row.state) segment.state = row.state;
+			out.segments = [segment];
+		}
+		if (row.meta) out.meta = mask(row.meta);
+		if (row.annotations) out.annotations = row.annotations.map(a => ({ ...a, value: mask(a.value) }));
+		return out;
+	});
+	const result: OrynPseudo = { ...pseudo, rows };
+	if (pseudo.message) result.message = mask(pseudo.message);
+	const after = pseudoText(result);
+	return mask(after) === after ? result : undefined;
+}
+
 /** 给转发出去的 bash 运行帧补上 `details.orynPseudo`；其它事件原样返回。 */
 export class OrynShellPseudoProjector {
 	/** 每个快照的渲染结果；`null` 表示原生拒绝了这份快照，不再重试。 */
 	readonly #byTrace = new WeakMap<ShellTrace, OrynPseudo | null>();
+	/** 会话当前的密钥遮掩；每帧现取（注册与撤销随时发生，缓存的是未遮掩的渲染结果）。 */
+	readonly #obfuscator: () => SecretObfuscator | undefined;
+
+	constructor(obfuscator: () => SecretObfuscator | undefined = () => undefined) {
+		this.#obfuscator = obfuscator;
+	}
 
 	project(event: AgentSessionEvent): AgentSessionEvent {
 		if (event.type !== "tool_execution_update" || event.toolName !== "bash") return event;
 		const partial: unknown = event.partialResult;
 		if (!isRecord(partial) || !isRecord(partial.details) || !isShellTrace(partial.details.trace)) return event;
-		const pseudo = this.#pseudoFor(partial.details.trace);
+		const rendered = this.#pseudoFor(partial.details.trace);
+		const pseudo = rendered && maskOrynPseudo(rendered, this.#obfuscator());
 		if (!pseudo) return event;
 		return { ...event, partialResult: { ...partial, details: { ...partial.details, orynPseudo: pseudo } } };
 	}
