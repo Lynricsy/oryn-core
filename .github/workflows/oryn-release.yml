@@ -1,4 +1,4 @@
-# Oryn 发布：tag `oryn-v*` 触发，构建 linux-x64 / linux-arm64 / darwin-arm64 的单文件 omp 与 RPC 类型声明并发布 Release。
+# Oryn 发布：tag `oryn-v*` 触发，构建 linux-x64 / linux-arm64 / darwin-arm64 的单文件 omp、RPC 类型声明与浏览器中继扩展 ZIP 并发布 Release。
 # 不出 Intel mac（darwin-x64）：macos-15-intel 构建近一小时，拖慢每次发布；Runner 只支持 Apple 芯片的 mac。
 # 规程见 ORYN.md。
 name: oryn-release
@@ -110,8 +110,31 @@ jobs:
               if-no-files-found: error
               retention-days: 7
 
+   # 浏览器中继扩展：与同一 tag 的 omp 一起发布；manifest 的 version_name 与 background.js 盖上该 omp 版本，与 orb 里的 omp 对得上（较旧的扩展会被 relay 判为过期）。
+   extension:
+      name: build omp-browser-relay-extension.zip
+      runs-on: ubuntu-24.04
+      timeout-minutes: 20
+      steps:
+         - uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10 # v6.0.3
+           with:
+              ref: ${{ env.RELEASE_TAG }}
+         - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0
+           with:
+              bun-version: 1.4.4
+         - name: bun install
+           run: bun install
+         - name: Build extension
+           run: bun run --cwd packages/browser-relay build
+         - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+           with:
+              name: omp-browser-relay-extension
+              path: packages/browser-relay/dist/omp-browser-relay-extension.zip
+              if-no-files-found: error
+              retention-days: 7
+
    release:
-      needs: build
+      needs: [build, extension]
       runs-on: ubuntu-24.04
       timeout-minutes: 15
       permissions:
@@ -125,7 +148,7 @@ jobs:
            working-directory: dist
            run: |
               ls -la
-              sha256sum omp-linux-x64 omp-linux-arm64 omp-darwin-arm64 omp-rpc-types.d.ts > SHA256SUMS
+              sha256sum omp-linux-x64 omp-linux-arm64 omp-darwin-arm64 omp-rpc-types.d.ts omp-browser-relay-extension.zip > SHA256SUMS
               cat SHA256SUMS
          - name: Publish release
            env:
@@ -136,4 +159,4 @@ jobs:
               notes="Oryn agent build from \`$commit\`. See ORYN.md."
               gh release create "$RELEASE_TAG" --title "$RELEASE_TAG" --notes "$notes" \
                  dist/omp-linux-x64 dist/omp-linux-arm64 dist/omp-darwin-arm64 \
-                 dist/omp-rpc-types.d.ts dist/SHA256SUMS
+                 dist/omp-rpc-types.d.ts dist/omp-browser-relay-extension.zip dist/SHA256SUMS
