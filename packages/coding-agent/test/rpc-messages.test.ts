@@ -147,4 +147,103 @@ describe("RPC message pagination", () => {
 		expect(first.messages).toEqual([messages[0]]);
 		expect(first.nextCursor).toBeDefined();
 	});
+
+	it("returns only messages after afterEntryId when the anchor is on the active branch", () => {
+		const messages = Array.from({ length: 5 }, (_, index) => ({
+			...message(index, 20),
+			entryId: `entry-${index}`,
+		})) as AgentMessage[];
+		const snap = { sessionId: "session-delta", leafId: "entry-4", messageCount: messages.length };
+
+		// Already at tip: 0 messages, incremental=true, anchorFound=true, no nextCursor.
+		const empty = pageRpcMessages(messages, snap, { afterEntryId: "entry-4", limit: 10 });
+		expect(empty).toEqual({
+			messages: [],
+			totalMessages: 5,
+			sessionId: "session-delta",
+			incremental: true,
+			anchorFound: true,
+		});
+
+		// Multi-page delta after entry-1 -> returns entry-2, entry-3, then entry-4 via nextCursor.
+		const p1 = pageRpcMessages(messages, snap, { afterEntryId: "entry-1", limit: 2 });
+		expect(p1.incremental).toBe(true);
+		expect(p1.anchorFound).toBe(true);
+		expect(p1.totalMessages).toBe(5);
+		expect(p1.messages).toEqual([messages[2], messages[3]]);
+		expect(p1.nextCursor).toBeDefined();
+
+		const p2 = pageRpcMessages(messages, snap, { cursor: p1.nextCursor, limit: 2 });
+		expect(p2.messages).toEqual([messages[4]]);
+		expect(p2.nextCursor).toBeUndefined();
+		expect(p2.totalMessages).toBe(5);
+	});
+
+	it("falls back to page 0 with anchorFound=false when afterEntryId is absent (rewind/branch/switch)", () => {
+		const messages = Array.from({ length: 3 }, (_, index) => ({
+			...message(index, 20),
+			entryId: `entry-${index}`,
+		})) as AgentMessage[];
+		const snap = { sessionId: "session-delta", leafId: "entry-2", messageCount: messages.length };
+
+		const page = pageRpcMessages(messages, snap, { afterEntryId: "entry-old-branch", limit: 2 });
+		expect(page.incremental).toBe(false);
+		expect(page.anchorFound).toBe(false);
+		expect(page.totalMessages).toBe(3);
+		expect(page.messages).toEqual([messages[0], messages[1]]);
+		expect(page.nextCursor).toBeDefined();
+	});
+
+	it("falls back to page 0 on expectedSessionId or expectedBodyRevision mismatch and invalidates cursors on bodyRevision change", () => {
+		const messages = Array.from({ length: 3 }, (_, index) => ({
+			...message(index, 20),
+			entryId: `entry-${index}`,
+		})) as AgentMessage[];
+		const snap = { sessionId: "sess-a", leafId: "entry-2", messageCount: 3, bodyRevision: 2 };
+
+		// Matching sessionId & bodyRevision serves incremental delta.
+		const matched = pageRpcMessages(messages, snap, {
+			afterEntryId: "entry-2",
+			expectedSessionId: "sess-a",
+			expectedBodyRevision: 2,
+			limit: 10,
+		});
+		expect(matched).toEqual({
+			messages: [],
+			totalMessages: 3,
+			sessionId: "sess-a",
+			bodyRevision: 2,
+			incremental: true,
+			anchorFound: true,
+		});
+
+		// Different sessionId (e.g. forked session sharing parent entryIds) forces full page 0 in 1 RTT.
+		const sessionChanged = pageRpcMessages(messages, snap, {
+			afterEntryId: "entry-2",
+			expectedSessionId: "sess-parent",
+			expectedBodyRevision: 2,
+			limit: 2,
+		});
+		expect(sessionChanged.incremental).toBe(false);
+		expect(sessionChanged.anchorFound).toBe(false);
+		expect(sessionChanged.messages).toEqual([messages[0], messages[1]]);
+		expect(sessionChanged.sessionId).toBe("sess-a");
+		expect(sessionChanged.bodyRevision).toBe(2);
+
+		// Different bodyRevision (e.g. /shake or dropImages in-place rewrite) forces full page 0 in 1 RTT.
+		const revChanged = pageRpcMessages(messages, snap, {
+			afterEntryId: "entry-2",
+			expectedSessionId: "sess-a",
+			expectedBodyRevision: 1,
+			limit: 2,
+		});
+		expect(revChanged.incremental).toBe(false);
+		expect(revChanged.anchorFound).toBe(false);
+		expect(revChanged.messages).toEqual([messages[0], messages[1]]);
+
+		// Cursor created at bodyRevision=2 is rejected as stale_cursor once bodyRevision advances to 3.
+		expect(() =>
+			pageRpcMessages(messages, { ...snap, bodyRevision: 3 }, { cursor: revChanged.nextCursor, limit: 2 }),
+		).toThrow(/stale/i);
+	});
 });

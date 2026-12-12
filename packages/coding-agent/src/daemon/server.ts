@@ -38,6 +38,7 @@ import {
 	type DaemonRequest,
 	type DaemonResults,
 	type DaemonWelcome,
+	daemonUsesRespawnUpgrade,
 } from "./protocol";
 import { DaemonStartError, recordStartFailure } from "./start-failure";
 import { DaemonStore } from "./store";
@@ -182,6 +183,7 @@ class Daemon {
 	/** `upgrade` or `shutdown` began: new requests are rejected. */
 	#closing = false;
 	#shutdown: Promise<void> | undefined;
+	#removeHandoverOnShutdown: boolean;
 
 	constructor(
 		token: string,
@@ -190,11 +192,13 @@ class Daemon {
 		resumed: boolean,
 		leaseGraceMs: number,
 		idleExitGraceMs: number,
+		removeHandoverOnShutdown = false,
 	) {
 		this.#token = token;
 		this.#lock = lock;
 		this.#store = store;
 		this.#idleExitGraceMs = idleExitGraceMs;
+		this.#removeHandoverOnShutdown = removeHandoverOnShutdown;
 		this.#units = new UnitTable({
 			store,
 			modules: DAEMON_MODULES,
@@ -209,6 +213,21 @@ class Daemon {
 		await this.#units.start();
 		await this.#listen();
 		this.#scheduleIdleExit();
+	}
+
+	/**
+	 * Clean up units inherited from a pre-respawn in-place `execve` (e.g. macOS
+	 * upgrading from an older build that still used `execReplace`) and exit
+	 * without binding sockets, so waiting clients spawn a fresh-PID daemon under
+	 * the upgraded app's process identity.
+	 */
+	async retireResumedExec(): Promise<void> {
+		logger.debug("Retiring in-place resumed daemon so clients respawn under a fresh PID", {
+			pid: process.pid,
+			build: daemonBuildId(),
+		});
+		await this.#units.retireResumedExec();
+		await this.shutdown();
 	}
 
 	/** Settles once the daemon has shut down or replaced itself. */
@@ -234,15 +253,45 @@ class Daemon {
 			this.#touch?.stopAccepting();
 			clearTimeout(this.#idleTimer);
 			this.#idleTimer = undefined;
+			// Destroy upgraded tunnel sockets (e.g. detached disasm workers) before
+			// flushing units and closing SQLite so live tunnel traffic cannot write to
+			// a flushed/closed store. Keep control sockets open until the lock is
+			// released so clients woken by EOF immediately win the replacement lock.
+			for (const connection of Array.from(this.#connections)) {
+				if (connection.tunnel) {
+					connection.connection.destroy();
+					this.#connections.delete(connection);
+				}
+			}
 			try {
 				await this.#units.shutdown();
 			} catch (error) {
 				logger.error("Daemon unit shutdown failed", { error: errorMessage(error) });
 			}
-			await this.#closeTransport();
-			this.#store.close();
-			this.#lock.release();
-			this.#finished.resolve();
+			try {
+				await this.#server?.close();
+				this.#server = undefined;
+				await this.#touch?.close();
+				this.#touch = undefined;
+			} catch (error) {
+				logger.error("Daemon transport close failed", { error: errorMessage(error) });
+			}
+			try {
+				this.#store.close();
+			} catch (error) {
+				logger.error("Daemon store close failed", { error: errorMessage(error) });
+			} finally {
+				// Release the lock BEFORE removing handover.json: while handover.json
+				// exists, other daemons step aside, so once handover.json is gone the
+				// lock is guaranteed already free.
+				this.#lock.release();
+				if (this.#removeHandoverOnShutdown) {
+					await fs.rm(daemonHandoverPath(), { force: true }).catch(() => {});
+				}
+				for (const connection of this.#connections) connection.connection.destroy();
+				this.#connections.clear();
+				this.#finished.resolve();
+			}
 		})();
 		return this.#shutdown;
 	}
@@ -434,11 +483,11 @@ class Daemon {
 		return { reexec: true };
 	}
 
-	/** Become the client's newer build in place (Unix) or step aside for a respawn (Windows). */
+	/** Become the client's newer build in place (Linux/other Unix) or step aside for a respawn (Windows/macOS). */
 	async #replace(hello: DaemonHello | undefined): Promise<void> {
 		// Let the `upgrade` reply reach the client first.
 		await Promise.all(Array.from(this.#connections, connection => connection.connection.drained()));
-		if (process.platform === "win32" || !hello) {
+		if (daemonUsesRespawnUpgrade() || !hello) {
 			await this.shutdown();
 			process.exit(0);
 		}
@@ -518,14 +567,14 @@ class Daemon {
  * another daemon holds it, or when a live daemon released it only to re-exec
  * (its handover record names another pid): its successor takes it back.
  */
-async function acquireDaemonLock(retryMs: number): Promise<FileLock | undefined> {
+async function acquireDaemonLock(retryMs: number, removeHandover = true): Promise<FileLock | undefined> {
 	const deadline = Date.now() + retryMs;
 	for (;;) {
 		const lock = FileLock.tryAcquire(daemonLockPath());
 		if (lock.acquired) {
 			const handover = await liveHandover();
 			if (handover === undefined || handover.pid === process.pid) {
-				await fs.rm(daemonHandoverPath(), { force: true });
+				if (removeHandover) await fs.rm(daemonHandoverPath(), { force: true });
 				return lock;
 			}
 			lock.release();
@@ -547,9 +596,10 @@ function graceMsFromEnv(name: string, fallback: number): number {
 export async function startDaemonFromEnvironment(): Promise<void> {
 	const resumed = process.env[DAEMON_RESUME_ENV] !== undefined;
 	delete process.env[DAEMON_RESUME_ENV];
+	const retiringResumedExec = resumed && daemonUsesRespawnUpgrade();
 	await fs.mkdir(daemonDir(), { recursive: true, mode: 0o700 });
 	// Native lock: the OS releases it however this process ends. A re-exec'd image waits out a daemon stepping aside.
-	const lock = await acquireDaemonLock(resumed ? LOCK_HANDOVER_TIMEOUT_MS : 0);
+	const lock = await acquireDaemonLock(resumed ? LOCK_HANDOVER_TIMEOUT_MS : 0, !retiringResumedExec);
 	if (!lock) {
 		logger.debug("Another omp daemon holds the lock");
 		return;
@@ -568,9 +618,14 @@ export async function startDaemonFromEnvironment(): Promise<void> {
 			resumed,
 			graceMsFromEnv(DAEMON_RESUME_LEASE_GRACE_ENV, DAEMON_RESUME_LEASE_GRACE_MS),
 			graceMsFromEnv(DAEMON_IDLE_EXIT_GRACE_ENV, DAEMON_IDLE_EXIT_GRACE_MS),
+			retiringResumedExec,
 		);
 		const cancelCleanup = postmortem.register("omp-daemon", () => daemon?.shutdown());
 		try {
+			if (retiringResumedExec) {
+				await daemon.retireResumedExec();
+				process.exit(0);
+			}
 			await daemon.start();
 			started = true;
 			// Best-effort: a stale backoff record that cannot be removed must not tear down a daemon that is serving.
@@ -583,11 +638,20 @@ export async function startDaemonFromEnvironment(): Promise<void> {
 		}
 	} catch (error) {
 		// Record a failed start (still under the lock) so clients back off instead of respawning per dial.
-		const failure = started ? undefined : await recordStartFailure(error).catch(() => undefined);
+		// Never record a backoff failure when retiring a pre-fix execve: clients must spawn the replacement immediately.
+		const failure =
+			started || retiringResumedExec ? undefined : await recordStartFailure(error).catch(() => undefined);
 		if (daemon) await daemon.shutdown();
 		else {
-			store?.close();
+			try {
+				store?.close();
+			} catch {
+				// Best-effort close on startup failure.
+			}
 			lock.release();
+			if (retiringResumedExec) {
+				await fs.rm(daemonHandoverPath(), { force: true }).catch(() => {});
+			}
 		}
 		if (!failure) throw error;
 		// The first failure of a kind reaches the fatal log; repeats only count up in the record.

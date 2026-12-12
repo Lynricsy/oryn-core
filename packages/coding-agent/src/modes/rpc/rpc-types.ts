@@ -365,6 +365,9 @@ export type RpcCommand =
 			type: "get_transcript_page";
 			cursor?: string;
 			limit?: number;
+			afterEntryId?: string;
+			expectedSessionId?: string;
+			expectedBodyRevision?: number;
 	  }
 
 	// Login

@@ -549,7 +549,8 @@ export class UnitTable {
 		if (this.#resumed) {
 			this.#holdIdleUntil = Date.now() + this.#leaseGraceMs;
 			// The daemon's own idle exit is held too; look again once the grace ends.
-			setTimeout(() => this.#onLivenessChange(), this.#leaseGraceMs + 50);
+			const timer = setTimeout(() => this.#onLivenessChange(), this.#leaseGraceMs + 50);
+			timer.unref();
 			for (const fd of this.#readInheritedFds()) this.#inheritedFds.add(fd);
 		}
 		this.#store.setMeta(INHERITED_FDS_META, "[]");
@@ -1204,19 +1205,90 @@ export class UnitTable {
 		for (const child of this.#moduleChildren) child.resumeOutput();
 	}
 
-	/** Stop everything except units that outlive the daemon; used by `shutdown`, the Windows `upgrade`, and daemon exit. */
+	/**
+	 * Clean up units inherited from a pre-respawn in-place `execve` without
+	 * touching `survive: "detached"` units (procs or `disasm` workers) and
+	 * without relaunching `"restarting"` procs. Closes every inherited fd,
+	 * stops live non-detached processes in parallel, and updates SQLite so
+	 * the fresh-PID successor adopts detached units cleanly.
+	 */
+	async retireResumedExec(): Promise<void> {
+		this.#shuttingDown = true;
+		for (const fd of this.#readInheritedFds()) {
+			try {
+				fs.closeSync(fd);
+			} catch {
+				// Already closed.
+			}
+		}
+		this.#store.setMeta(INHERITED_FDS_META, "[]");
+		const storedUnits = this.#store.loadUnits();
+		const tasks = storedUnits.map(async stored => {
+			if (stored.policy.survive === "detached") return;
+			const wasLive = !isTerminal(stored.snapshot.state);
+			if (stored.kind !== "proc") {
+				if (wasLive) {
+					await Promise.allSettled(
+						stored.snapshot.pids.map(pid =>
+							Process.fromPid(pid)?.terminate({ group: true, gracefulMs: 500, timeoutMs: 2_000 }),
+						),
+					);
+				}
+				this.#store.deleteUnit(stored.id);
+				return;
+			}
+			const pid = stored.snapshot.pids[0] ?? stored.pid;
+			if (wasLive && pid !== undefined && isSameProcess(pid, stored.pidStartedAt)) {
+				const target = Process.fromPid(pid);
+				if (target && stored.snapshot.adopted) await terminateAdopted(target, 500);
+				else await target?.terminate({ group: true, gracefulMs: 500, timeoutMs: 2_000 });
+			}
+			if (wasLive) {
+				const exitedSnapshot: UnitSnapshot = {
+					...stored.snapshot,
+					state: "exited",
+					pids: [],
+					exitedAt: Date.now(),
+					exitReason: "daemon exited",
+					readyPending: undefined,
+					leases: 0,
+					idleAt: undefined,
+				};
+				this.#store.saveUnit({
+					...stored,
+					snapshot: exitedSnapshot,
+					pid: undefined,
+					pidStartedAt: undefined,
+					childFds: undefined,
+				});
+			}
+		});
+		const results = await Promise.allSettled(tasks);
+		for (const result of results) {
+			if (result.status === "rejected") {
+				logger.warn("Failed to retire inherited daemon unit", { error: errorMessage(result.reason) });
+			}
+		}
+	}
+
+	/** Stop everything except units that outlive the daemon; used by `shutdown`, respawn `upgrade`, and daemon exit. */
 	async shutdown(): Promise<void> {
 		this.#shuttingDown = true;
-		// Deleting the current Map entry while iterating is safe.
-		for (const entry of this.#units.values()) {
+		const entries = Array.from(this.#units.values());
+		const tasks: Promise<void>[] = [];
+		for (const entry of entries) {
 			if (this.#releaseForExit(entry)) continue;
 			const runtime = entry.procRuntime;
 			if (entry.moduleRuntime) {
 				if (isTerminal(entry.snapshot.state)) continue;
-				// `survive: "detached"` module units (their workers run in their own session) are re-adopted by the next daemon.
-				if (!(await this.#flushModule(entry, entry.snapshot.policy.survive === "detached"))) {
-					await this.#stopEntry(entry, 2_000, "daemon exited");
-				}
+				tasks.push(
+					(async () => {
+						// `survive: "detached"` module units (their workers run in their own session) are re-adopted by the next daemon.
+						if (!(await this.#flushModule(entry, entry.snapshot.policy.survive === "detached"))) {
+							await this.#stopEntry(entry, 2_000, "daemon exited");
+						}
+					})(),
+				);
 				continue;
 			}
 			const detached =
@@ -1225,17 +1297,31 @@ export class UnitTable {
 				!isTerminal(entry.snapshot.state);
 			if (detached) {
 				// Outlives this daemon; the next one re-adopts it. Retire this launch's callbacks.
-				if (runtime) {
-					runtime.launch++;
-					runtime.notify?.notifier.stop();
-					await runtime.log?.close();
-				}
-				this.#persist(entry);
+				tasks.push(
+					(async () => {
+						if (runtime) {
+							runtime.launch++;
+							runtime.notify?.notifier.stop();
+							await runtime.log?.close();
+						}
+						this.#persist(entry);
+					})(),
+				);
 				continue;
 			}
-			if (!isTerminal(entry.snapshot.state)) await this.#stopEntry(entry, 2_000, "daemon exited");
-			clearTimeout(runtime?.restartTimer);
-			await runtime?.log?.close();
+			tasks.push(
+				(async () => {
+					if (!isTerminal(entry.snapshot.state)) await this.#stopEntry(entry, 2_000, "daemon exited");
+					clearTimeout(runtime?.restartTimer);
+					await runtime?.log?.close();
+				})(),
+			);
+		}
+		const results = await Promise.allSettled(tasks);
+		for (const result of results) {
+			if (result.status === "rejected") {
+				logger.warn("Daemon unit shutdown task failed", { error: errorMessage(result.reason) });
+			}
 		}
 		await this.#disposeModules();
 	}

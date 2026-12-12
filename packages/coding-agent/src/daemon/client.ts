@@ -42,11 +42,12 @@ import {
 	type DaemonNotifyEvent,
 	type DaemonOp,
 	type DaemonResponse,
-	type DaemonUpgradeRefusal,
 	type DaemonResult,
 	type DaemonTunnel,
 	type DaemonUnitEvent,
+	type DaemonUpgradeRefusal,
 	type DaemonWelcome,
+	daemonUsesRespawnUpgrade,
 	type OpenRequest,
 	type OpenResult,
 	type UnitRef,
@@ -753,9 +754,11 @@ class DaemonConnection implements DaemonClient {
 					if (failure && failure.address === daemonAddress() && Date.now() < startRetryAt(failure)) {
 						throw startBackoffError(failure);
 					}
-					launchCheckedAt = Date.now();
 					// The daemon keeps its pid across a re-exec and comes back on the same endpoint.
-					if (!(await liveHandover()) && (await claimDaemonLaunch(RESPAWN_MS))) spawnDaemon();
+					if (!(await liveHandover())) {
+						launchCheckedAt = Date.now();
+						if (await claimDaemonLaunch(RESPAWN_MS)) spawnDaemon();
+					}
 				}
 			}
 			if (conn) {
@@ -789,7 +792,8 @@ class DaemonConnection implements DaemonClient {
 	}
 
 	/** Ask an older daemon to re-exec into this build, then dial its successor. */
-	async #upgrade(link: Link, token: string): Promise<Link> {
+	async #upgrade(link: Link, token: string, attempt = 0): Promise<Link> {
+		const previousPid = link.welcome.daemon.pid;
 		logger.debug("Upgrading the omp daemon", { from: link.welcome.daemon.build, to: daemonBuildId() });
 		try {
 			// This upgrade is part of connecting; waiting for a connection here would await itself.
@@ -813,11 +817,12 @@ class DaemonConnection implements DaemonClient {
 			logger.warn(toError(error).message, { build: link.welcome.daemon.build });
 			return link;
 		}
-		// A re-exec keeps the PID and comes back on the same endpoint; spawning now could
-		// win its lock and orphan the units it carries across. Windows has no exec: the
-		// old daemon exits and a fresh one must be spawned.
+		// In-place re-exec keeps the PID and comes back on the same endpoint; spawning now could
+		// win its lock and orphan the units it carries across. Windows (no execve) and macOS
+		// (fresh PID/launchd responsibility required for Local Network TCC after app upgrades)
+		// exit the old daemon so the newer client spawns a fresh process.
 		let next: Link;
-		if (process.platform === "win32" || !this.#options.spawn) {
+		if (daemonUsesRespawnUpgrade() || !this.#options.spawn) {
 			next = await this.#establish(token, this.#options.spawn ? "start" : "await");
 		} else {
 			try {
@@ -827,6 +832,11 @@ class DaemonConnection implements DaemonClient {
 			}
 		}
 		if (isOlderBuild(next.welcome.daemon.build)) {
+			// On a respawn upgrade, a concurrent older client can occasionally win the
+			// respawn lock with its older binary; retry the upgrade once against the new PID.
+			if (attempt === 0 && next.welcome.daemon.pid !== previousPid) {
+				return this.#upgrade(next, token, attempt + 1);
+			}
 			logger.warn("The omp daemon is still an older build after an upgrade", {
 				build: next.welcome.daemon.build,
 				client: daemonBuildId(),

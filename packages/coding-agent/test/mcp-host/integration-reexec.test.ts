@@ -11,6 +11,7 @@ import { daemonClient, probeDaemon } from "@oh-my-pi/pi-coding-agent/daemon/clie
 import {
 	DAEMON_RESUME_LEASE_GRACE_ENV,
 	type DaemonClient,
+	daemonUsesRespawnUpgrade,
 	type UnitSnapshot,
 } from "@oh-my-pi/pi-coding-agent/daemon/protocol";
 import { holdSharedMcp } from "@oh-my-pi/pi-coding-agent/mcp/host/access";
@@ -54,7 +55,7 @@ interface ModernServerState {
 	calls: number;
 }
 
-describe.skipIf(process.platform === "win32")("MCP across a daemon re-exec", () => {
+describe.skipIf(daemonUsesRespawnUpgrade())("MCP across a daemon re-exec", () => {
 	let harness: IsolatedDaemon;
 	let shared: { release(): void };
 	let manager: MCPManager;

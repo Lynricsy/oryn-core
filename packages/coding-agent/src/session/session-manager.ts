@@ -2613,6 +2613,7 @@ export class SessionManager {
 		this.#entries = retained;
 		this.#index.rebuild(retained);
 		this.#index.setLeaf(restoredLeaf && this.#index.has(restoredLeaf) ? restoredLeaf : null);
+		this.#bodyRevision++;
 	}
 
 	#draftPath(): string | null {
@@ -4500,6 +4501,9 @@ export class SessionManager {
 			preserveData: options.preserveData,
 		};
 		this.#recordEntry(entry);
+		// Appending a compaction can retroactively elide an earlier compaction's summary
+		// in buildSessionContext({ transcript: true }), so bump bodyRevision too.
+		this.#bodyRevision++;
 		this.#stowColdEntries();
 		return entry.id;
 	}
@@ -4529,7 +4533,14 @@ export class SessionManager {
 	async rewriteEntries(): Promise<void> {
 		this.#bodyRevision++;
 		if (!this.#persist || !this.#sessionFile) return;
-		await this.#rewriteAtomically();
+		try {
+			await this.#rewriteAtomically();
+		} catch (error) {
+			// Callers undo their in-place entry mutations when persistence fails; bump again
+			// so any transcript cached while this await was suspended cannot linger stale.
+			this.#bodyRevision++;
+			throw error;
+		}
 		// A history rewrite (shake, image drop) reads and loads back the fields it walks.
 		this.#stowColdEntries();
 	}

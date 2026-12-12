@@ -90,7 +90,7 @@ import type { MCPManager } from "../../mcp/manager";
 import { reconnectMcpManagerServer } from "../../mcp/oauth-reauth";
 import type { DroppedPrompt, RestoredQueuedMessage } from "../../session/agent-session-types";
 import { CACHE_WARMING_MODES } from "../../session/cache-warmer";
-import type { NewSessionOptions } from "../../session/session-entries";
+import type { NewSessionOptions, SessionEntry } from "../../session/session-entries";
 import {
 	assertSessionIdFormat,
 	findMostRecentNonEmptySession,
@@ -2253,8 +2253,49 @@ export async function runRpcMode(session: AgentSession, options: RpcModeOptions 
 	session.addDisposer(() => {
 		mentionRequest?.abort();
 		releaseMesh?.();
+		transcriptCache = undefined;
 	});
 	let editorSnapshot: { sessionId: string; text: string } | undefined;
+	// Cache the projected full display transcript across sequential get_transcript_page
+	// requests keyed by SessionManager's complete mutation stamp (sessionId, entries array ref,
+	// entryCount, leafId, bodyRevision) so multi-page loads stay O(N) and any append, rewrite,
+	// branch, or session switch invalidates automatically without manual clear sites.
+	let transcriptCache:
+		| {
+				sessionId: string;
+				entriesRef: readonly SessionEntry[];
+				entryCount: number;
+				leafId: string | null;
+				bodyRevision: number;
+				messages: AgentMessage[];
+		  }
+		| undefined;
+	const getCachedTranscriptMessages = (): {
+		sessionId: string;
+		leafId: string | null;
+		bodyRevision: number;
+		messages: AgentMessage[];
+	} => {
+		const sessionId = session.sessionManager.getSessionId();
+		const entriesRef = session.sessionManager.getEntriesView();
+		const entryCount = entriesRef.length;
+		const leafId = session.sessionManager.getLeafId();
+		const bodyRevision = session.sessionManager.bodyRevision;
+		if (
+			transcriptCache &&
+			transcriptCache.sessionId === sessionId &&
+			transcriptCache.entriesRef === entriesRef &&
+			transcriptCache.entryCount === entryCount &&
+			transcriptCache.leafId === leafId &&
+			transcriptCache.bodyRevision === bodyRevision
+		) {
+			return transcriptCache;
+		}
+		const transcript = session.buildTranscriptSessionContext();
+		const messages = attachRpcTranscriptEntryIds(transcript.messages, transcript.messageEntryIds ?? []);
+		transcriptCache = { sessionId, entriesRef, entryCount, leafId, bodyRevision, messages };
+		return transcriptCache;
+	};
 
 	const success = <T extends RpcCommand["type"]>(
 		id: string | undefined,
@@ -4763,9 +4804,9 @@ export async function runRpcMode(session: AgentSession, options: RpcModeOptions 
 				attachDesktopMesh();
 				// Full display history (all messages on the active branch), NOT the
 				// LLM context window that get_messages returns.
-				const transcript = session.buildTranscriptSessionContext();
+				const { messages } = getCachedTranscriptMessages();
 				return success(id, "get_transcript", {
-					messages: attachRpcTranscriptEntryIds(transcript.messages, transcript.messageEntryIds ?? []),
+					messages,
 				});
 			}
 
@@ -5169,10 +5210,10 @@ export async function runRpcMode(session: AgentSession, options: RpcModeOptions 
 
 			case "get_transcript_page": {
 				attachDesktopMesh();
-				if (session.isStreaming || session.isCompacting)
-					return error(id, "get_transcript_page", RPC_MESSAGES_PAGE_BUSY_ERROR, "session_busy");
-				const transcript = session.buildTranscriptSessionContext();
-				const messages = attachRpcTranscriptEntryIds(transcript.messages, transcript.messageEntryIds ?? []);
+				// Always serve committed entries via paging (including during streaming and
+				// async compaction) so clients never fall back to a monolithic get_transcript.
+				// Mid-page commits or rewrites are caught by cursor snapshot validation (stale_cursor).
+				const { sessionId, leafId, bodyRevision, messages } = getCachedTranscriptMessages();
 				try {
 					return success(
 						id,
@@ -5180,11 +5221,18 @@ export async function runRpcMode(session: AgentSession, options: RpcModeOptions 
 						pageRpcMessages(
 							messages,
 							{
-								sessionId: session.sessionId,
-								leafId: session.sessionManager.getLeafId(),
+								sessionId,
+								leafId,
 								messageCount: messages.length,
+								bodyRevision,
 							},
-							{ cursor: command.cursor, limit: command.limit },
+							{
+								cursor: command.cursor,
+								limit: command.limit,
+								afterEntryId: command.afterEntryId,
+								expectedSessionId: command.expectedSessionId,
+								expectedBodyRevision: command.expectedBodyRevision,
+							},
 						),
 					);
 				} catch (pageError) {

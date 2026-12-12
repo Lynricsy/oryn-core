@@ -14,8 +14,11 @@ import { closeDaemonClient, daemonClient, probeDaemon } from "../../src/daemon/c
 import { daemonEndpoint, daemonTokenPath, unitLogDir } from "../../src/daemon/paths";
 import {
 	DAEMON_PROTOCOL_VERSION,
+	DAEMON_RESUME_ENV,
+	DAEMON_WORKER_ARG,
 	type DaemonClient,
 	type DaemonHello,
+	daemonUsesRespawnUpgrade,
 	GLOBAL_SCOPE,
 	type UnitSnapshot,
 } from "../../src/daemon/protocol";
@@ -161,7 +164,58 @@ it("declines an upgrade as busy while a touch route is open, and accepts it once
 	}
 });
 
-describe.skipIf(process.platform === "win32")("daemon in-place re-exec", () => {
+describe.skipIf(!daemonUsesRespawnUpgrade())("daemon respawn upgrade", () => {
+	it("exits the older daemon and spawns a fresh PID on upgrade, while refusing downgrades", async () => {
+		const client = await daemonClient();
+		const oldPid = client.welcome.daemon.pid;
+		const oldStartedAt = client.welcome.daemon.startedAt;
+		harness.track(oldPid);
+
+		await closeDaemonClient();
+		const newer = await wireClient("999.0.0+1");
+		try {
+			expect(await newer.request({ op: "upgrade" })).toEqual({ reexec: true });
+			await newer.closed;
+		} finally {
+			newer.close();
+		}
+
+		await waitFor(() => !isAlive(oldPid), "the older daemon process to exit");
+		expect(await probeDaemon()).toBeUndefined();
+
+		const fresh = await daemonClient();
+		harness.track(fresh.welcome.daemon.pid);
+		expect(fresh.welcome.daemon.pid).not.toBe(oldPid);
+		expect(fresh.welcome.daemon.startedAt).not.toBe(oldStartedAt);
+
+		const older = await wireClient("0.0.1+1");
+		try {
+			expect(await older.request({ op: "upgrade" })).toEqual({ reexec: false, reason: "not-newer" });
+			expect(await older.request({ op: "ping" })).toMatchObject({ pid: fresh.welcome.daemon.pid });
+		} finally {
+			older.close();
+		}
+	}, 30_000);
+
+	it("retires immediately without binding sockets when started with OMP_DAEMON_RESUME=1 from a pre-fix execve", async () => {
+		const handoverPath = path.join(harness.dir, "handover.json");
+		await Bun.write(handoverPath, JSON.stringify({ pid: process.pid, startedAt: 0, at: Date.now() }));
+		const child = Bun.spawn([process.execPath, path.join(import.meta.dir, "../../src/cli.ts"), DAEMON_WORKER_ARG], {
+			stdout: "ignore",
+			stderr: "pipe",
+			env: {
+				...process.env,
+				[DAEMON_RESUME_ENV]: "1",
+			},
+		});
+		const exitCode = await child.exited;
+		expect(exitCode).toBe(0);
+		expect(await probeDaemon()).toBeUndefined();
+		expect(await Bun.file(handoverPath).exists()).toBe(false);
+	}, 30_000);
+});
+
+describe.skipIf(daemonUsesRespawnUpgrade())("daemon in-place re-exec", () => {
 	it("keeps exec-surviving units, their state and logs across an upgrade, loses and repeats no streamed output, and never downgrades", async () => {
 		const client = await daemonClient();
 		const daemonPid = client.welcome.daemon.pid;
