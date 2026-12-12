@@ -21,6 +21,7 @@ import {
 } from "./conflict-detect";
 import type { ToolSession } from "./index";
 import { formatPathRelativeToCwd } from "./path-utils";
+import { assertSingleWorktree } from "./oryn-conflict-scope";
 import { maybeWriteSnapshotHeader, stripWriteContent } from "./write-content";
 
 /** Raw `conflict://<N>[/<scope>]` content for the shared read selector pipeline. */
@@ -369,6 +370,7 @@ async function resolveAllConflicts(
 			);
 		}
 	}
+	if (!directives) assertSingleWorktree(allEntries);
 	const selectedEntries = directives ? allEntries.filter(entry => directives.has(entry.id)) : allEntries;
 	const contentFor = (entry: ConflictEntry): string => directives?.get(entry.id) ?? replacementContent;
 
