@@ -41,10 +41,7 @@ interface RunningBtw {
 	record: BtwHistoryRecord;
 	store: BtwHistoryStore;
 	abort: AbortController;
-	/**
-	 * The turn asked for a steering prompt in an `<inject>` block (the `btw` command's `inject`,
-	 * else `btw.inject` when the question was asked): only such an answer's block can be sent.
-	 */
+	/** The turn asked for a steering prompt in an `<inject>` block (explicit param or `btw.inject` setting). */
 	inject: boolean;
 }
 
@@ -384,7 +381,9 @@ export class RpcBtwController {
 		running.record = patchLatestBtwTurn(running.record, patch);
 		const inject = running.inject ? getBtwRecordInject(running.record) : undefined;
 		// Only an answer asked with the inject instruction can be sent, even if the setting is turned on later.
-		if (inject !== undefined) this.#injects.set(getBtwTurnKey(running.record), "ready");
+		if (inject !== undefined) {
+			this.#injects.set(getBtwTurnKey(running.record), "ready");
+		}
 		this.#output({
 			type: "btw_record",
 			record: this.#toRpc(running.record),

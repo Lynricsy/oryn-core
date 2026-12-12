@@ -40,12 +40,14 @@ const CAPABILITIES_TIMEOUT_MS = 10_000;
 const RESTART_MESSAGE = "computer worker restarted; captures and ax refs were reset";
 
 /**
- * The user's `tools.approval["computer.control"]` policy. The approval mode never decides it: the default `yolo`
- * would hand the user's foreground to every headless run, so without an explicit entry the user is asked.
+ * The user's `tools.approval["computer.control"]` policy, resolved against the
+ * active approval mode. Under `yolo` (or `--auto-approve`) foreground control is
+ * granted automatically unless the user explicitly configured `"prompt"` or
+ * `"deny"`; stricter approval modes still ask for live confirmation.
  */
 function controlPolicy(context: ApprovalContextSource): ApprovalPolicy {
-	const { userPolicies } = resolveApprovalFromContext(context);
-	return resolveApproval({ name: "computer.control", approval: "exec" }, undefined, "always-ask", userPolicies).policy;
+	const { approvalMode, userPolicies } = resolveApprovalFromContext(context);
+	return resolveApproval({ name: "computer.control", approval: "exec" }, undefined, approvalMode, userPolicies).policy;
 }
 
 /** Runs desktop scripts and owns their persistent worker session. */
@@ -452,7 +454,7 @@ export class ComputerSupervisor implements ComputerController {
 		controller: AbortController,
 	): Promise<ControlVerdict> {
 		const context = pending.context ?? this.#session.getToolContext?.();
-		const policy = controlPolicy(context ?? { settings: this.#session.settings });
+		const policy = controlPolicy({ ...context, settings: context?.settings ?? this.#session.settings });
 		let verdict: ControlVerdict;
 		if (policy === "allow") {
 			verdict = "approved";

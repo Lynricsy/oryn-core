@@ -183,6 +183,8 @@ const sessionEventTypes: Record<WireSessionEvent["type"], true> = {
 	config_warnings_changed: true,
 	advisor_cost_changed: true,
 	advisor_yielded: true,
+	advisor_catchup_start: true,
+	advisor_catchup_end: true,
 	ttsr_triggered: true,
 	todo_reminder: true,
 	todo_auto_clear: true,
@@ -854,10 +856,11 @@ export class RpcClient {
 	 * rejects with `Could not restore model <provider/id>`.
 	 */
 	async openSession(
-		target: { sessionDir: string; sessionId?: string } | { sessionDir?: string; sessionId: string },
+		target: string | { sessionDir: string; sessionId?: string } | { sessionDir?: string; sessionId: string },
 		model?: { provider: string; modelId: string },
 	): Promise<RpcOpenSessionResult> {
-		const response = await this.#send({ type: "open_session", ...target, ...model });
+		const payload = typeof target === "string" ? { sessionDir: target } : target;
+		const response = await this.#send({ type: "open_session", ...payload, ...model });
 		return this.#getData(response);
 	}
 
@@ -1315,10 +1318,11 @@ export class RpcClient {
 	 * @throws when no session matches `sessionId`
 	 */
 	async switchSession(
-		target: { sessionPath: string } | { sessionId: string },
+		target: string | { sessionPath: string } | { sessionId: string },
 		model?: { provider: string; modelId: string },
 	): Promise<{ cancelled: boolean }> {
-		const response = await this.#send({ type: "switch_session", ...target, ...model });
+		const payload = typeof target === "string" ? { sessionPath: target } : target;
+		const response = await this.#send({ type: "switch_session", ...payload, ...model });
 		return this.#getData(response);
 	}
 

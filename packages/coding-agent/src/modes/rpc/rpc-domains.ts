@@ -174,11 +174,18 @@ export async function buildRpcMcpServersResult(session: AgentSession): Promise<R
 		}
 	}
 	const disabledNames = new Set(userConfig.disabledServers ?? []);
+	const enabledNames = new Set(Array.isArray(userConfig.enabledServers) ? userConfig.enabledServers : []);
 
 	const names = new Set<string>([...configured.keys(), ...disabledNames]);
+	const drops = manager?.getBuiltinDrops();
 	if (manager) {
 		for (const name of manager.getAllServerNames()) {
 			names.add(name);
+		}
+	}
+	if (drops) {
+		for (const [name, drop] of drops) {
+			if (drop.kind === "platform") names.add(name);
 		}
 	}
 
@@ -205,16 +212,33 @@ export async function buildRpcMcpServersResult(session: AgentSession): Promise<R
 					: config.auth?.type === "oauth" || config.oauth
 						? "required"
 						: "none";
+		const status = manager?.getConnectionStatus(name) ?? "disconnected";
+		const forced = enabledNames.has(name);
+		const rawPlatforms = Array.isArray(config?.platforms) ? [...config.platforms] : undefined;
+		const platforms = rawPlatforms && rawPlatforms.length > 0 ? rawPlatforms : undefined;
+		const drop = drops?.get(name);
+		const platformDrop = drop?.kind === "platform" ? drop : undefined;
+		const platformMismatch =
+			!forced && status === "disconnected" && rawPlatforms !== undefined && !rawPlatforms.includes(process.platform);
+		const platformSkipped = platformDrop !== undefined || platformMismatch;
+		const platformReason =
+			platformDrop?.reason ??
+			(platformMismatch
+				? `configured for ${rawPlatforms.join(", ") || "no platform"}, not ${process.platform}`
+				: undefined);
 		servers.push({
 			name,
 			transport: config?.type ?? (config ? "stdio" : "unknown"),
-			status: manager?.getConnectionStatus(name) ?? "disconnected",
+			status,
 			toolCount: tools.filter(tool => tool.mcpServerName === name).length,
-			enabled: config?.enabled !== false && !disabledNames.has(name),
+			enabled: !disabledNames.has(name) && (config?.enabled !== false || forced),
 			authed: config ? credential !== undefined || hasMcpAuthorizationHeader(config) : false,
 			...(scope !== undefined ? { scope } : {}),
 			...(config && "command" in config && config.command ? { command: config.command } : {}),
 			...(config && "url" in config && config.url ? { url: config.url } : {}),
+			...(platforms ? { platforms } : {}),
+			...(platformSkipped ? { platformSkipped: true } : {}),
+			...(platformReason ? { platformReason } : {}),
 			authState,
 		});
 	}

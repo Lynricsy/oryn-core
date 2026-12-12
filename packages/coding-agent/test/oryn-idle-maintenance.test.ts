@@ -229,7 +229,20 @@ describe("Oryn idle maintenance plan", () => {
 
 describe("RpcSessionSettleWatcher details", () => {
 	function harness(details: () => Promise<{ idleMaintenance?: IdleMaintenancePlan }>) {
-		const session = { isRunActive: false, isStreaming: false, hasAdmittedSubmission: false, queuedMessageCount: 0 };
+		const pending = () => new Promise<void>(() => {});
+		const session = {
+			isRunActive: false,
+			isStreaming: false,
+			hasAdmittedSubmission: false,
+			queuedMessageCount: 0,
+			isDisposed: false,
+			isSessionTransitioning: false,
+			waitForAdmittedSubmissions: pending,
+			waitForStreamEnd: pending,
+			waitForRunEnd: pending,
+			waitForQueueDrain: pending,
+			waitForSessionTransition: pending,
+		};
 		const frames: object[] = [];
 		const watcher = new RpcSessionSettleWatcher(session, frame => frames.push(frame), undefined, details);
 		return { session, frames, watcher };

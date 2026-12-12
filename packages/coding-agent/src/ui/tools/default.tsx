@@ -21,10 +21,23 @@ interface DefaultDetails {
 	readonly source?: string;
 }
 
+function redactDisplayArgs(record: Record<string, unknown>): Record<string, unknown> {
+	const hasPassword = typeof record.password === "string" && record.password.length > 0;
+	const hasSecretText =
+		record.action === "send" && record.secret === true && typeof record.text === "string" && record.text.length > 0;
+	if (!hasPassword && !hasSecretText) return record;
+	return {
+		...record,
+		...(hasPassword ? { password: "••••••" } : {}),
+		...(hasSecretText ? { text: "••••••" } : {}),
+	};
+}
+
 function defaultHead(args: unknown, state: ToolViewState): ToolView["head"] {
 	const label = state.renderContext?.label;
-	const record =
+	const raw =
 		args !== null && typeof args === "object" && !Array.isArray(args) ? (args as Record<string, unknown>) : undefined;
+	const record = raw ? redactDisplayArgs(raw) : undefined;
 	const summary = record && visibleArgKeys(record).length > 0 ? argsSummaryChars(record, SUMMARY_CHARS) : undefined;
 	return {
 		...(typeof label === "string" ? { title: label } : {}),

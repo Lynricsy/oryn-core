@@ -1287,6 +1287,7 @@ export async function discoverOpenAIModelsList(
 		display_name?: unknown;
 		max_model_len?: unknown;
 		context_length?: unknown;
+		context_window?: unknown;
 		max_input_tokens?: unknown;
 		max_output_tokens?: unknown;
 		max_completion_tokens?: unknown;
@@ -1321,34 +1322,35 @@ export async function discoverOpenAIModelsList(
 				).catch(() => null)
 			: Promise.resolve(null);
 		const [payload, nativeMetadata] = await Promise.all([
-			lmStudio
-				? (async () => {
-						const payload = await fetchLocalDiscoveryJson(ctx, modelsUrl, h, timeoutMs);
-						requireLocalRoster(payload, "data", modelsUrl);
-						return payload as ModelListPayload;
-					})()
-				: withTimeoutSignal(timeoutMs, async signal => {
-						const data: ModelListItem[] = [];
-						const seenCursors = new Set<string>();
-						let pageUrl = modelsUrl;
-						for (let page = 0; page < MAX_MODEL_DISCOVERY_PAGES; page += 1) {
-							const payload = (await fetchDiscoveryJson(ctx, pageUrl, h, signal)) as ModelListPayload;
-							data.push(...(Array.isArray(payload.data) ? payload.data : []));
-							if (providerConfig.api !== "anthropic-messages" || payload.has_more !== true) {
-								return { data } satisfies ModelListPayload;
-							}
-							const fallbackCursor = data.at(-1)?.id;
-							const cursor = typeof payload.last_id === "string" ? payload.last_id : fallbackCursor;
-							if (!cursor || seenCursors.has(cursor)) {
-								throw new Error(`Invalid pagination cursor from ${pageUrl}`);
-							}
-							seenCursors.add(cursor);
-							const nextUrl = new URL(modelsUrl);
-							nextUrl.searchParams.set("after_id", cursor);
-							pageUrl = nextUrl.toString();
+			(async (): Promise<ModelListPayload> => {
+				if (lmStudio) {
+					const localPayload = await fetchLocalDiscoveryJson(ctx, modelsUrl, h, timeoutMs);
+					requireLocalRoster(localPayload, "data", modelsUrl);
+					return localPayload as ModelListPayload;
+				}
+				return withTimeoutSignal(timeoutMs, async signal => {
+					const data: ModelListItem[] = [];
+					const seenCursors = new Set<string>();
+					let pageUrl = modelsUrl;
+					for (let page = 0; page < MAX_MODEL_DISCOVERY_PAGES; page += 1) {
+						const payload = (await fetchDiscoveryJson(ctx, pageUrl, h, signal)) as ModelListPayload;
+						data.push(...(Array.isArray(payload.data) ? payload.data : []));
+						if (providerConfig.api !== "anthropic-messages" || payload.has_more !== true) {
+							return { data } satisfies ModelListPayload;
 						}
-						throw new Error(`Model discovery exceeded ${MAX_MODEL_DISCOVERY_PAGES} pages from ${modelsUrl}`);
-					}),
+						const fallbackCursor = data.at(-1)?.id;
+						const cursor = typeof payload.last_id === "string" ? payload.last_id : fallbackCursor;
+						if (!cursor || seenCursors.has(cursor)) {
+							throw new Error(`Invalid pagination cursor from ${pageUrl}`);
+						}
+						seenCursors.add(cursor);
+						const nextUrl = new URL(modelsUrl);
+						nextUrl.searchParams.set("after_id", cursor);
+						pageUrl = nextUrl.toString();
+					}
+					throw new Error(`Model discovery exceeded ${MAX_MODEL_DISCOVERY_PAGES} pages from ${modelsUrl}`);
+				});
+			})(),
 			nativeMetadataPromise,
 		]);
 		return [payload, nativeMetadata] as const;
@@ -1386,7 +1388,12 @@ export async function discoverOpenAIModelsList(
 		// runtime state and provider-reported values still win; proxy-specific
 		// headers/baseUrl/cost stay local.
 		const reference = resolveModelReference(id, references) as ModelSpec<Api> | undefined;
-		const referenceCompat = reference?.compat as OpenAICompat | undefined;
+		// Whether `reasoning_effort` is sent, and which wire value each tier maps to,
+		// are host contracts, not model facts, so only a same-provider reference
+		// lends them, as with its thinking. Class-wide effort maps still resolve
+		// for this provider through its own compat rules.
+		const sameProviderCompat =
+			reference?.provider === providerConfig.provider ? (reference.compat as OpenAICompat | undefined) : undefined;
 		// codex-lb and similar registries nest the route's identity beside its
 		// reasoning ladder: `display_name`, `context_window`, `input_modalities`.
 		const metadata = isRecord(item.metadata) ? item.metadata : undefined;
@@ -1401,9 +1408,17 @@ export async function discoverOpenAIModelsList(
 			toPositiveNumberOrUndefined(item.max_model_len) ??
 			toPositiveNumberOrUndefined(item.context_length) ??
 			toPositiveNumberOrUndefined(metadata?.context_window) ??
+			// LM Studio's native metadata reports the window its loaded instance
+			// actually serves, which must beat the architectural `context_window`
+			// its `/v1/models` row advertises (#3754). Only LM Studio supplies
+			// `nativeMetadata`, so other providers are unaffected.
+			nativeMetadataForModel?.contextWindow ??
+			// OpenRouter-shaped rows use `context_length`; gateways such as
+			// OpenGateway publish the same total as a flat `context_window`,
+			// which would otherwise fall through to the 128K discovery default.
+			toTokenLimitOrUndefined(item.context_window) ??
 			reportedLimitsContextWindow ??
 			toPositiveNumberOrUndefined(item.max_input_tokens) ??
-			nativeMetadataForModel?.contextWindow ??
 			reference?.contextWindow ??
 			null;
 		// A row that advertises a dedicated task answers through that task's
@@ -1485,12 +1500,14 @@ export async function discoverOpenAIModelsList(
 			compat: {
 				supportsStore: false,
 				supportsDeveloperRole: false,
-				...(referenceCompat?.supportsReasoningEffort !== undefined
-					? { supportsReasoningEffort: referenceCompat.supportsReasoningEffort }
+				...(sameProviderCompat?.supportsReasoningEffort !== undefined
+					? { supportsReasoningEffort: sameProviderCompat.supportsReasoningEffort }
 					: {}),
-				...(referenceCompat?.reasoningEffortMap ? { reasoningEffortMap: referenceCompat.reasoningEffortMap } : {}),
-				...(referenceCompat?.omitReasoningEffort !== undefined
-					? { omitReasoningEffort: referenceCompat.omitReasoningEffort }
+				...(sameProviderCompat?.reasoningEffortMap
+					? { reasoningEffortMap: sameProviderCompat.reasoningEffortMap }
+					: {}),
+				...(sameProviderCompat?.omitReasoningEffort !== undefined
+					? { omitReasoningEffort: sameProviderCompat.omitReasoningEffort }
 					: {}),
 			},
 		} as ModelSpec<Api>;
@@ -1620,6 +1637,7 @@ export async function discoverProxyModels(
 					name?: string;
 					supported_endpoint_types?: string[];
 					context_length?: number;
+					context_window?: unknown;
 					max_output_tokens?: unknown;
 					max_completion_tokens?: unknown;
 					max_tokens?: unknown;
@@ -1656,8 +1674,11 @@ export async function discoverProxyModels(
 		if (!api) continue;
 		const isAnthropic = api === "anthropic-messages";
 		const reference = resolveModelReference(id, getBundledModelReferenceIndex());
+		// Effort support is a host contract, so only a same-provider reference lends it.
 		const referenceEffortSupport =
-			reference?.compat && "supportsReasoningEffort" in reference.compat
+			reference?.provider === providerConfig.provider &&
+			reference.compat &&
+			"supportsReasoningEffort" in reference.compat
 				? reference.compat.supportsReasoningEffort
 				: undefined;
 		// A proxy that dispatches with its own catalog advertises the ladder it
@@ -1681,6 +1702,7 @@ export async function discoverProxyModels(
 		const reportedMaxTokens = advertisedOutputTokenLimit(item, limits);
 		const contextWindow =
 			toPositiveNumberOrUndefined(item.context_length) ??
+			toTokenLimitOrUndefined(item.context_window) ??
 			nestedLimitsContextWindow(limits) ??
 			reference?.contextWindow ??
 			DISCOVERY_DEFAULT_CONTEXT_WINDOW;

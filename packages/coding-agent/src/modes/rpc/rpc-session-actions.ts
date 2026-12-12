@@ -29,7 +29,7 @@ import { loadSlashCommands } from "../../extensibility/slash-commands";
 import { MCPManager } from "../../mcp";
 import type { AgentSession } from "../../session/agent-session";
 import { USER_INTERRUPT_LABEL } from "../../session/messages";
-import { formatShakeSummary, type ShakeMode } from "../../session/shake-types";
+import { formatShakeSummary, type ShakeMode } from "../../session/compaction";
 import { buildAvailableSlashCommands } from "../../slash-commands/available-commands";
 import { buildRpcPluginsResult } from "./rpc-domains";
 import { serializeMcpReload } from "./rpc-mcp-extra";

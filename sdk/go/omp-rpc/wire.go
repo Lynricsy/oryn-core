@@ -505,6 +505,8 @@ type Usage struct {
 	Aiu             map[string]json.RawMessage `json:"aiu,omitempty"`
 	// The model reports AI credits and this call's billing frame never arrived.
 	AiuMissing *bool `json:"aiuMissing,omitempty"`
+	// The provider reported no token counts: they and `cost` are unknown, not zero.
+	TokensMissing *bool `json:"tokensMissing,omitempty"`
 	// Extra holds undeclared keys and declared keys whose value did not decode (that field stays zero).
 	// Encoding writes them back, over a declared field with the same key.
 	Extra map[string]json.RawMessage `json:"-"`
@@ -532,6 +534,7 @@ func (v *Usage) decodeFrom(raw map[string]json.RawMessage) error {
 	d.optional("credits", &out.Credits)
 	d.optional("aiu", &out.Aiu)
 	d.optional("aiuMissing", &out.AiuMissing)
+	d.optional("tokensMissing", &out.TokensMissing)
 	out.Extra = d.rest()
 	if d.err != nil {
 		return d.err
@@ -780,8 +783,6 @@ type BashExecutionMessage struct {
 	Images             []ImageContent             `json:"images,omitempty"`
 	Meta               map[string]json.RawMessage `json:"meta,omitempty"`
 	ExcludeFromContext *bool                      `json:"excludeFromContext,omitempty"`
-	MovedCwd           *bool                      `json:"movedCwd,omitempty"`
-	Errexit            *bool                      `json:"errexit,omitempty"`
 	// Extra holds undeclared keys and declared keys whose value did not decode (that field stays zero).
 	// Encoding writes them back, over a declared field with the same key.
 	Extra map[string]json.RawMessage `json:"-"`
@@ -804,8 +805,6 @@ func (v *BashExecutionMessage) decodeFrom(raw map[string]json.RawMessage) error 
 	d.optional("images", &out.Images)
 	d.optional("meta", &out.Meta)
 	d.optional("excludeFromContext", &out.ExcludeFromContext)
-	d.optional("movedCwd", &out.MovedCwd)
-	d.optional("errexit", &out.Errexit)
 	out.Extra = d.rest()
 	if d.err != nil {
 		return d.err
@@ -2638,30 +2637,6 @@ func (v *UsageLimitState) decodeFrom(raw map[string]json.RawMessage) error {
 	return nil
 }
 
-// Oryn (rpc-ui): idle-compaction plan, so a host can hold off suspending the process until it is done.
-type IdleMaintenancePlan struct {
-	// An idle compaction started by idle maintenance is running.
-	Compacting bool `json:"compacting"`
-	// Epoch ms the armed idle compaction fires; absent when none is armed.
-	CompactionAt *int64 `json:"compactionAt,omitempty"`
-}
-
-func (v *IdleMaintenancePlan) UnmarshalJSON(data []byte) error {
-	return decodeWith(data, "IdleMaintenancePlan", v.decodeFrom)
-}
-
-func (v *IdleMaintenancePlan) decodeFrom(raw map[string]json.RawMessage) error {
-	var out IdleMaintenancePlan
-	d := fieldDecoder{raw: raw, owner: "IdleMaintenancePlan"}
-	d.required("compacting", &out.Compacting)
-	d.optional("compactionAt", &out.CompactionAt)
-	if d.err != nil {
-		return d.err
-	}
-	*v = out
-	return nil
-}
-
 type SessionState struct {
 	SessionID     string         `json:"sessionId"`
 	Model         *ModelInfo     `json:"model,omitempty"`
@@ -2676,18 +2651,14 @@ type SessionState struct {
 	SteeringMode           QueueMode                 `json:"steeringMode"`
 	FollowUpMode           QueueMode                 `json:"followUpMode"`
 	InterruptMode          InterruptMode             `json:"interruptMode"`
-	SessionFile            *string                   `json:"sessionFile,omitempty"`
-	SessionName            *string                   `json:"sessionName,omitempty"`
-	AutoCompactionEnabled  bool                      `json:"autoCompactionEnabled"`
-	FastModeEnabled        bool                      `json:"fastModeEnabled"`
-	FastModeActive         bool                      `json:"fastModeActive"`
-	// `/fast` (the `priority` tier) applies to the active model.
-	FastModeSupported bool `json:"fastModeSupported"`
-	// `/fast ultra` (the OpenAI `ultrafast` tier) applies to the active model.
-	UltrafastSupported bool `json:"ultrafastSupported"`
-	// `/fast ultra` is on for the active model.
-	UltrafastEnabled  bool `json:"ultrafastEnabled"`
-	FastModeUltrafast bool `json:"fastModeUltrafast"`
+	// Texts that, submitted alone, are omp's continue shortcut: clients send `resume` instead of a prompt. Absent from hosts that predate it, where they are `.` and `c`.
+	ContinueShortcuts     []string `json:"continueShortcuts,omitempty"`
+	SessionFile           *string  `json:"sessionFile,omitempty"`
+	SessionName           *string  `json:"sessionName,omitempty"`
+	AutoCompactionEnabled bool     `json:"autoCompactionEnabled"`
+	FastModeEnabled       bool     `json:"fastModeEnabled"`
+	FastModeActive        bool     `json:"fastModeActive"`
+	FastModeUltrafast     bool     `json:"fastModeUltrafast"`
 	// `/slow` applies to the active model.
 	SlowModeSupported bool `json:"slowModeSupported"`
 	// `/slow` is on for the active model; always `false` when `slowModeSupported` is `false`.
@@ -2702,11 +2673,9 @@ type SessionState struct {
 	// Background jobs, their deliveries, child agents or queued peer messages can still wake the session.
 	HasPendingAsyncWork bool `json:"hasPendingAsyncWork"`
 	// Idle with nothing queued or pending; same predicate as `session_settled`.
-	IsSettled bool `json:"isSettled"`
-	// Oryn (rpc-ui): when idle compaction is due and whether it is running; absent when idle maintenance is off.
-	IdleMaintenance *IdleMaintenancePlan `json:"idleMaintenance,omitempty"`
-	QueuedMessages  QueuedMessagesState  `json:"queuedMessages"`
-	TodoPhases      []TodoPhase          `json:"todoPhases"`
+	IsSettled      bool                `json:"isSettled"`
+	QueuedMessages QueuedMessagesState `json:"queuedMessages"`
+	TodoPhases     []TodoPhase         `json:"todoPhases"`
 	// System prompt sections, for session dumps.
 	SystemPrompt []string         `json:"systemPrompt"`
 	DumpTools    []ToolDescriptor `json:"dumpTools"`
@@ -2733,14 +2702,12 @@ func (v *SessionState) decodeFrom(raw map[string]json.RawMessage) error {
 	d.defaulted("steeringMode", &out.SteeringMode, `"one-at-a-time"`)
 	d.defaulted("followUpMode", &out.FollowUpMode, `"one-at-a-time"`)
 	d.defaulted("interruptMode", &out.InterruptMode, `"immediate"`)
+	d.optional("continueShortcuts", &out.ContinueShortcuts)
 	d.optional("sessionFile", &out.SessionFile)
 	d.optional("sessionName", &out.SessionName)
 	d.defaulted("autoCompactionEnabled", &out.AutoCompactionEnabled, `false`)
 	d.defaulted("fastModeEnabled", &out.FastModeEnabled, `false`)
 	d.defaulted("fastModeActive", &out.FastModeActive, `false`)
-	d.defaulted("fastModeSupported", &out.FastModeSupported, `false`)
-	d.defaulted("ultrafastSupported", &out.UltrafastSupported, `false`)
-	d.defaulted("ultrafastEnabled", &out.UltrafastEnabled, `false`)
 	d.defaulted("fastModeUltrafast", &out.FastModeUltrafast, `false`)
 	d.defaulted("slowModeSupported", &out.SlowModeSupported, `false`)
 	d.defaulted("slowModeEnabled", &out.SlowModeEnabled, `false`)
@@ -2751,7 +2718,6 @@ func (v *SessionState) decodeFrom(raw map[string]json.RawMessage) error {
 	d.defaulted("queuedMessageCount", &out.QueuedMessageCount, `0`)
 	d.defaulted("hasPendingAsyncWork", &out.HasPendingAsyncWork, `false`)
 	d.defaulted("isSettled", &out.IsSettled, `false`)
-	d.optional("idleMaintenance", &out.IdleMaintenance)
 	d.defaulted("queuedMessages", &out.QueuedMessages, `{"steering":[],"followUp":[],"liveSteered":0}`)
 	d.defaulted("todoPhases", &out.TodoPhases, `[]`)
 	d.scalarOrArray("systemPrompt")
@@ -2759,6 +2725,37 @@ func (v *SessionState) decodeFrom(raw map[string]json.RawMessage) error {
 	d.defaulted("dumpTools", &out.DumpTools, `[]`)
 	d.optional("contextUsage", &out.ContextUsage)
 	d.defaulted("goal", &out.Goal, `null`)
+	if d.err != nil {
+		return d.err
+	}
+	*v = out
+	return nil
+}
+
+type PublishedShellJob struct {
+	ID          string   `json:"id"`
+	Token       int64    `json:"token"`
+	Label       string   `json:"label"`
+	ObserveOnly bool     `json:"observeOnly"`
+	Streams     bool     `json:"streams"`
+	Pid         *int64   `json:"pid,omitempty"`
+	DeadlineAt  *float64 `json:"deadlineAt,omitempty"`
+}
+
+func (v *PublishedShellJob) UnmarshalJSON(data []byte) error {
+	return decodeWith(data, "PublishedShellJob", v.decodeFrom)
+}
+
+func (v *PublishedShellJob) decodeFrom(raw map[string]json.RawMessage) error {
+	var out PublishedShellJob
+	d := fieldDecoder{raw: raw, owner: "PublishedShellJob"}
+	d.required("id", &out.ID)
+	d.required("token", &out.Token)
+	d.required("label", &out.Label)
+	d.required("observeOnly", &out.ObserveOnly)
+	d.required("streams", &out.Streams)
+	d.optional("pid", &out.Pid)
+	d.optional("deadlineAt", &out.DeadlineAt)
 	if d.err != nil {
 		return d.err
 	}
@@ -2774,8 +2771,10 @@ type BashResult struct {
 	TotalBytes  int64  `json:"totalBytes"`
 	OutputLines int64  `json:"outputLines"`
 	OutputBytes int64  `json:"outputBytes"`
-	ExitCode    *int64 `json:"exitCode,omitempty"`
-	TimedOut    *bool  `json:"timedOut,omitempty"`
+	// Jobs the command left running, independent of its own exit code.
+	BackgroundJobs []PublishedShellJob `json:"backgroundJobs,omitempty"`
+	ExitCode       *int64              `json:"exitCode,omitempty"`
+	TimedOut       *bool               `json:"timedOut,omitempty"`
 	// The shell stopped delivering output before the command's output ended, so `output` lacks its tail; `exitCode` is still the command's own.
 	OutputIncomplete    *bool   `json:"outputIncomplete,omitempty"`
 	ArtifactID          *string `json:"artifactId,omitempty"`
@@ -2822,6 +2821,7 @@ func (v *BashResult) decodeFrom(raw map[string]json.RawMessage) error {
 	d.required("totalBytes", &out.TotalBytes)
 	d.required("outputLines", &out.OutputLines)
 	d.required("outputBytes", &out.OutputBytes)
+	d.optional("backgroundJobs", &out.BackgroundJobs)
 	d.optional("exitCode", &out.ExitCode)
 	d.optional("timedOut", &out.TimedOut)
 	d.optional("outputIncomplete", &out.OutputIncomplete)
@@ -3645,6 +3645,8 @@ type SessionStats struct {
 	LocalDirectory    *string         `json:"localDirectory,omitempty"`
 	SessionFile       *string         `json:"sessionFile,omitempty"`
 	Credits           *SessionCredits `json:"credits,omitempty"`
+	// Calls whose provider reported no token counts: `tokens` and `cost` undercount them.
+	TokensMissingCalls *int64 `json:"tokensMissingCalls,omitempty"`
 	// Server-reported AI credits of the session and its subagent tree.
 	Aiu          *SessionAiu        `json:"aiu,omitempty"`
 	RoutedModels map[string]float64 `json:"routedModels,omitempty"`
@@ -3674,6 +3676,7 @@ func (v *SessionStats) decodeFrom(raw map[string]json.RawMessage) error {
 	d.optional("localDirectory", &out.LocalDirectory)
 	d.optional("sessionFile", &out.SessionFile)
 	d.optional("credits", &out.Credits)
+	d.optional("tokensMissingCalls", &out.TokensMissingCalls)
 	d.optional("aiu", &out.Aiu)
 	d.optional("routedModels", &out.RoutedModels)
 	d.optional("editRejections", &out.EditRejections)
@@ -4185,6 +4188,8 @@ const (
 	AutoCompactionActionRemote      AutoCompactionAction = "remote"
 	AutoCompactionActionHandoff     AutoCompactionAction = "handoff"
 	AutoCompactionActionShake       AutoCompactionAction = "shake"
+	AutoCompactionActionSpotlight   AutoCompactionAction = "spotlight"
+	AutoCompactionActionSmolscan    AutoCompactionAction = "smolscan"
 	AutoCompactionActionSnapcompact AutoCompactionAction = "snapcompact"
 )
 
@@ -4194,7 +4199,7 @@ func (v *AutoCompactionAction) UnmarshalJSON(data []byte) error {
 		return err
 	}
 	switch value := AutoCompactionAction(s); value {
-	case AutoCompactionActionContextFull, AutoCompactionActionRemote, AutoCompactionActionHandoff, AutoCompactionActionShake, AutoCompactionActionSnapcompact:
+	case AutoCompactionActionContextFull, AutoCompactionActionRemote, AutoCompactionActionHandoff, AutoCompactionActionShake, AutoCompactionActionSpotlight, AutoCompactionActionSmolscan, AutoCompactionActionSnapcompact:
 		*v = value
 		return nil
 	}
@@ -5017,6 +5022,56 @@ func (v AdvisorYieldedEvent) MarshalJSON() ([]byte, error) {
 	return encodeObject(plain(v), `"type":"advisor_yielded"`, nil)
 }
 
+// The primary loop is parked at a turn boundary until its advisors catch up on review.
+type AdvisorCatchupStartEvent struct {
+	// Named advisors being waited on; the default advisor is not listed.
+	Advisors []string `json:"advisors"`
+}
+
+func (v *AdvisorCatchupStartEvent) UnmarshalJSON(data []byte) error {
+	return decodeWith(data, "AdvisorCatchupStartEvent", v.decodeFrom)
+}
+
+func (v *AdvisorCatchupStartEvent) decodeFrom(raw map[string]json.RawMessage) error {
+	var out AdvisorCatchupStartEvent
+	d := fieldDecoder{raw: raw, owner: "AdvisorCatchupStartEvent"}
+	d.constant("type", "advisor_catchup_start")
+	d.required("advisors", &out.Advisors)
+	if d.err != nil {
+		return d.err
+	}
+	*v = out
+	return nil
+}
+
+func (v AdvisorCatchupStartEvent) MarshalJSON() ([]byte, error) {
+	type plain AdvisorCatchupStartEvent
+	return encodeObject(plain(v), `"type":"advisor_catchup_start"`, nil)
+}
+
+// The wait announced by the matching `advisor_catchup_start` ended.
+type AdvisorCatchupEndEvent struct{}
+
+func (v *AdvisorCatchupEndEvent) UnmarshalJSON(data []byte) error {
+	return decodeWith(data, "AdvisorCatchupEndEvent", v.decodeFrom)
+}
+
+func (v *AdvisorCatchupEndEvent) decodeFrom(raw map[string]json.RawMessage) error {
+	var out AdvisorCatchupEndEvent
+	d := fieldDecoder{raw: raw, owner: "AdvisorCatchupEndEvent"}
+	d.constant("type", "advisor_catchup_end")
+	if d.err != nil {
+		return d.err
+	}
+	*v = out
+	return nil
+}
+
+func (v AdvisorCatchupEndEvent) MarshalJSON() ([]byte, error) {
+	type plain AdvisorCatchupEndEvent
+	return encodeObject(plain(v), `"type":"advisor_catchup_end"`, nil)
+}
+
 // Rule injection: a TTSR rule matched the stream and its text was injected. Each rule carries at least `name`, `path`, and `content`.
 type TtsrTriggeredEvent struct {
 	Rules []map[string]json.RawMessage `json:"rules"`
@@ -5276,6 +5331,8 @@ func (ModelChangedEvent) isRpcAgentEvent()           {}
 func (ConfigWarningsChangedEvent) isRpcAgentEvent()  {}
 func (AdvisorCostChangedEvent) isRpcAgentEvent()     {}
 func (AdvisorYieldedEvent) isRpcAgentEvent()         {}
+func (AdvisorCatchupStartEvent) isRpcAgentEvent()    {}
+func (AdvisorCatchupEndEvent) isRpcAgentEvent()      {}
 func (TtsrTriggeredEvent) isRpcAgentEvent()          {}
 func (TodoReminderEvent) isRpcAgentEvent()           {}
 func (TodoAutoClearEvent) isRpcAgentEvent()          {}
@@ -5355,6 +5412,10 @@ func (v *RpcAgentEvent) decodeFrom(raw map[string]json.RawMessage) error {
 		value, err = decodeVariant[AdvisorCostChangedEvent](raw)
 	case "advisor_yielded":
 		value, err = decodeVariant[AdvisorYieldedEvent](raw)
+	case "advisor_catchup_start":
+		value, err = decodeVariant[AdvisorCatchupStartEvent](raw)
+	case "advisor_catchup_end":
+		value, err = decodeVariant[AdvisorCatchupEndEvent](raw)
 	case "ttsr_triggered":
 		value, err = decodeVariant[TtsrTriggeredEvent](raw)
 	case "todo_reminder":
@@ -5524,10 +5585,7 @@ func (v PromptResultEvent) MarshalJSON() ([]byte, error) {
 }
 
 // The session went quiet: the last run yielded and no background work can wake it.
-type SessionSettledEvent struct {
-	// Oryn (rpc-ui): the idle-compaction plan as of this report; absent when idle maintenance is off.
-	IdleMaintenance *IdleMaintenancePlan `json:"idleMaintenance,omitempty"`
-}
+type SessionSettledEvent struct{}
 
 func (v *SessionSettledEvent) UnmarshalJSON(data []byte) error {
 	return decodeWith(data, "SessionSettledEvent", v.decodeFrom)
@@ -5537,7 +5595,6 @@ func (v *SessionSettledEvent) decodeFrom(raw map[string]json.RawMessage) error {
 	var out SessionSettledEvent
 	d := fieldDecoder{raw: raw, owner: "SessionSettledEvent"}
 	d.constant("type", "session_settled")
-	d.optional("idleMaintenance", &out.IdleMaintenance)
 	if d.err != nil {
 		return d.err
 	}
@@ -8269,6 +8326,8 @@ func (ModelChangedEvent) isRpcNotification()            {}
 func (ConfigWarningsChangedEvent) isRpcNotification()   {}
 func (AdvisorCostChangedEvent) isRpcNotification()      {}
 func (AdvisorYieldedEvent) isRpcNotification()          {}
+func (AdvisorCatchupStartEvent) isRpcNotification()     {}
+func (AdvisorCatchupEndEvent) isRpcNotification()       {}
 func (TtsrTriggeredEvent) isRpcNotification()           {}
 func (TodoReminderEvent) isRpcNotification()            {}
 func (TodoAutoClearEvent) isRpcNotification()           {}
@@ -8385,6 +8444,10 @@ func (v *RpcNotification) UnmarshalJSON(data []byte) error {
 		value, err = decodeVariant[AdvisorCostChangedEvent](raw)
 	case "advisor_yielded":
 		value, err = decodeVariant[AdvisorYieldedEvent](raw)
+	case "advisor_catchup_start":
+		value, err = decodeVariant[AdvisorCatchupStartEvent](raw)
+	case "advisor_catchup_end":
+		value, err = decodeVariant[AdvisorCatchupEndEvent](raw)
 	case "ttsr_triggered":
 		value, err = decodeVariant[TtsrTriggeredEvent](raw)
 	case "todo_reminder":
@@ -8474,6 +8537,8 @@ func (ModelChangedEvent) isRpcServerFrame()            {}
 func (ConfigWarningsChangedEvent) isRpcServerFrame()   {}
 func (AdvisorCostChangedEvent) isRpcServerFrame()      {}
 func (AdvisorYieldedEvent) isRpcServerFrame()          {}
+func (AdvisorCatchupStartEvent) isRpcServerFrame()     {}
+func (AdvisorCatchupEndEvent) isRpcServerFrame()       {}
 func (TtsrTriggeredEvent) isRpcServerFrame()           {}
 func (TodoReminderEvent) isRpcServerFrame()            {}
 func (TodoAutoClearEvent) isRpcServerFrame()           {}
@@ -8600,6 +8665,10 @@ func (v *RpcServerFrame) UnmarshalJSON(data []byte) error {
 		value, err = decodeVariant[AdvisorCostChangedEvent](raw)
 	case "advisor_yielded":
 		value, err = decodeVariant[AdvisorYieldedEvent](raw)
+	case "advisor_catchup_start":
+		value, err = decodeVariant[AdvisorCatchupStartEvent](raw)
+	case "advisor_catchup_end":
+		value, err = decodeVariant[AdvisorCatchupEndEvent](raw)
 	case "ttsr_triggered":
 		value, err = decodeVariant[TtsrTriggeredEvent](raw)
 	case "todo_reminder":
@@ -8955,122 +9024,6 @@ func (v *CancelSubagentResult) decodeFrom(raw map[string]json.RawMessage) error 
 	return nil
 }
 
-type OrynCancelJobResult struct {
-	Cancelled bool `json:"cancelled"`
-}
-
-func (v *OrynCancelJobResult) UnmarshalJSON(data []byte) error {
-	return decodeWith(data, "OrynCancelJobResult", v.decodeFrom)
-}
-
-func (v *OrynCancelJobResult) decodeFrom(raw map[string]json.RawMessage) error {
-	var out OrynCancelJobResult
-	d := fieldDecoder{raw: raw, owner: "OrynCancelJobResult"}
-	d.required("cancelled", &out.Cancelled)
-	if d.err != nil {
-		return d.err
-	}
-	*v = out
-	return nil
-}
-
-type OrynToolDefsResult struct {
-	Tools []ToolDescriptor `json:"tools"`
-}
-
-func (v *OrynToolDefsResult) UnmarshalJSON(data []byte) error {
-	return decodeWith(data, "OrynToolDefsResult", v.decodeFrom)
-}
-
-func (v *OrynToolDefsResult) decodeFrom(raw map[string]json.RawMessage) error {
-	var out OrynToolDefsResult
-	d := fieldDecoder{raw: raw, owner: "OrynToolDefsResult"}
-	d.required("tools", &out.Tools)
-	if d.err != nil {
-		return d.err
-	}
-	*v = out
-	return nil
-}
-
-type OrynToolCallResult struct {
-	Result HostToolResultPayload `json:"result"`
-}
-
-func (v *OrynToolCallResult) UnmarshalJSON(data []byte) error {
-	return decodeWith(data, "OrynToolCallResult", v.decodeFrom)
-}
-
-func (v *OrynToolCallResult) decodeFrom(raw map[string]json.RawMessage) error {
-	var out OrynToolCallResult
-	d := fieldDecoder{raw: raw, owner: "OrynToolCallResult"}
-	d.required("result", &out.Result)
-	if d.err != nil {
-		return d.err
-	}
-	*v = out
-	return nil
-}
-
-type OrynToolCancelResult struct {
-	Cancelled bool `json:"cancelled"`
-}
-
-func (v *OrynToolCancelResult) UnmarshalJSON(data []byte) error {
-	return decodeWith(data, "OrynToolCancelResult", v.decodeFrom)
-}
-
-func (v *OrynToolCancelResult) decodeFrom(raw map[string]json.RawMessage) error {
-	var out OrynToolCancelResult
-	d := fieldDecoder{raw: raw, owner: "OrynToolCancelResult"}
-	d.required("cancelled", &out.Cancelled)
-	if d.err != nil {
-		return d.err
-	}
-	*v = out
-	return nil
-}
-
-type OrynRegisterSecretResult struct {
-	ID string `json:"id"`
-	N  *int64 `json:"n,omitempty"`
-}
-
-func (v *OrynRegisterSecretResult) UnmarshalJSON(data []byte) error {
-	return decodeWith(data, "OrynRegisterSecretResult", v.decodeFrom)
-}
-
-func (v *OrynRegisterSecretResult) decodeFrom(raw map[string]json.RawMessage) error {
-	var out OrynRegisterSecretResult
-	d := fieldDecoder{raw: raw, owner: "OrynRegisterSecretResult"}
-	d.required("id", &out.ID)
-	d.optional("n", &out.N)
-	if d.err != nil {
-		return d.err
-	}
-	*v = out
-	return nil
-}
-
-type OrynUnregisterSecretResult struct {
-	Removed bool `json:"removed"`
-}
-
-func (v *OrynUnregisterSecretResult) UnmarshalJSON(data []byte) error {
-	return decodeWith(data, "OrynUnregisterSecretResult", v.decodeFrom)
-}
-
-func (v *OrynUnregisterSecretResult) decodeFrom(raw map[string]json.RawMessage) error {
-	var out OrynUnregisterSecretResult
-	d := fieldDecoder{raw: raw, owner: "OrynUnregisterSecretResult"}
-	d.required("removed", &out.Removed)
-	if d.err != nil {
-		return d.err
-	}
-	*v = out
-	return nil
-}
-
 type InspectJobOutputResult struct {
 	Streams   []JobOutputStream `json:"streams"`
 	Truncated bool              `json:"truncated"`
@@ -9191,102 +9144,6 @@ func (v *DictationStopResult) decodeFrom(raw map[string]json.RawMessage) error {
 	}
 	*v = out
 	return nil
-}
-
-type OrynSelectModelResult struct {
-	Model         ModelInfo                   `json:"model"`
-	Source        OrynSelectModelResultSource `json:"source"`
-	ThinkingLevel *ThinkingLevel              `json:"thinkingLevel,omitempty"`
-	Role          *string                     `json:"role,omitempty"`
-	Alias         *string                     `json:"alias,omitempty"`
-	Baseline      *bool                       `json:"baseline,omitempty"`
-}
-
-func (v *OrynSelectModelResult) UnmarshalJSON(data []byte) error {
-	return decodeWith(data, "OrynSelectModelResult", v.decodeFrom)
-}
-
-func (v *OrynSelectModelResult) decodeFrom(raw map[string]json.RawMessage) error {
-	var out OrynSelectModelResult
-	d := fieldDecoder{raw: raw, owner: "OrynSelectModelResult"}
-	d.required("model", &out.Model)
-	d.required("source", &out.Source)
-	d.optional("thinkingLevel", &out.ThinkingLevel)
-	d.optional("role", &out.Role)
-	d.optional("alias", &out.Alias)
-	d.optional("baseline", &out.Baseline)
-	if d.err != nil {
-		return d.err
-	}
-	*v = out
-	return nil
-}
-
-type OrynSelectModelResultSource string
-
-const (
-	OrynSelectModelResultSourceRole   OrynSelectModelResultSource = "role"
-	OrynSelectModelResultSourceManual OrynSelectModelResultSource = "manual"
-)
-
-func (v *OrynSelectModelResultSource) UnmarshalJSON(data []byte) error {
-	s, err := decodeString(data, "OrynSelectModelResultSource")
-	if err != nil {
-		return err
-	}
-	switch value := OrynSelectModelResultSource(s); value {
-	case OrynSelectModelResultSourceRole, OrynSelectModelResultSourceManual:
-		*v = value
-		return nil
-	}
-	return unknownValue("OrynSelectModelResultSource", s)
-}
-
-type OrynMarkSessionStartResult struct {
-	Recorded bool                              `json:"recorded"`
-	Source   *OrynMarkSessionStartResultSource `json:"source,omitempty"`
-	Role     *string                           `json:"role,omitempty"`
-	Alias    *string                           `json:"alias,omitempty"`
-	Model    *string                           `json:"model,omitempty"`
-}
-
-func (v *OrynMarkSessionStartResult) UnmarshalJSON(data []byte) error {
-	return decodeWith(data, "OrynMarkSessionStartResult", v.decodeFrom)
-}
-
-func (v *OrynMarkSessionStartResult) decodeFrom(raw map[string]json.RawMessage) error {
-	var out OrynMarkSessionStartResult
-	d := fieldDecoder{raw: raw, owner: "OrynMarkSessionStartResult"}
-	d.required("recorded", &out.Recorded)
-	d.optional("source", &out.Source)
-	d.optional("role", &out.Role)
-	d.optional("alias", &out.Alias)
-	d.optional("model", &out.Model)
-	if d.err != nil {
-		return d.err
-	}
-	*v = out
-	return nil
-}
-
-type OrynMarkSessionStartResultSource string
-
-const (
-	OrynMarkSessionStartResultSourceStartup OrynMarkSessionStartResultSource = "startup"
-	OrynMarkSessionStartResultSourceManual  OrynMarkSessionStartResultSource = "manual"
-)
-
-func (v *OrynMarkSessionStartResultSource) UnmarshalJSON(data []byte) error {
-	s, err := decodeString(data, "OrynMarkSessionStartResultSource")
-	if err != nil {
-		return err
-	}
-	switch value := OrynMarkSessionStartResultSource(s); value {
-	case OrynMarkSessionStartResultSourceStartup, OrynMarkSessionStartResultSourceManual:
-		*v = value
-		return nil
-	}
-	return unknownValue("OrynMarkSessionStartResultSource", s)
 }
 
 type GetAvailableModelsResult struct {
@@ -9699,40 +9556,14 @@ func (c Commands) GetWorkspacePresets(ctx context.Context, p GetWorkspacePresets
 
 // GetMentionCandidatesCommand holds the parameters of "get_mention_candidates".
 type GetMentionCandidatesCommand struct {
-	Token string                           `json:"token"`
-	Lock  *GetMentionCandidatesCommandLock `json:"lock,omitempty"`
+	Token string `json:"token"`
 }
 
-// GetMentionCandidates sends "get_mention_candidates": Complete a composer mention in the current session. Oryn: `lock` keeps the results to one category (the palette's scope); a bare `@` defaults to `files`.
+// GetMentionCandidates sends "get_mention_candidates": Complete a composer mention in the current session.
 func (c Commands) GetMentionCandidates(ctx context.Context, p GetMentionCandidatesCommand) (GetMentionCandidatesResult, error) {
 	var out GetMentionCandidatesResult
 	err := c.call(ctx, "get_mention_candidates", p, 0, &out)
 	return out, err
-}
-
-type GetMentionCandidatesCommandLock string
-
-const (
-	GetMentionCandidatesCommandLockFiles   GetMentionCandidatesCommandLock = "files"
-	GetMentionCandidatesCommandLockModels  GetMentionCandidatesCommandLock = "models"
-	GetMentionCandidatesCommandLockChat    GetMentionCandidatesCommandLock = "chat"
-	GetMentionCandidatesCommandLockVcs     GetMentionCandidatesCommandLock = "vcs"
-	GetMentionCandidatesCommandLockMcp     GetMentionCandidatesCommandLock = "mcp"
-	GetMentionCandidatesCommandLockSsh     GetMentionCandidatesCommandLock = "ssh"
-	GetMentionCandidatesCommandLockSecrets GetMentionCandidatesCommandLock = "secrets"
-)
-
-func (v *GetMentionCandidatesCommandLock) UnmarshalJSON(data []byte) error {
-	s, err := decodeString(data, "GetMentionCandidatesCommandLock")
-	if err != nil {
-		return err
-	}
-	switch value := GetMentionCandidatesCommandLock(s); value {
-	case GetMentionCandidatesCommandLockFiles, GetMentionCandidatesCommandLockModels, GetMentionCandidatesCommandLockChat, GetMentionCandidatesCommandLockVcs, GetMentionCandidatesCommandLockMcp, GetMentionCandidatesCommandLockSsh, GetMentionCandidatesCommandLockSecrets:
-		*v = value
-		return nil
-	}
-	return unknownValue("GetMentionCandidatesCommandLock", s)
 }
 
 // ReviewForeignConfigCommand holds the parameters of "review_foreign_config".
@@ -9883,14 +9714,13 @@ func (c Commands) ClearContext(ctx context.Context) (ClearContextResult, error) 
 
 // OpenSessionCommand holds the parameters of "open_session".
 type OpenSessionCommand struct {
-	SessionDir    *string        `json:"sessionDir,omitempty"`
-	SessionID     *string        `json:"sessionId,omitempty"`
-	Provider      *string        `json:"provider,omitempty"`
-	ModelID       *string        `json:"modelId,omitempty"`
-	ThinkingLevel *ThinkingLevel `json:"thinkingLevel,omitempty"`
+	SessionDir *string `json:"sessionDir,omitempty"`
+	SessionID  *string `json:"sessionId,omitempty"`
+	Provider   *string `json:"provider,omitempty"`
+	ModelID    *string `json:"modelId,omitempty"`
 }
 
-// OpenSession sends "open_session": Open a session, or start it when none exists: with `sessionDir` alone, the newest non-empty session in that directory; with `sessionId` (a lowercase UUID), the session carrying it, looked up as `switch_session` does (only in `sessionDir` when given), else a fresh session under that id. Give provider and modelId together to override the saved model; otherwise an unavailable saved model fails the request. Oryn: thinkingLevel sets the session thinking level; when the opened session is in plan mode on the plan model, the given model and thinkingLevel become the pre-plan baseline restored on exit instead.
+// OpenSession sends "open_session": Open a session, or start it when none exists: with `sessionDir` alone, the newest non-empty session in that directory; with `sessionId` (a lowercase UUID), the session carrying it, looked up as `switch_session` does (only in `sessionDir` when given), else a fresh session under that id. Give provider and modelId together to override the saved model; otherwise an unavailable saved model fails the request.
 func (c Commands) OpenSession(ctx context.Context, p OpenSessionCommand) (OpenSessionResult, error) {
 	var out OpenSessionResult
 	err := c.call(ctx, "open_session", p, 0, &out)
@@ -9914,18 +9744,6 @@ type SetFastModeCommand struct {
 func (c Commands) SetFastMode(ctx context.Context, p SetFastModeCommand) (FastModeResult, error) {
 	var out FastModeResult
 	err := c.call(ctx, "set_fast_mode", p, 0, &out)
-	return out, err
-}
-
-// SetUltrafastModeCommand holds the parameters of "set_ultrafast_mode".
-type SetUltrafastModeCommand struct {
-	Enabled bool `json:"enabled"`
-}
-
-// SetUltrafastMode sends "set_ultrafast_mode": Turn `/fast ultra` (the OpenAI `ultrafast` service tier) on or off for the active model.
-func (c Commands) SetUltrafastMode(ctx context.Context, p SetUltrafastModeCommand) (FastModeResult, error) {
-	var out FastModeResult
-	err := c.call(ctx, "set_ultrafast_mode", p, 0, &out)
 	return out, err
 }
 
@@ -10088,82 +9906,6 @@ func (c Commands) CancelSubagent(ctx context.Context, p CancelSubagentCommand) (
 	return out.Cancelled, err
 }
 
-// OrynCancelJobCommand holds the parameters of "oryn_cancel_job".
-type OrynCancelJobCommand struct {
-	JobID string `json:"jobId"`
-}
-
-// OrynCancelJob sends "oryn_cancel_job": Oryn: cancel one running background job this session owns (`/jobs kill <id>`); false when there is none by that id.
-func (c Commands) OrynCancelJob(ctx context.Context, p OrynCancelJobCommand) (bool, error) {
-	var out OrynCancelJobResult
-	err := c.call(ctx, "oryn_cancel_job", p, 0, &out)
-	return out.Cancelled, err
-}
-
-// OrynToolDefsCommand holds the parameters of "oryn_tool_defs".
-type OrynToolDefsCommand struct {
-	Names []string `json:"names,omitempty"`
-}
-
-// OrynToolDefs sends "oryn_tool_defs": Oryn: definitions of the named session tools (default: the enabled ones); unknown and denied names are skipped.
-func (c Commands) OrynToolDefs(ctx context.Context, p OrynToolDefsCommand) ([]ToolDescriptor, error) {
-	var out OrynToolDefsResult
-	err := c.call(ctx, "oryn_tool_defs", p, 0, &out)
-	return out.Tools, err
-}
-
-// OrynToolCallCommand holds the parameters of "oryn_tool_call".
-type OrynToolCallCommand struct {
-	CallID    string                     `json:"callId"`
-	ToolName  string                     `json:"toolName"`
-	Arguments map[string]json.RawMessage `json:"arguments,omitempty"`
-}
-
-// OrynToolCall sends "oryn_tool_call": Oryn: run one session tool directly, without the model; partial output streams as `oryn_tool_update` frames. A tool that throws yields `isError: true`.
-func (c Commands) OrynToolCall(ctx context.Context, p OrynToolCallCommand) (HostToolResultPayload, error) {
-	var out OrynToolCallResult
-	err := c.call(ctx, "oryn_tool_call", p, 1800*time.Second, &out)
-	return out.Result, err
-}
-
-// OrynToolCancelCommand holds the parameters of "oryn_tool_cancel".
-type OrynToolCancelCommand struct {
-	CallID string `json:"callId"`
-}
-
-// OrynToolCancel sends "oryn_tool_cancel": Oryn: abort a running `oryn_tool_call`; false when no call with that id is running.
-func (c Commands) OrynToolCancel(ctx context.Context, p OrynToolCancelCommand) (bool, error) {
-	var out OrynToolCancelResult
-	err := c.call(ctx, "oryn_tool_cancel", p, 0, &out)
-	return out.Cancelled, err
-}
-
-// OrynRegisterSecretCommand holds the parameters of "oryn_register_secret".
-type OrynRegisterSecretCommand struct {
-	SecretID  string `json:"secretId"`
-	Value     string `json:"value"`
-	Ephemeral *bool  `json:"ephemeral,omitempty"`
-}
-
-// OrynRegisterSecret sends "oryn_register_secret": Oryn: authorize a secret value for this session so `@s:<secretId>` in later messages resolves to it; idempotent. `n` numbers ephemeral secrets.
-func (c Commands) OrynRegisterSecret(ctx context.Context, p OrynRegisterSecretCommand) (OrynRegisterSecretResult, error) {
-	var out OrynRegisterSecretResult
-	err := c.call(ctx, "oryn_register_secret", p, 0, &out)
-	return out, err
-}
-
-// OrynUnregisterSecretCommand holds the parameters of "oryn_unregister_secret".
-type OrynUnregisterSecretCommand struct {
-	SecretID string `json:"secretId"`
-}
-
-// OrynUnregisterSecret sends "oryn_unregister_secret": Oryn: revoke a secret registered with `oryn_register_secret` from this session; false when the id was not registered.
-func (c Commands) OrynUnregisterSecret(ctx context.Context, p OrynUnregisterSecretCommand) (bool, error) {
-	var out OrynUnregisterSecretResult
-	err := c.call(ctx, "oryn_unregister_secret", p, 0, &out)
-	return out.Removed, err
-}
-
 // InspectJobOutputCommand holds the parameters of "inspect_job_output".
 type InspectJobOutputCommand struct {
 	JobID    string  `json:"jobId"`
@@ -10304,34 +10046,6 @@ func (c Commands) SetModel(ctx context.Context, p SetModelCommand) (ModelInfo, e
 func (c Commands) CycleModel(ctx context.Context) (*ModelCycleResult, error) {
 	var out *ModelCycleResult
 	err := c.call(ctx, "cycle_model", nil, 0, &out)
-	return out, err
-}
-
-// OrynSelectModelCommand holds the parameters of "oryn_select_model".
-type OrynSelectModelCommand struct {
-	Role          *string        `json:"role,omitempty"`
-	Provider      *string        `json:"provider,omitempty"`
-	ModelID       *string        `json:"modelId,omitempty"`
-	Startup       *bool          `json:"startup,omitempty"`
-	ThinkingLevel *ThinkingLevel `json:"thinkingLevel,omitempty"`
-}
-
-// OrynSelectModel sends "oryn_select_model": Oryn: select the session model by role or by provider/id and record the selection source in the transcript. thinkingLevel is applied after the selection. startup marks the role a new Oryn thread starts with: when the session is already in plan mode, the role becomes the pre-plan baseline (baseline: true) instead of replacing the plan model.
-func (c Commands) OrynSelectModel(ctx context.Context, p OrynSelectModelCommand) (OrynSelectModelResult, error) {
-	var out OrynSelectModelResult
-	err := c.call(ctx, "oryn_select_model", p, 0, &out)
-	return out, err
-}
-
-// OrynMarkSessionStartCommand holds the parameters of "oryn_mark_session_start".
-type OrynMarkSessionStartCommand struct {
-	ExplicitModel *bool `json:"explicitModel,omitempty"`
-}
-
-// OrynMarkSessionStart sends "oryn_mark_session_start": Oryn: record how a fresh session's model was chosen; a no-op once the session has messages or a recorded source.
-func (c Commands) OrynMarkSessionStart(ctx context.Context, p OrynMarkSessionStartCommand) (OrynMarkSessionStartResult, error) {
-	var out OrynMarkSessionStartResult
-	err := c.call(ctx, "oryn_mark_session_start", p, 0, &out)
 	return out, err
 }
 
@@ -10811,7 +10525,7 @@ func (c Commands) PredictWordFeedback(ctx context.Context, p PredictWordFeedback
 type BtwCommand struct {
 	Question string  `json:"question"`
 	RecordID *string `json:"recordId,omitempty"`
-	// Ask for a steering prompt for the main session in an `<inject>` block (the TUI's `btw.inject`); applies to this turn. Omitted: the `btw.inject` setting decides.
+	// Ask for a steering prompt for the main session in an `<inject>` block (the TUI's `btw.inject`); applies to this turn.
 	Inject *bool `json:"inject,omitempty"`
 }
 

@@ -16,7 +16,7 @@ import { TodoTool } from "@oh-my-pi/pi-coding-agent/tools";
 import { logger, setInteractiveHost, TempDir } from "@oh-my-pi/pi-utils";
 
 const model = getBundledModel("anthropic", "claude-sonnet-4-5")!;
-const sharedDir = TempDir.createSync("@pi-agent-session-eager-todo-shared-");
+const sharedDir = TempDir.createSync("pi-agent-session-eager-todo-shared-");
 const authStorage = await AuthStorage.create(path.join(sharedDir.path(), "auth.db"));
 authStorage.keys.setRuntime("anthropic", "test-key");
 const modelRegistry = new ModelRegistry(authStorage, path.join(sharedDir.path(), "models.yml"));
@@ -250,6 +250,29 @@ describe("AgentSession eager todo enforcement", () => {
 
 		expect(titleModel).not.toHaveBeenCalled();
 		expect(session.sessionManager.getSessionName()).toBe("Old title");
+	});
+
+	it("names an untitled session on todo init when the host shows its title", async () => {
+		// RPC and ACP clients display the session title without auto-titling from prompts.
+		await createSession({ "title.refreshOnReplan": true }, { showsTitle: true });
+		mockTitles("Replanned title");
+		const titleApplied = waitForSessionName("Replanned title");
+
+		await replan();
+
+		await titleApplied;
+		expect(session.sessionManager.getSessionName()).toBe("Replanned title");
+	});
+
+	it("does not name an untitled session on todo init when no host shows its title", async () => {
+		// Print, eval and SDK main sessions: nothing displays their title.
+		await createSession({ "title.refreshOnReplan": true });
+		const titleModel = mockTitles("Replanned title");
+
+		await replan();
+
+		expect(titleModel).not.toHaveBeenCalled();
+		expect(session.sessionManager.getSessionName()).toBeUndefined();
 	});
 
 	describe("title.refreshAfterPrompts", () => {

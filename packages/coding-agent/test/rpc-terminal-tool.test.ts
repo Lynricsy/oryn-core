@@ -204,16 +204,19 @@ describe.skipIf(ptyUnavailable)("terminal sessions", () => {
 		expect(outputLines(waited)).toEqual(["done"]);
 	}, 30_000);
 
-	it("hands a password prompt to the user: the agent cannot answer it and never sees what they type", async () => {
+	it("wakes immediately on password prompts and lets send or the user answer while masking approval details", async () => {
 		const { host, tool, frames } = sessionSetup("/bin/sh");
 		const id = (await tool.execute("call-1", { action: "open", wait: 15 })).details!.terminal!.terminalId;
+		const startedAt = Date.now();
 		const asked = await tool.execute("call-2", {
 			action: "exec",
 			id,
 			command: `printf 'Password: '; stty -echo; read secret; stty echo; echo; echo "length \${#secret}"`,
-			wait: 1,
+			wait: 15,
 		});
-		expect(text(asked)).toContain("waiting for the user");
+		// Must wake promptly on `input` rather than stalling the full 15s wait.
+		expect(Date.now() - startedAt).toBeLessThan(5_000);
+		expect(text(asked)).toContain("waiting for input");
 		expect(host.get(id)?.state).toBe("input");
 		// The host is asked to show the terminal to the user.
 		expect(frames).toContainEqual(
@@ -223,29 +226,153 @@ describe.skipIf(ptyUnavailable)("terminal sessions", () => {
 				terminal: expect.objectContaining({ state: "input" }),
 			}),
 		);
-		await expect(tool.execute("call-3", { action: "send", id, text: "guess", key: "enter" })).rejects.toThrow(
-			/theirs to type/,
+		// Approval details mask the secret text instead of showing plaintext.
+		expect(tool.formatApprovalDetails({ action: "send", id, text: "hunter22", key: "enter" })).toContain(
+			"Keys: •••••• + enter",
 		);
 
-		host.input(id, "hunter22\r");
-		const answered = await tool.execute("call-4", { action: "wait", id, wait: 10 });
+		const sent = await tool.execute("call-3", { action: "send", id, text: "hunter22", key: "enter" });
+		expect(host.get(id)?.state).toBe("idle");
+		expect(sent.details?.secretInput).toBe(true);
+		expect(text(sent)).toContain("length 8");
+		expect(text(sent)).not.toContain("hunter22");
+
+		// Human fallback via host.input + wait still works when no password was provided to the agent.
+		const asked2 = await tool.execute("call-4", {
+			action: "exec",
+			id,
+			command: `printf 'Password: '; stty -echo; read secret; stty echo; echo; echo "length \${#secret}"`,
+			wait: 15,
+		});
+		expect(host.get(id)?.state).toBe("input");
+		expect(text(asked2)).toContain("waiting for input");
+		host.input(id, "manual99\r");
+		const answered = await tool.execute("call-5", { action: "wait", id, wait: 10 });
 		expect(outputLines(answered)).toContain("length 8");
-		expect(text(answered)).not.toContain("hunter22");
+		expect(text(answered)).not.toContain("manual99");
 		expect(text(answered)).toContain("The user typed");
 	}, 30_000);
 
-	it("types nothing into an SSH login until it goes through, so its password prompt stays the user's", async () => {
+	it("auto-answers exec password prompts when password is supplied", async () => {
+		const { host, tool } = sessionSetup("/bin/sh");
+		const id = (await tool.execute("call-1", { action: "open", wait: 15 })).details!.terminal!.terminalId;
+		expect(tool.formatApprovalDetails({ action: "exec", id, command: "sudo id", password: "secret" })).toContain(
+			"Password: ••••••",
+		);
+		const res = await tool.execute("call-2", {
+			action: "exec",
+			id,
+			command: `printf '[sudo] password for me: '; stty -echo; read pw; stty echo; echo; if [ "$pw" = "topsecret" ]; then echo "sudo-ok"; else exit 1; fi`,
+			password: "topsecret",
+			wait: 15,
+		});
+		expect(host.get(id)?.state).toBe("idle");
+		expect(res.details?.exitCode).toBe(0);
+		expect(res.details?.secretInput).toBe(true);
+		expect(outputLines(res)).toContain("sudo-ok");
+		expect(text(res)).not.toContain("topsecret");
+	}, 30_000);
+
+	it("automates SSH host-key and password login in one open call when password is supplied", async () => {
+		const login =
+			"printf 'Are you sure you want to continue connecting (yes/no/[fingerprint])? '; read hk; " +
+			'if [ "$hk" != "yes" ]; then exit 1; fi; ' +
+			"printf 'me@web-1 password: '; stty -echo; read pw; stty echo; echo; " +
+			'if [ "$pw" != "correct-pw" ]; then exit 1; fi; ';
+		const { host, tool } = sessionSetup("/bin/sh", login);
+		const open = await tool.execute("call-1", {
+			action: "open",
+			host: "web-1",
+			password: "correct-pw",
+			wait: 15,
+		});
+		const id = open.details!.terminal!.terminalId;
+		expect(host.get(id)).toMatchObject({ host: "web-1", state: "idle" });
+		expect(open.details?.secretInput).toBe(true);
+		expect(text(open)).toContain("Opened ");
+		expect(text(open)).not.toContain("correct-pw");
+		const remote = await tool.execute("call-2", { action: "exec", id, command: "echo remote-ok" });
+		expect(outputLines(remote)).toEqual(["remote-ok"]);
+	}, 30_000);
+
+	it("stops after a single wrong SSH password attempt instead of looping", async () => {
+		const login =
+			"printf 'me@web-1 password: '; stty -echo; read pw1; stty echo; echo; " +
+			"printf 'Permission denied, please try again.\\nme@web-1 password: '; stty -echo; read pw2; stty echo; echo; ";
+		const { host, tool } = sessionSetup("/bin/sh", login);
+		const startedAt = Date.now();
+		const open = await tool.execute("call-1", {
+			action: "open",
+			host: "web-1",
+			password: "wrong-pw",
+			wait: 15,
+		});
+		const id = open.details!.terminal!.terminalId;
+		expect(Date.now() - startedAt).toBeLessThan(5_000);
+		expect(host.get(id)?.state).toBe("input");
+		expect(text(open)).toContain("rejected the supplied password");
+		expect(text(open)).toContain("Permission denied");
+		expect(text(open)).not.toContain("wrong-pw");
+	}, 30_000);
+
+	it("rejects newlines/control chars in password and never auto-confirms non-SSH (yes/no)? prompts", async () => {
+		const { host, tool } = sessionSetup("/bin/sh");
+		const id = (await tool.execute("call-1", { action: "open", wait: 15 })).details!.terminal!.terminalId;
+		await expect(tool.execute("call-2", { action: "open", host: "web-1", password: "pw\nid" })).rejects.toThrow(
+			/without control characters or newlines/,
+		);
+		await expect(
+			tool.execute("call-3", { action: "exec", id, command: "echo hi", password: "pw\rrm -rf /" }),
+		).rejects.toThrow(/without control characters or newlines/);
+
+		// Non-SSH destructive confirmation ending in (yes/no)? must NOT be auto-answered "yes".
+		const asked = await tool.execute("call-4", {
+			action: "exec",
+			id,
+			command: "printf 'Delete all production data (yes/no)? '; read ans; echo \"got:$ans\"",
+			wait: 0.6,
+		});
+		expect(host.get(id)?.state).toBe("busy");
+		expect(text(asked)).not.toContain("got:yes");
+		await tool.execute("call-5", { action: "send", id, text: "no", key: "enter" });
+		const finished = await tool.execute("call-6", { action: "wait", id, wait: 5 });
+		expect(outputLines(finished)).toContain("got:no");
+	}, 30_000);
+
+	it("does not misreport password rejection on chained auth prompts (passphrase -> server password)", async () => {
+		const login =
+			"printf 'Enter passphrase for key /id_ed25519: '; stty -echo; read pp; stty echo; echo; " +
+			"printf 'me@web-1 password: '; stty -echo; read pw; stty echo; echo; ";
+		const { host, tool } = sessionSetup("/bin/sh", login);
+		const open = await tool.execute("call-1", {
+			action: "open",
+			host: "web-1",
+			password: "key-passphrase",
+			wait: 15,
+		});
+		const id = open.details!.terminal!.terminalId;
+		expect(host.get(id)?.state).toBe("input");
+		expect(text(open)).toContain("waiting for input");
+		expect(text(open)).not.toContain("rejected the supplied password");
+		const sent = await tool.execute("call-2", { action: "send", id, text: "server-pw", key: "enter", wait: 15 });
+		expect(host.get(id)?.state).toBe("idle");
+		expect(text(sent)).toContain("ready (idle)");
+	}, 30_000);
+
+	it("wakes immediately on SSH password prompt without password and completes login via send", async () => {
 		const login = "printf 'me@web-1 password: '; stty -echo; read pw; stty echo; echo; ";
 		const { host, tool } = sessionSetup("/bin/sh", login);
-		const open = await tool.execute("call-1", { action: "open", host: "web-1", wait: 1 });
+		const startedAt = Date.now();
+		const open = await tool.execute("call-1", { action: "open", host: "web-1", wait: 15 });
 		const id = open.details!.terminal!.terminalId;
-		expect(text(open)).toContain("waiting for the user");
+		expect(Date.now() - startedAt).toBeLessThan(5_000);
+		expect(text(open)).toContain("waiting for input");
 		expect(host.get(id)).toMatchObject({ host: "web-1", state: "input" });
 
-		host.input(id, "pw\r");
-		const ready = await tool.execute("call-2", { action: "wait", id, wait: 15 });
+		const sent = await tool.execute("call-2", { action: "send", id, text: "pw", key: "enter", wait: 15 });
 		expect(host.get(id)?.state).toBe("idle");
-		expect(text(ready)).toContain("ready");
+		expect(sent.details?.secretInput).toBe(true);
+		expect(text(sent)).toContain("ready (idle)");
 		const remote = await tool.execute("call-3", { action: "exec", id, command: "echo remote-ok" });
 		expect(outputLines(remote)).toEqual(["remote-ok"]);
 	}, 30_000);

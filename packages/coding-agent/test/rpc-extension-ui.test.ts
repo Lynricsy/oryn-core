@@ -1,4 +1,5 @@
 import { describe, expect, it, vi } from "bun:test";
+import * as fs from "node:fs/promises";
 import * as path from "node:path";
 import type {
 	ExtensionAskDialogQuestion,
@@ -312,7 +313,7 @@ describe("RPC extension UI over a live process", () => {
 	}, 30_000);
 
 	it("keeps extension dialogs headless while tool selections round-trip", async () => {
-		await using temp = await TempDir.create("@rpc-headless-tool-ui-");
+		await using temp = await TempDir.create("rpc-headless-tool-ui-");
 		const child = await spawnRuntime(
 			temp,
 			`pi => {
@@ -427,7 +428,7 @@ describe("RPC extension UI over a live process", () => {
 	}, 30_000);
 
 	it("answers a dialog session_start awaits, running commands sent meanwhile only after startup, in order", async () => {
-		await using temp = await TempDir.create("@rpc-startup-dialog-");
+		await using temp = await TempDir.create("rpc-startup-dialog-");
 		const child = await startupDialogRuntime(temp);
 		const stderr = new Response(child.stderr).text();
 		const seen: string[] = [];
@@ -470,7 +471,7 @@ describe("RPC extension UI over a live process", () => {
 	}, 30_000);
 
 	it("rejects a dialog session_start awaits when stdin closes, so the process still exits", async () => {
-		await using temp = await TempDir.create("@rpc-startup-dialog-eof-");
+		await using temp = await TempDir.create("rpc-startup-dialog-eof-");
 		const child = await startupDialogRuntime(temp);
 		const stderr = new Response(child.stderr).text();
 		for await (const frame of readJsonl<unknown>(child.stdout)) {
@@ -484,7 +485,7 @@ describe("RPC extension UI over a live process", () => {
 	}, 30_000);
 
 	it("rejects secret login input, completes ordinary OAuth input, and logs the stored account out", async () => {
-		await using temp = await TempDir.create("@rpc-login-");
+		await using temp = await TempDir.create("rpc-login-");
 		const extensionPath = temp.join("login.mjs");
 		await Bun.write(
 			extensionPath,
@@ -808,15 +809,7 @@ export default function() {
 
 	it("routes a provider's login-warning acceptance to the host before any auth URL (#19523)", async () => {
 		await using temp = await TempDir.create("@rpc-login-warning-");
-		const child = spawnChild(temp, [
-			CLI,
-			"--mode",
-			"rpc",
-			"--provider",
-			"anthropic",
-			"--model",
-			"claude-sonnet-4-5",
-		]);
+		const child = spawnChild(temp, [CLI, "--mode", "rpc", "--provider", "anthropic", "--model", "claude-sonnet-4-5"]);
 		const inputTitles: string[] = [];
 		const rpc = rpcClient(child, frame => {
 			if (frame.method !== "input") return undefined;
@@ -840,8 +833,55 @@ export default function() {
 		});
 	}, 30_000);
 
+	it.skipIf(process.platform === "win32")(
+		"reports why Antigravity CLI cannot log in over RPC",
+		async () => {
+			await using temp = await TempDir.create("rpc-agy-login-");
+			const agy = temp.join("agy");
+			const clientId = "1071006060591-tmhssin2h21lcre235vtolojh4g403ep.apps.googleusercontent.com";
+			const url = `https://accounts.google.com/o/oauth2/auth?client_id=${clientId}`;
+			await Bun.write(agy, `#!/bin/sh\nprintf '%s\\n' '${url}'\nread -r code\n`);
+			await fs.chmod(agy, 0o700);
+			const envFile = temp.join("agy.env");
+			await Bun.write(envFile, `PI_AGY_PATH=${agy}\n`);
+			const child = spawnChild(temp, [
+				`--env-file=${envFile}`,
+				CLI,
+				"--mode",
+				"rpc",
+				"--provider",
+				"anthropic",
+				"--model",
+				"claude-sonnet-4-5",
+				"--no-session",
+				"--no-tools",
+				"--no-extensions",
+				"--no-skills",
+				"--no-rules",
+			]);
+			const uiMethods: string[] = [];
+			const rpc = rpcClient(child, frame => {
+				if (frame.method !== "input" && frame.method !== "open_url") return undefined;
+				uiMethods.push(frame.method);
+				if (frame.method === "input") return uiMethods.length === 1 ? { value: "yes" } : { cancelled: true };
+				return undefined;
+			});
+			try {
+				expect(await rpc.request({ type: "login", providerId: "antigravity-cli", id: "login" })).toMatchObject({
+					command: "login",
+					success: false,
+					error: expect.stringMatching(/requires secret input.*Use the terminal UI to log in/),
+				});
+				expect(uiMethods).toEqual(["input", "open_url"]);
+			} finally {
+				await rpc.close();
+			}
+		},
+		30_000,
+	);
+
 	it("submits the ask tool's whole form without opt-in, independently of extension ask dialogs", async () => {
-		await using temp = await TempDir.create("@rpc-ask-dialog-");
+		await using temp = await TempDir.create("rpc-ask-dialog-");
 		const extensionPath = temp.join("scripted-ask.ts");
 		// Scripted model: a user message ending in ask arguments as JSON becomes an ask call; a tool result ends the turn.
 		await Bun.write(
@@ -1310,9 +1350,16 @@ describe("RPC form dialog", () => {
 		expect(JSON.stringify((await result)?.data)).toBe(json);
 	});
 
-	it("fails a form too large for one frame without sending a truncated copy", async () => {
+	it.each([
+		["already too large raw", `<img src="data:image/png;base64,${"A".repeat(FRAME_LIMIT)}">`],
+		// 750 KB raw, 1.5 MB once every U+2028 is written as `\u2028`.
+		["too large only once its line separators are escaped", `<p>${"\u2028".repeat(250_000)}</p>`],
+	])("fails a form %s without sending a truncated copy", async (_case, body) => {
 		const dialog = dialogHarness();
-		const html = `<form><img src="data:image/png;base64,${"A".repeat(FRAME_LIMIT)}"><input type="text" name="owner" required></form>`;
+		dialog.output.mockImplementation(() => {
+			throw new Error("form frame sent");
+		});
+		const html = `<form>${body}<input type="text" name="owner" required></form>`;
 		await expect(requestRpcFormDialog(dialog.pendingRequests, dialog.output, FRAME_LIMIT, html)).rejects.toThrow(
 			"too large",
 		);

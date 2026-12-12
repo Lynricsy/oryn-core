@@ -36,6 +36,11 @@ export class SecretWireNumbers {
 		}
 		return number;
 	}
+
+	/** Value-free entries of `[capabilityToken, wireNumber]` assigned in this session. */
+	entries(): IterableIterator<[string, number]> {
+		return this.#byCapability.entries();
+	}
 }
 
 interface ProjectedSecret {

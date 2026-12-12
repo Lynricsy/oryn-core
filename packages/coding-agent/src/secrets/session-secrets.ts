@@ -1,5 +1,6 @@
 import type { RichTextAtom } from "@oh-my-pi/pi-wire";
 import { logger } from "@oh-my-pi/pi-utils";
+import type { WireSecretDescriptor } from "../atoms/session-refs";
 import { collectSecretIdsFromRichText } from "../atoms/transform";
 import { readSkillPromptDetails, SKILL_PROMPT_MESSAGE_TYPE } from "../session/messages";
 import type { Settings } from "../config/settings";
@@ -9,9 +10,11 @@ import { SECRET_ID_RE } from "./id";
 import { type NamedSecretEntry, SecretObfuscator } from "./obfuscator";
 import { cfgSecretsEnabled, isSecretsPasteEnabled, isSecretsScannerEnabled } from "./settings";
 import { UserSecretStore } from "./store";
+import { SecretWireNumbers } from "./wire-aliases";
 
 /** A session's authorized values, independent of all other sessions using the same store. */
 export class SessionSecrets {
+	readonly wireNumbers = new SecretWireNumbers();
 	#obfuscator: SecretObfuscator | undefined;
 	#store: Promise<UserSecretStore> | undefined;
 	#closed = false;
@@ -33,6 +36,23 @@ export class SessionSecrets {
 		return this.#obfuscator;
 	}
 
+	/** Value-free `$$SECn$$` metadata matching the wire numbers assigned in this session. */
+	describeWireReferences(): WireSecretDescriptor[] {
+		const obfuscator = this.#obfuscator;
+		if (!obfuscator) return [];
+		const refs: WireSecretDescriptor[] = [];
+		for (const [capability, n] of this.wireNumbers.entries()) {
+			const info = obfuscator.describePlaceholder(capability);
+			if (!info) continue;
+			refs.push({
+				...(info.id ? { id: info.id } : {}),
+				ephemeral: info.ephemeral === true,
+				n,
+			});
+		}
+		return refs;
+	}
+
 	/** Open the local vault on demand, sharing its connection across this session's UI and prompt paths. */
 	get store(): Promise<UserSecretStore> {
 		if (this.#closed) throw new Error("This session is closed");
@@ -47,7 +67,15 @@ export class SessionSecrets {
 		await this.#serialize(async () => {
 			const named = new Map(inherited.map(entry => [entry.id, entry]));
 			if (!this.enabled) {
-				this.restore(undefined);
+				// As `reconfigure` does when switched off: placeholders already handed out keep resolving,
+				// nothing new is obfuscated, and no references are read from the branch.
+				if (named.size === 0) {
+					this.restore(undefined);
+					return;
+				}
+				const obfuscator = await this.#build([...named.values()]);
+				obfuscator?.setObfuscating(false);
+				this.restore(obfuscator);
 				return;
 			}
 			const ids = new Set<string>();

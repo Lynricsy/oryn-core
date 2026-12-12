@@ -14,9 +14,10 @@
  * command early. Terminals ignore unknown OSC sequences, so markers never
  * show.
  *
- * The agent never answers a password, passphrase, or new-host question: when
- * a running command (or the SSH login) stops at one, the session waits for the
- * user to type it in the terminal.
+ * When a running command (or the SSH login) stops at a password, passphrase,
+ * or host-key prompt, the session enters `input` state immediately so either
+ * the agent (when the user supplied credentials in the conversation) or the
+ * user in the terminal panel can answer it without stalling.
  */
 import { renderTerminalLines, type RpcTerminalHost, type SessionTerminalCallbacks } from "./rpc-terminal";
 import type { RpcTerminalInfo } from "./rpc-types";
@@ -39,11 +40,18 @@ const PROMPT_SETTLE_MS = 50;
 
 /** A last line asking for a secret: `Password:`, `[sudo] password for me:`, `Enter passphrase for key …:`. */
 const SECRET_PROMPT =
-	/(?:password|passphrase|passcode|pass code|verification code|one-time code|\botp\b|\bpin\b|密码|口令)[^\n]{0,120}[:：]\s*$/i;
-/** OpenSSH's first-connection question; trusting a host key is the user's call. */
-const HOST_KEY_PROMPT = /\(yes\/no(?:\/\[fingerprint\])?\)\?\s*$/i;
+	/(?:password|passphrase|passcode|pass code|verification code|authenticator code|security code|one-time code|\botp\b|\b2fa\b|\bmfa\b|\bpin\b|密码|口令|验证码)[^\n]{0,120}[:：]\s*$/i;
+/** OpenSSH's first-connection question; anchored so ordinary CLI `(yes/no)?` prompts are never misclassified. */
+const HOST_KEY_PROMPT = /\bcontinue connecting\s*\(yes\/no(?:\/\[fingerprint\])?\)\?\s*$/i;
 
 export type ShellSessionState = NonNullable<RpcTerminalInfo["state"]>;
+export type ShellInputPromptKind = "secret" | "host_key";
+
+export function classifyPromptLine(line: string): ShellInputPromptKind | undefined {
+	if (SECRET_PROMPT.test(line)) return "secret";
+	if (HOST_KEY_PROMPT.test(line)) return "host_key";
+	return undefined;
+}
 
 /** A command's result so far. */
 export interface ShellCommandResult {
@@ -131,9 +139,9 @@ function partialPrefixLength(text: string, prefix: string): number {
 	return 0;
 }
 
-/** The last line of raw output as shown, for prompt checks. */
+/** The last line of raw output as shown, for prompt checks (stripping ANSI and BEL). */
 function lastLine(raw: string): string {
-	const text = Bun.stripANSI(raw);
+	const text = Bun.stripANSI(raw).replaceAll("\x07", "");
 	const line = text.slice(text.lastIndexOf("\n") + 1);
 	return line.slice(line.lastIndexOf("\r", line.length - 2) + 1);
 }
@@ -155,8 +163,10 @@ export class ShellSession implements SessionTerminalCallbacks {
 	#lastOutputAt = Date.now();
 	#idleSince = 0;
 	#promptTimer: NodeJS.Timeout | undefined;
-	/** The question the session waits on the user for, while `input`. */
+	/** The question the session is currently prompting for, while `input`. */
 	#question: string | undefined;
+	/** Whether the current `input` prompt asks for a secret or a host-key confirmation. */
+	#questionKind: ShellInputPromptKind | undefined;
 	#running: RunningCommand | undefined;
 	#lastCommand: RunningCommand | undefined;
 	#waiters = new Set<() => void>();
@@ -184,9 +194,29 @@ export class ShellSession implements SessionTerminalCallbacks {
 			: undefined;
 	}
 
-	/** The question the user is to answer, while the session is `input`. */
+	/** The question the session is prompting for, while `input`. */
 	get question(): string | undefined {
 		return this.#question;
+	}
+
+	/** What kind of prompt the session is stopped at, while `input`. */
+	get questionKind(): ShellInputPromptKind | undefined {
+		return this.#questionKind;
+	}
+
+	/** Whether an SSH session is still in the pre-shell login handshake. */
+	get awaitingLogin(): boolean {
+		return this.#awaitingLogin;
+	}
+
+	/**
+	 * Synchronously classify whether the terminal is currently stopped at a secret
+	 * or host-key prompt, even during the 150ms quiet window before `#checkPrompt` fires.
+	 */
+	pendingPromptKind(): ShellInputPromptKind | undefined {
+		if (this.#questionKind) return this.#questionKind;
+		if (this.#state === "idle" || this.#exited || (!this.#awaitingLogin && !this.#running)) return undefined;
+		return classifyPromptLine(lastLine(this.#recent).trim());
 	}
 
 	/** Bind the terminal the host opened; a local shell gets its setup once its banner settles. */
@@ -243,7 +273,31 @@ export class ShellSession implements SessionTerminalCallbacks {
 
 	/** Type raw keystrokes into the program the session runs. */
 	send(data: string): void {
-		if (this.#terminalId) this.host.write(this.#terminalId, data);
+		if (!this.#terminalId) return;
+		if (this.#state !== "idle" && /[\r\n]/.test(data)) {
+			clearTimeout(this.#promptTimer);
+			this.#recent = "";
+		}
+		this.host.write(this.#terminalId, data);
+	}
+
+	/**
+	 * Answer an active `input` prompt (password, passphrase, or host-key question)
+	 * and resume waiting for fresh output. Clears the recent prompt tail so a new
+	 * `input` state only triggers if the remote program prints a subsequent prompt
+	 * (such as a password prompt after host-key acceptance, or a retry prompt on
+	 * authentication failure).
+	 */
+	answerInput(data: string): void {
+		if (!this.#terminalId) return;
+		clearTimeout(this.#promptTimer);
+		this.#question = undefined;
+		this.#questionKind = undefined;
+		this.#recent = "";
+		if (this.#state === "input") {
+			this.#setState(this.#running ? "busy" : "starting");
+		}
+		this.host.write(this.#terminalId, data);
 	}
 
 	/** The running (or else the last) command's result, its output rendered at the terminal's width. */
@@ -324,6 +378,7 @@ export class ShellSession implements SessionTerminalCallbacks {
 				if (!this.#awaitingLogin) return;
 				this.#awaitingLogin = false;
 				this.#question = undefined;
+				this.#questionKind = undefined;
 				if (this.#state === "input") this.#setState("starting");
 				void this.#sendSetup();
 				return;
@@ -349,6 +404,7 @@ export class ShellSession implements SessionTerminalCallbacks {
 				// The prompt is back, so any question the command asked is answered.
 				if (this.#mode && this.#state !== "idle") {
 					this.#question = undefined;
+					this.#questionKind = undefined;
 					clearTimeout(this.#promptTimer);
 					this.#setState("idle");
 				}
@@ -383,16 +439,27 @@ export class ShellSession implements SessionTerminalCallbacks {
 		this.#promptTimer = setTimeout(() => this.#checkPrompt(), PROMPT_CHECK_MS);
 	}
 
-	/** Output went quiet: a last line asking for a secret hands the terminal to the user. */
+	/** Output went quiet: detect a password, passphrase, or host-key prompt on the last line. */
 	#checkPrompt(): void {
 		if (this.#state === "idle" || this.#exited) return;
+		// Only inspect for auth prompts during SSH login or while a command is running —
+		// never during local shell init or post-login shell setup (MOTD/profile output).
+		if (!this.#awaitingLogin && !this.#running) return;
 		const line = lastLine(this.#recent).trim();
-		const asking = SECRET_PROMPT.test(line) || HOST_KEY_PROMPT.test(line);
-		if (asking && this.#state !== "input") {
-			this.#question = line.slice(-160);
-			this.#setState("input", true);
-		} else if (!asking && this.#state === "input") {
+		const kind = classifyPromptLine(line);
+		if (kind !== undefined) {
+			const nextQuestion = line.slice(-160);
+			const changed = this.#state !== "input" || this.#question !== nextQuestion || this.#questionKind !== kind;
+			this.#question = nextQuestion;
+			this.#questionKind = kind;
+			if (this.#state !== "input") {
+				this.#setState("input", true);
+			} else if (changed) {
+				this.#notify();
+			}
+		} else if (this.#state === "input") {
 			this.#question = undefined;
+			this.#questionKind = undefined;
 			this.#setState(this.#running ? "busy" : "starting");
 		}
 	}

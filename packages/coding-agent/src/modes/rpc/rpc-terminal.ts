@@ -111,6 +111,8 @@ interface TerminalEntry {
 	scrollback: string;
 	/** `terminal_close` arrived while the process still ran; drop the entry once it exits. */
 	closeRequested: boolean;
+	/** Whether the agent's `terminal send` tool is allowed to type into this terminal. */
+	writableByAgent: boolean;
 	/** Settles when the process exits (or never started). */
 	exited: PromiseWithResolvers<void>;
 }
@@ -229,7 +231,11 @@ export class RpcTerminalHost {
 	async openSession(request: SessionTerminalRequest, driver: SessionTerminalCallbacks): Promise<RpcTerminalInfo> {
 		if (this.#disposed) throw new Error("Terminal host is shut down");
 		const { cols, rows } = clampSize(undefined, undefined);
-		const entry = this.#create({ kind: "session", title: request.title, cwd: request.cwd, cols, rows });
+		const entry = this.#create(
+			{ kind: "session", title: request.title, cwd: request.cwd, cols, rows },
+			undefined,
+			true,
+		);
 		entry.info.state = "starting";
 		if (request.host) entry.info.host = request.host;
 		entry.driver = driver;
@@ -371,7 +377,11 @@ export class RpcTerminalHost {
 		onStart?: (pid: number) => void,
 	): { entry: TerminalEntry; run: Promise<PtyRunResult> } {
 		const { cols, rows } = clampSize(undefined, undefined);
-		const entry = this.#create({ kind, title: commandTitle(request.command), cwd: request.cwd, cols, rows });
+		const entry = this.#create(
+			{ kind, title: commandTitle(request.command), cwd: request.cwd, cols, rows },
+			undefined,
+			true,
+		);
 		const pty = entry.session as PtySession;
 		const options = {
 			cwd: request.cwd,
@@ -512,18 +522,28 @@ export class RpcTerminalHost {
 		return entry ? { ...entry.info } : undefined;
 	}
 
-	/** Resolves `true` once the terminal's process has exited, `false` if it still runs after `timeoutMs`. */
-	async waitForExit(terminalId: string, timeoutMs: number): Promise<boolean> {
+	/** Whether the agent's `terminal send` tool may write to this terminal (false for user shells, overlays, virtual screens). */
+	isAgentWritable(terminalId: string): boolean {
+		const entry = this.#terminals.get(terminalId);
+		return entry?.writableByAgent === true && entry.session !== undefined;
+	}
+
+	/** Resolves `true` once the terminal's process has exited, `false` if it still runs after `timeoutMs` or `signal` aborts. */
+	async waitForExit(terminalId: string, timeoutMs: number, signal?: AbortSignal): Promise<boolean> {
 		const entry = this.#require(terminalId);
 		if (!entry.info.running) return true;
-		let timer: NodeJS.Timeout | undefined;
-		const timeout = new Promise<false>(resolve => {
-			timer = setTimeout(() => resolve(false), timeoutMs);
-		});
+		if (signal?.aborted) return false;
+		const settled = Promise.withResolvers<boolean>();
+		const onExit = () => settled.resolve(true);
+		const onAbort = () => settled.resolve(false);
+		const timer = setTimeout(() => settled.resolve(false), timeoutMs);
+		void entry.exited.promise.then(onExit);
+		signal?.addEventListener("abort", onAbort, { once: true });
 		try {
-			return await Promise.race([entry.exited.promise.then(() => true as const), timeout]);
+			return await settled.promise;
 		} finally {
 			clearTimeout(timer);
+			signal?.removeEventListener("abort", onAbort);
 		}
 	}
 
@@ -578,6 +598,7 @@ export class RpcTerminalHost {
 	#create(
 		info: Pick<RpcTerminalInfo, "kind" | "title" | "cwd" | "cols" | "rows">,
 		virtual?: VirtualTerminalCallbacks,
+		writableByAgent = false,
 	): TerminalEntry {
 		const terminalId = `term-${this.#idPrefix}-${this.#nextId++}`;
 		const entry: TerminalEntry = {
@@ -589,6 +610,7 @@ export class RpcTerminalHost {
 			flushTimer: undefined,
 			scrollback: "",
 			closeRequested: false,
+			writableByAgent: writableByAgent && virtual === undefined,
 			exited: Promise.withResolvers<void>(),
 		};
 		this.#terminals.set(terminalId, entry);

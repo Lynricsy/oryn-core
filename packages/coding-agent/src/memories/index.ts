@@ -246,7 +246,11 @@ function readPersistedMemoryToolDeveloperInstructionsSnapshot(
 			if (!isPersistedMemoryToolDeveloperInstructionsSnapshot(entry.data) || entry.data.root !== root) {
 				return undefined;
 			}
-			return { notes: entry.data.notes ?? "", summary: entry.data.summary, learned: entry.data.learned };
+			return {
+				notes: typeof entry.data.notes === "string" ? entry.data.notes : "",
+				summary: entry.data.summary,
+				learned: entry.data.learned,
+			};
 		}
 	}
 	return undefined;

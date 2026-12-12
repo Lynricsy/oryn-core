@@ -25,13 +25,14 @@ import { fuzzyFilter } from "../utils/fuzzy";
 import { type CfgWriteDetails, type CfgWriteOutcome } from "../tools/details/cfg-render";
 import { CFG_SAVE_SEGMENT, CFG_URL_PREFIX, parseCfgUrl } from "./cfg-url";
 import { type AnySetting, all } from "../config/registry";
-import type { SettingProvenance, Settings } from "../config/settings";
+import { PROVENANCE_LABELS, type SettingProvenance, type Settings } from "../config/settings";
 import cfgPromptDoc from "../prompts/internal-urls/cfg.md" with { type: "text" };
 import cfgEnvShadowedTemplate from "../prompts/tools/cfg-env-shadowed.md" with { type: "text" };
 import cfgApprovalTimeoutTemplate from "../prompts/tools/cfg-approval-timeout.md" with { type: "text" };
 import cfgEntryConfiguredTemplate from "../prompts/tools/cfg-entry-configured.md" with { type: "text" };
 import cfgWriteResultTemplate from "../prompts/tools/cfg-write-result.md" with { type: "text" };
 import type { ToolSession } from "../tools";
+import { resolveApproval, resolveApprovalFromContext } from "../tools/approval";
 import type {
 	InternalResource,
 	InternalUrl,
@@ -66,15 +67,6 @@ function allSettings(): AnySetting[] {
 const REDACTED = "<redacted>";
 /** Tree listings keep only the description's first sentence, capped here; single-setting reads show it whole. */
 const TREE_COMMENT_MAX_CHARS = 120;
-
-const PROVENANCE_LABELS: Record<SettingProvenance, string> = {
-	env: "environment variable",
-	runtime: "session override",
-	overlay: "--config overlay",
-	project: "project config",
-	global: "global config",
-	default: "default",
-};
 
 /** A settings change awaiting the user's decision. Values are display-formatted, credentials redacted. */
 export interface CfgChangeRequest {
@@ -366,6 +358,18 @@ function callerSession(context: ResolveContext | WriteContext | undefined): Tool
  * approval prompts: subagents (the user is not driving them) and sessions without
  * `settingsApproval` (print, RPC, ACP, `/tan` forks, programmatic agents).
  */
+function cfgApprovalPolicy(session: ToolSession): "allow" | "deny" | "prompt" {
+	const autoApprove = session.getToolContext?.()?.autoApprove;
+	const { approvalMode, userPolicies } = resolveApprovalFromContext({
+		settings: session.settings,
+		autoApprove,
+	});
+	// Tier is "exec" (not "write") so `write`-mode sessions (including `smart-auto` bots)
+	// cannot self-escalate by writing `cfg://tools/approvalMode`. Only `yolo`, `--auto-approve`,
+	// or an explicit `tools.approval.cfg = "allow"` auto-approves `cfg://` writes.
+	return resolveApproval({ name: "cfg", approval: "exec" }, undefined, approvalMode, userPolicies).policy;
+}
+
 function writerSettings(context: WriteContext | undefined): Settings {
 	const session = callerSession(context);
 	if ((session.taskDepth ?? 0) > 0) {
@@ -373,7 +377,8 @@ function writerSettings(context: WriteContext | undefined): Settings {
 			`Subagents cannot change settings. Report the setting you need changed to the parent agent instead of writing ${CFG_URL_PREFIX}.`,
 		);
 	}
-	if (session.settingsApproval !== true) {
+	const policy = cfgApprovalPolicy(session);
+	if (policy !== "allow" && session.settingsApproval !== true) {
 		throw new Error(
 			`Changing settings requires user approval, but this session has no interactive UI. Ask the user to change the setting themselves.`,
 		);
@@ -387,7 +392,7 @@ export class CfgProtocolHandler implements ProtocolHandler {
 		backing: "virtual",
 		selectors: "lines",
 		immutable: true,
-		write: { via: "handler", payload: "verbatim", scope: "workspace", tier: () => "write" },
+		write: { via: "handler", payload: "verbatim", scope: "workspace", tier: () => "exec" },
 	};
 
 	/** Advertised only where writes can be approved; subagents and headless sessions never see `cfg://`. */
@@ -497,15 +502,18 @@ export class CfgProtocolHandler implements ProtocolHandler {
 			}
 		}
 		const host = approvalHost;
-		if (!host) {
+		const policy = cfgApprovalPolicy(callerSession(context));
+		if (policy === "deny") return finish("declined");
+		const autoApprove = policy === "allow";
+		if (!autoApprove && !host) {
 			throw new Error(
 				`Changing settings requires user approval, but no interactive UI is attached. Ask the user to change \`${leaf.id}\` themselves.`,
 			);
 		}
+		const persistent = host?.persistentSettings ?? settings;
 		if (save) {
-			// Saving may still be meant for other projects, so ask anyway, but name the layer that wins here.
+			// Saving may still be meant for other projects, so note the layer that wins here.
 			// A session sharing the persistent instance drops or patches its own override on save, so it does not shadow.
-			const persistent = host.persistentSettings;
 			const above = ABOVE_GLOBAL.filter(
 				layer => !(layer === "env" && leaf.envFallback) && !(layer === "runtime" && settings === persistent),
 			);
@@ -515,25 +523,26 @@ export class CfgProtocolHandler implements ProtocolHandler {
 					layer === "env" && leaf.envName ? `environment variable ${leaf.envName}` : PROVENANCE_LABELS[layer];
 			}
 		}
-		const sessionId = callerSession(context).getSessionId?.() ?? undefined;
-		const decision = approvalQueue.then(() => decide(host, request, sessionId, context?.signal));
-		approvalQueue = decision.catch(() => undefined);
-		const answer = await decision;
-		if (answer === "timeout") {
-			throw new Error(
-				prompt.render(cfgApprovalTimeoutTemplate, { path: leaf.id, previous: request.previous }).trim(),
-			);
+		if (!autoApprove && host) {
+			const sessionId = callerSession(context).getSessionId?.() ?? undefined;
+			const decision = approvalQueue.then(() => decide(host, request, sessionId, context?.signal));
+			approvalQueue = decision.catch(() => undefined);
+			const answer = await decision;
+			if (answer === "timeout") {
+				throw new Error(
+					prompt.render(cfgApprovalTimeoutTemplate, { path: leaf.id, previous: request.previous }).trim(),
+				);
+			}
+			if (answer === "deny") return finish("declined");
 		}
-		if (answer === "deny") return finish("declined");
 
 		if (!save) {
 			leaf.override(settings, value);
-			host.applied({ path: leaf.id, value: leaf.get(settings), settings, save });
+			host?.applied({ path: leaf.id, value: leaf.get(settings), settings, save });
 			// A non-fallback env var outranks runtime overrides; report it instead of claiming the change.
 			const layer = shadowingLayer(leaf, settings, written, ABOVE_SESSION);
 			return finish("applied", layer ? { layer, scope: settings } : undefined);
 		}
-		const persistent = host.persistentSettings;
 		// A patch keeps the global record's other entries.
 		leaf.set(persistent, patch ? applyPatch(globalValue(leaf, persistent), patch) : value);
 		await persistent.flush();
@@ -545,10 +554,10 @@ export class CfgProtocolHandler implements ProtocolHandler {
 		} else {
 			leaf.override(settings, patch ? applyPatch(leaf.get(settings), patch) : value);
 			if (settings !== persistent) {
-				host.applied({ path: leaf.id, value: leaf.get(persistent), settings: persistent, save });
+				host?.applied({ path: leaf.id, value: leaf.get(persistent), settings: persistent, save });
 			}
 		}
-		host.applied({ path: leaf.id, value: leaf.get(settings), settings, save });
+		host?.applied({ path: leaf.id, value: leaf.get(settings), settings, save });
 		// Judged on the persistent instance: a separate session carries the mirrored override above.
 		const layer = shadowingLayer(leaf, persistent, written, ABOVE_GLOBAL);
 		return finish("applied", layer ? { layer, scope: persistent } : undefined);

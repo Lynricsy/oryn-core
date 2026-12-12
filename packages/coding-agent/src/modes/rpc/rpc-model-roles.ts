@@ -1,10 +1,6 @@
 import { ThinkingLevel } from "@oh-my-pi/pi-agent-core";
 import { type Model, modelKind } from "@oh-my-pi/pi-catalog/types";
-import {
-	formatModelSelectorValue,
-	MAX_THINKING_SUFFIX_OPTIONS,
-	parseModelString,
-} from "../../config/model-selector";
+import { formatModelSelectorValue, MAX_THINKING_SUFFIX_OPTIONS, parseModelString } from "../../config/model-selector";
 import { roleThinkingLevels } from "../../thinking/levels";
 import type { ConfiguredThinkingLevel } from "../../utils/render-utils";
 import type { ModelBrowserRegistry } from "../view-model/overlays/model-browser";

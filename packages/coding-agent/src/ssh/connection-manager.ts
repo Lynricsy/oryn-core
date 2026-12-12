@@ -220,17 +220,19 @@ function buildCommonArgs(host: SSHConnectionTarget, owner: ControlPathOwner, opt
 }
 
 /**
- * `ssh` arguments for an interactive login the user can watch and type into
- * (the agent's terminal sessions), running `remoteCommand` on a forced TTY.
- * It shares the ControlMaster socket the `ssh://` helpers use, so a password
- * typed there once serves both, but drops `BatchMode` and the host-key
- * override so password, passphrase, and new-host questions reach the user.
+ * `ssh` arguments for an interactive login the user can watch (and type into if
+ * needed) in the agent's terminal sessions, running `remoteCommand` on a forced
+ * TTY. Shares the ControlMaster socket the `ssh://` helpers use so an
+ * authenticated session serves both, accepts new host keys automatically
+ * (`StrictHostKeyChecking=accept-new`) while still rejecting changed keys, and
+ * drops `BatchMode` so password/passphrase auth works interactively or via the
+ * agent's `terminal` tool.
  */
 export async function buildInteractiveSshArgs(host: SSHConnectionTarget, remoteCommand: string): Promise<string[]> {
 	ensureSshBinary();
 	const target = buildSshTarget(host.username, host.host);
 	await validateKeyPermissions(host.keyPath);
-	const args = ["-tt"];
+	const args = ["-tt", "-o", "StrictHostKeyChecking=accept-new"];
 	const owner = await resolveControlPathOwner(host);
 	if (owner !== "none") {
 		if (owner === "omp") ensureSshControlDir();
@@ -694,7 +696,14 @@ async function probeHostInfo(host: SSHConnectionTarget, signal?: AbortSignal): P
 export async function getHostInfo(hostName: string): Promise<SSHHostInfo | undefined> {
 	const cached = hostInfoCache.get(hostName);
 	if (cached) return cached;
-	return loadHostInfoFromDiskByName(hostName);
+	try {
+		const parsed = parseHostInfo(JSON.parse(await fs.promises.readFile(getHostInfoPath(hostName), "utf-8")));
+		if (!parsed) return undefined;
+		hostInfoCache.set(hostName, parsed);
+		return parsed;
+	} catch (err) {
+		return hostInfoLoadFailed(hostName, err);
+	}
 }
 
 export async function getHostInfoForHost(host: SSHConnectionTarget): Promise<SSHHostInfo | undefined> {
@@ -735,18 +744,16 @@ export async function buildRemoteCommand(
 
 let registered = false;
 
-async function waitForPendingConnection(pending: Promise<void>, signal?: AbortSignal): Promise<void> {
-	if (!signal) {
-		await pending;
-		return;
-	}
+/** Wait for work other callers share, so `signal` gives up this caller's wait without stopping the work. */
+async function waitForShared<T>(pending: Promise<T>, signal?: AbortSignal): Promise<T> {
+	if (!signal) return await pending;
 	signal.throwIfAborted();
-	const aborted = Promise.withResolvers<void>();
+	const aborted = Promise.withResolvers<never>();
 	const onAbort = () =>
 		aborted.reject(signal.reason instanceof Error ? signal.reason : new Error("SSH connection aborted"));
 	signal.addEventListener("abort", onAbort, { once: true });
 	try {
-		await Promise.race([pending, aborted.promise]);
+		return await Promise.race([pending, aborted.promise]);
 	} finally {
 		signal.removeEventListener("abort", onAbort);
 	}
@@ -782,7 +789,7 @@ export async function ensureConnection(host: SSHConnectionTarget, signal?: Abort
 	}
 	const pending = pendingConnections.get(key);
 	if (pending) {
-		await waitForPendingConnection(pending, signal);
+		await waitForShared(pending, signal);
 		return;
 	}
 
@@ -799,7 +806,7 @@ export async function ensureConnection(host: SSHConnectionTarget, signal?: Abort
 		}
 
 		const target = buildSshTarget(host.username, host.host);
-		const owner = await resolveControlPathOwner(host);
+		const owner = await waitForShared(resolveControlPathOwner(host), signal);
 		if (owner === "none") {
 			// Multiplexing turned off mid-session: stop the master omp started for the previous target.
 			const previous = activeHosts.get(key);
@@ -826,7 +833,15 @@ export async function ensureConnection(host: SSHConnectionTarget, signal?: Abort
 		const start = await runSshSync(["-M", "-N", "-f", ...commonArgs, target], SSH_HELPER_TIMEOUT_MS, signal);
 		if (start.exitCode !== 0) {
 			const detail = start.stderr ? `: ${start.stderr}` : "";
-			throw new Error(`Failed to start SSH master for ${target}${detail}`);
+			const formattedHost = host.host.includes(":") && !host.host.startsWith("[") ? `[${host.host}]` : host.host;
+			const openDest =
+				host.name && host.name !== host.host && host.name !== target
+					? host.name
+					: `${host.username ? `${host.username}@` : ""}${formattedHost}${host.port ? `:${host.port}` : ""}`;
+			const authHint = /permission denied|authentication|publickey|password/i.test(start.stderr)
+				? ` (if this host uses password authentication and the terminal tool is available, open a session first with terminal({ action: "open", host: ${JSON.stringify(openDest)}, password }) to establish the shared ControlMaster connection)`
+				: "";
+			throw new Error(`Failed to start SSH master for ${target}${detail}${authHint}`);
 		}
 
 		activeHosts.set(key, host);
@@ -865,10 +880,11 @@ export async function invalidateHostMetadata(hostNames: Iterable<string>): Promi
 async function closeConnectionInternal(host: SSHConnectionTarget): Promise<void> {
 	const owner = await resolveControlPathOwner(host);
 	// Configured sockets may have been replaced by a user's master since the
-	// last check. Never exit a socket that omp doesn't own.
+	// last check. Never stop a socket that omp doesn't own.
 	if (owner !== "omp") return;
 	const target = buildSshTarget(host.username, host.host);
-	await runSshSync(["-O", "exit", ...buildCommonArgs(host, owner), target], 5_000);
+	// Other omp processes may still have active channels on this master
+	await runSshSync(["-O", "stop", ...buildCommonArgs(host, owner), target], 5_000);
 }
 
 export async function closeConnection(hostName: string): Promise<void> {

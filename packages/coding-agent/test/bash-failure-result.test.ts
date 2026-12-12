@@ -27,9 +27,6 @@ function makeSession(settings: Record<string, unknown> = {}): ToolSession {
 		skills: [],
 		getSessionFile: () => null,
 		settings: Settings.isolated({
-			"async.enabled": false,
-			"bash.autoBackground.enabled": false,
-			"bash.autoBackground.thresholdMs": 60_000,
 			"bashInterceptor.enabled": false,
 			"astGrep.enabled": false,
 			"astEdit.enabled": false,
@@ -116,7 +113,7 @@ describe("BashTool execution results", () => {
 		const text = output(result);
 		expect(result.isError).toBeFalsy();
 		expect(text).toContain("pty-fallback-ok");
-		expect(text).toContain("pty requested but unavailable");
+		expect(text).toContain("[pty unavailable; ran without]");
 	});
 
 	it("runs a pty request in the RPC host's terminal with an interactive environment", async () => {
@@ -137,7 +134,7 @@ describe("BashTool execution results", () => {
 
 		const text = output(result);
 		expect(text).toContain("host-terminal-ok");
-		expect(text).not.toContain("pty requested but unavailable");
+		expect(text).not.toContain("[pty unavailable; ran without]");
 		expect(requests).toHaveLength(1);
 		expect(requests[0]).toMatchObject({ command: "sudo true", env: { TERM: "xterm-256color" } });
 		// A user is at the keyboard: the non-interactive guards are gone.
@@ -265,10 +262,11 @@ describe("BashTool execution results", () => {
 					errexit: false,
 					exited: false,
 					outputIncomplete: false,
+					jobs: [],
 					minimized: { filter: "lint", text, originalText, inputBytes, outputBytes },
 				};
 			});
-			using temp = TempDir.createSync("@bash-minimized-meta-");
+			using temp = TempDir.createSync("bash-minimized-meta-");
 			const session = makeSession();
 			let nextId = 1;
 			if (allocate)
@@ -337,7 +335,7 @@ describe("BashTool skill:// paths", () => {
 	it.each(["local cwd", "escaping symlink", "escaping cwd"] as const)(
 		"keeps plugin-contained access for %s",
 		async scenario => {
-			using temp = TempDir.createSync("@bash-skill-");
+			using temp = TempDir.createSync("bash-skill-");
 			const root = await fs.realpath(temp.path());
 			const containRoot = path.join(root, "plugin");
 			const baseDir = scenario === "escaping cwd" ? root : path.join(containRoot, "skills", "docs");

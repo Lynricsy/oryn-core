@@ -6,7 +6,7 @@
  * its session, win over the `chat.*` defaults and never reach another chat.
  * Agent sessions ignore all of it.
  */
-import { afterEach, describe, expect, it, vi } from "bun:test";
+import { afterEach, describe, expect, it, setSystemTime, vi } from "bun:test";
 import type { AgentMessage } from "@oh-my-pi/pi-agent-core";
 import * as compactionModule from "@oh-my-pi/pi-agent-core/compaction";
 import type { Context } from "@oh-my-pi/pi-ai";
@@ -30,6 +30,7 @@ const roots: TempDir[] = [];
 const sessions: AgentSession[] = [];
 
 afterEach(async () => {
+	setSystemTime();
 	vi.restoreAllMocks();
 	await Promise.all(sessions.splice(0).map(session => session.dispose()));
 	await Promise.all(roots.splice(0).map(root => root.remove()));
@@ -262,6 +263,29 @@ describe("chat.history", () => {
 			return started.length;
 		};
 		// Control: the same chat with its whole history compacts past the threshold.
+		expect(await compactions("continuous")).toBeGreaterThan(0);
+		expect(await compactions("single")).toBe(0);
+	});
+
+	it("keeps a chat that sends only its latest turns from idle-compacting when the user returns to it", async () => {
+		const compactions = async (history: "continuous" | "single") => {
+			const { session } = await harness("chat", {
+				"chat.history": history,
+				"compaction.idleEnabled": true,
+				"compaction.idleThresholdTokens": 500,
+				"compaction.idleMethodOrder": ["shake"],
+			});
+			const started: AgentSessionEvent[] = [];
+			session.subscribe(event => {
+				if (event.type === "auto_compaction_start") started.push(event);
+			});
+			await session.prompt("x".repeat(6_000));
+			setSystemTime(Date.now() + 3_600_000);
+			await session.prompt("y");
+			await session.waitForIdle();
+			return started.length;
+		};
+		// Control: the same chat with its whole history compacts on return.
 		expect(await compactions("continuous")).toBeGreaterThan(0);
 		expect(await compactions("single")).toBe(0);
 	});

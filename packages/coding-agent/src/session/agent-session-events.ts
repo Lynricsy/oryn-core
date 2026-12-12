@@ -1,6 +1,7 @@
 import type { AgentEvent, AgentMessage, ThinkingLevel } from "@oh-my-pi/pi-agent-core";
 import type { CompactionResult } from "@oh-my-pi/pi-agent-core/compaction";
 import type { Effort } from "@oh-my-pi/pi-ai";
+import type { RichText } from "@oh-my-pi/pi-wire";
 import type { Rule } from "../capability/rule";
 import type { RetryErrorUpdate } from "../extensibility/shared-events";
 import type { Goal } from "../tools/details/goal";
@@ -45,11 +46,11 @@ export type AgentSessionEvent =
 	| {
 			type: "auto_compaction_start";
 			reason: "threshold" | "overflow" | "idle" | "incomplete";
-			action: "context-full" | "remote" | "handoff" | "shake" | "snapcompact";
+			action: "context-full" | "remote" | "handoff" | "shake" | "spotlight" | "smolscan" | "snapcompact";
 	  }
 	| {
 			type: "auto_compaction_end";
-			action: "context-full" | "remote" | "handoff" | "shake" | "snapcompact";
+			action: "context-full" | "remote" | "handoff" | "shake" | "spotlight" | "smolscan" | "snapcompact";
 			result: CompactionResult | undefined;
 			aborted: boolean;
 			willRetry: boolean;
@@ -98,6 +99,12 @@ export type AgentSessionEvent =
 	| { type: "config_warnings_changed" }
 	| { type: "advisor_cost_changed" }
 	| { type: "advisor_yielded" }
+	// The primary loop is parked at a turn boundary until the listed advisors
+	// catch up on their review (`advisor.syncBacklog`); the matching end follows
+	// on catch-up, timeout, abort, failure or disposal. Unnamed (default)
+	// advisors are not listed.
+	| { type: "advisor_catchup_start"; advisors: string[] }
+	| { type: "advisor_catchup_end" }
 	| { type: "ttsr_triggered"; rules: Rule[] }
 	| { type: "todo_reminder"; todos: TodoItem[]; attempt: number; maxAttempts: number }
 	| { type: "todo_auto_clear" }
@@ -129,6 +136,10 @@ export interface QueueDisplaySnapshot {
 	steering: readonly string[];
 	followUp: readonly string[];
 	liveSteered: number;
+	richText?: {
+		steering: readonly (RichText | undefined)[];
+		followUp: readonly (RichText | undefined)[];
+	};
 }
 
 /**
@@ -136,9 +147,9 @@ export interface QueueDisplaySnapshot {
  * stops; see {@link AgentSession.wakeSources}.
  */
 export interface WakeSources {
-	/** Owned background jobs whose result will be delivered into the run. */
+	/** Owned background jobs whose result will be delivered into the run; never a `/tan`, which starts no turn. */
 	readonly jobs: readonly string[];
-	/** Child agents whose run is still open; a message from one wakes the run. */
+	/** Child agents whose run is still open, a `/tan`'s clone aside; a message from one wakes the run. */
 	readonly agents: readonly string[];
 	/** Job results, launch completions or peer messages already queued for a wake turn. */
 	readonly queued: boolean;

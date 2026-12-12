@@ -13,6 +13,7 @@ import type {
 	CollabUiRequest,
 	GuestFrame,
 	Participant,
+	TranscriptFileIdentity,
 	AgentSnapshot as WireAgentSnapshot,
 } from "@oh-my-pi/pi-wire";
 import {
@@ -116,8 +117,11 @@ export type CollabFrame =
 	| { t: "ui-request"; request: CollabUiRequest }
 	| { t: "ui-request-end"; reqId: number }
 	| { t: "model-control-result"; reqId: number; result?: CollabModelControlResult; error?: string }
-	/** Targeted reply to fetch-transcript; `error` marks a terminal read failure that guests must surface without hot retrying. */
-	| { t: "transcript"; reqId: number; text: string; newSize: number; error?: string }
+	/**
+	 * Targeted reply to fetch-transcript; `error` marks a terminal read failure that guests must surface without hot retrying.
+	 * `file`: the identity of the file read, absent on an error or a start-over.
+	 */
+	| { t: "transcript"; reqId: number; text: string; newSize: number; error?: string; file?: TranscriptFileIdentity }
 	| { t: "bye"; reason: string }
 	/** `resync`: the host no longer counts this guest as joined; the guest should send `hello` again. */
 	| { t: "error"; message: string; resync?: true };

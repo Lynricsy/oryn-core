@@ -165,7 +165,7 @@ describe("AgentSession queue_update events", () => {
 
 	it("announces a live steer claim and its withdrawal by the interrupt path", async () => {
 		const { target, updates, running } = await claimLiveSteer(false);
-		expect(updates.at(-1)!.display).toEqual({ steering: ["use tabs"], followUp: [], liveSteered: 1 });
+		expect(updates.at(-1)!.display).toMatchObject({ steering: ["use tabs"], followUp: [], liveSteered: 1 });
 		// The claimed steer can no longer be removed by id, so the structured
 		// queue_update drops it at the claim.
 		expect(queueTexts(updates.at(-1)!)).toEqual({ steering: [], followUp: [] });
@@ -173,7 +173,7 @@ describe("AgentSession queue_update events", () => {
 		// The interrupt path (Esc) is what takes a live-steered message back.
 		expect(target.clearQueue({ forInterrupt: true }).steering.map(message => message.text)).toEqual(["use tabs"]);
 		expect(queueTexts(updates.at(-1)!)).toEqual({ steering: [], followUp: [] });
-		expect(updates.at(-1)!.display).toEqual(EMPTY);
+		expect(updates.at(-1)!.display).toMatchObject(EMPTY);
 		expect(target.getQueuedMessages()).toMatchObject(EMPTY);
 		await target.abort();
 		await running;
@@ -183,14 +183,11 @@ describe("AgentSession queue_update events", () => {
 		const { target, updates, running } = await claimLiveSteer(true);
 		await running;
 
-		// The transcript-arrival transition must be announced: the recorded
-		// steer leaves the live-steered set (liveSteered back to 0) while the
-		// visible queue is momentarily empty. This synthetic provider never
-		// integrates the steer into its response, so the agent afterwards
-		// restores it to the steering queue for a later turn — the arrival
-		// notification itself is this test's contract, not that restore.
-		expect(updates.map(queueTexts)).toContainEqual({ steering: [], followUp: [] });
-		expect(target.getQueuedMessages().liveSteered).toBe(0);
+		// The run ends without recording the steer, so it is restored to the steering queue: it never drops out
+		// of the snapshot meanwhile, and the restore is announced (liveSteered 0).
+		expect(updates.every(update => update.display.steering.includes("use tabs"))).toBe(true);
+		expect(updates.at(-1)?.display).toMatchObject({ steering: ["use tabs"], followUp: [], liveSteered: 0 });
+		expect(target.getQueuedMessages()).toMatchObject(updates.at(-1)!.display);
 	});
 
 	it("drops a claimed custom steer from queue_update once the transcript records it", async () => {

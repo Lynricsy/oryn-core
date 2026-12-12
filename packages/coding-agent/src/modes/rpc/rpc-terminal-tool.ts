@@ -36,10 +36,25 @@ const STOP_OUTPUT_LINES = 20;
 const DEFAULT_SESSION_WAIT_SECONDS = 30;
 const MAX_SESSION_WAIT_SECONDS = 300;
 const DEFAULT_SEND_WAIT_SECONDS = 2;
+/** Longer wait when `send` answers a login/sudo/host-key prompt so remote auth can finish. */
+const DEFAULT_INPUT_SEND_WAIT_SECONDS = 15;
 /** Lines of a command's output an `exec` or `wait` result carries; older lines are dropped first. */
 const COMMAND_OUTPUT_LINES = 400;
 /** Lines of screen a `send` result carries. */
 const SEND_OUTPUT_LINES = 40;
+/** Markers in recent screen output indicating an auth credential was rejected. */
+const AUTH_REJECTED_RE =
+	/\b(?:permission denied|try again|incorrect|sorry|authentication failed|login incorrect|access denied|invalid password)\b|密码错误|认证失败/i;
+/** Control characters (including CR/LF) forbidden in `password` to prevent command injection after login. */
+const PASSWORD_CONTROL_CHAR_RE = /[\x00-\x1f\x7f]/;
+
+function normalizePassword(password: string | undefined): string | undefined {
+	if (password === undefined || password === "") return undefined;
+	if (PASSWORD_CONTROL_CHAR_RE.test(password)) {
+		throw new ToolError("terminal password must be a single line without control characters or newlines.");
+	}
+	return password;
+}
 /** Live sessions at once; past this, `open` asks the agent to stop one first. */
 const MAX_LIVE_SESSIONS = 8;
 /** Shells whose sessions report their prompts; another login shell falls back to the configured one. */
@@ -57,12 +72,18 @@ const terminalSchema = type({
 	),
 	"label?": type("string").describe("short name for the session's terminal tab (open)"),
 	"cwd?": type("string").describe("working directory (run; open on this machine; default: the session's)"),
+	"password?": type("string").describe(
+		"password or passphrase provided by the user to enter automatically if open or exec stops at a password prompt (never placed in shell commands)",
+	),
 	"text?": type("string").describe("text to type into the program running in id (send)"),
+	"secret?": type("boolean").describe(
+		"mask text in approval details and tool output cards when sending a password or secret (send; auto-detected at password prompts)",
+	),
 	"key?": type(
 		"'enter' | 'tab' | 'esc' | 'backspace' | 'up' | 'down' | 'left' | 'right' | 'ctrl-c' | 'ctrl-d' | 'ctrl-z'",
 	).describe("key to press after text (send)"),
 	"wait?": type("number").describe(
-		`seconds to wait: run for early output (default ${DEFAULT_RUN_WAIT_SECONDS}, max ${MAX_RUN_WAIT_SECONDS}); open, exec, and wait for the prompt to return (default ${DEFAULT_SESSION_WAIT_SECONDS}, max ${MAX_SESSION_WAIT_SECONDS}); send for the program's response (default ${DEFAULT_SEND_WAIT_SECONDS})`,
+		`seconds to wait: run for early output (default ${DEFAULT_RUN_WAIT_SECONDS}, max ${MAX_RUN_WAIT_SECONDS}); open, exec, and wait for the prompt to return (default ${DEFAULT_SESSION_WAIT_SECONDS}, max ${MAX_SESSION_WAIT_SECONDS}); send for the program's response (default ${DEFAULT_SEND_WAIT_SECONDS}, or ${DEFAULT_INPUT_SEND_WAIT_SECONDS} when answering a login/password prompt)`,
 	),
 });
 
@@ -74,6 +95,8 @@ export interface TerminalToolDetails {
 	terminals?: RpcTerminalInfo[];
 	/** A session command's exit code, once it finished. */
 	exitCode?: number;
+	/** True when this call supplied a secret/password so UI renderers mask sensitive arguments. */
+	secretInput?: boolean;
 }
 
 /** How to start `ssh` for a session: the program and its arguments. */
@@ -162,11 +185,16 @@ export class TerminalTool implements AgentTool<typeof terminalSchema, TerminalTo
 	readonly formatApprovalDetails = (args: unknown): string[] => {
 		const params = args as Partial<TerminalParams>;
 		const terminal = params.id ? this.host.get(params.id) : undefined;
+		const session = params.id ? this.#sessions.get(params.id) : undefined;
 		const where = terminal ? describeWhere(terminal) : params.host ? `ssh ${params.host}` : undefined;
-		const keys = [params.text, params.key].filter(part => part !== undefined && part !== "");
+		const isSecret = params.secret === true || session?.pendingPromptKind() === "secret";
+		const maskedText =
+			params.text !== undefined && params.text !== "" ? (isSecret ? "••••••" : params.text) : undefined;
+		const keys = [maskedText, params.key].filter(part => part !== undefined && part !== "");
 		return [
 			...(where ? [`Terminal: ${where}`] : []),
 			...(params.command ? [`Command: ${truncateForPrompt(params.command)}`] : []),
+			...(params.password !== undefined && params.password !== "" ? ["Password: ••••••"] : []),
 			...(params.action === "send" && keys.length > 0 ? [`Keys: ${truncateForPrompt(keys.join(" + "))}`] : []),
 		];
 	};
@@ -187,7 +215,7 @@ export class TerminalTool implements AgentTool<typeof terminalSchema, TerminalTo
 			case "read":
 				return this.#read(params);
 			case "run":
-				return this.#run(params);
+				return this.#run(params, signal);
 			case "stop":
 				return this.#stop(params);
 			case "open":
@@ -231,7 +259,7 @@ export class TerminalTool implements AgentTool<typeof terminalSchema, TerminalTo
 		return { content: [{ type: "text", text }], details: { action: "read", terminal } };
 	}
 
-	async #run(params: TerminalParams): Promise<AgentToolResult<TerminalToolDetails>> {
+	async #run(params: TerminalParams, signal?: AbortSignal): Promise<AgentToolResult<TerminalToolDetails>> {
 		const command = params.command?.trim();
 		if (!command) throw new ToolError("terminal run requires a command.");
 		const environment = await this.options.commandEnvironment();
@@ -241,9 +269,9 @@ export class TerminalTool implements AgentTool<typeof terminalSchema, TerminalTo
 			cwd: params.cwd ?? environment.cwd,
 		});
 		const waitMs = clamp(params.wait, DEFAULT_RUN_WAIT_SECONDS, 0, MAX_RUN_WAIT_SECONDS) * 1000;
-		const exited = await this.host.waitForExit(started.terminalId, waitMs);
+		const exited = await this.host.waitForExit(started.terminalId, waitMs, signal);
 		const terminal = this.host.get(started.terminalId) ?? started;
-		const output = await this.host.readText(terminal.terminalId, RUN_OUTPUT_LINES);
+		const output = await this.#readScreenSafe(terminal.terminalId, RUN_OUTPUT_LINES);
 		const status = exited
 			? `It already ${describeState(terminal)}; its terminal keeps the output.`
 			: "It shows in the omp app's Terminal panel and keeps running after this call; read it with read, end it with stop.";
@@ -279,6 +307,7 @@ export class TerminalTool implements AgentTool<typeof terminalSchema, TerminalTo
 	}
 
 	async #open(params: TerminalParams, signal?: AbortSignal): Promise<AgentToolResult<TerminalToolDetails>> {
+		const password = normalizePassword(params.password);
 		const live = this.host.list().filter(info => info.kind === "session" && info.running).length;
 		if (live >= MAX_LIVE_SESSIONS) {
 			throw new ToolError(`${live} sessions are open; stop one you no longer need before opening another.`);
@@ -314,32 +343,50 @@ export class TerminalTool implements AgentTool<typeof terminalSchema, TerminalTo
 		session.attach(opened.terminalId);
 		this.#sessions.set(opened.terminalId, session);
 		const waitMs = clamp(params.wait, DEFAULT_SESSION_WAIT_SECONDS, 0, MAX_SESSION_WAIT_SECONDS) * 1000;
-		await session.waitUntil(() => session.state === "idle", waitMs, signal);
+		const { passwordRejected } = await this.#driveUntilSettled(opened.terminalId, session, waitMs, signal, {
+			password,
+			autoAcceptHostKey: Boolean(destination),
+			loginOnly: Boolean(destination),
+		});
 		const terminal = this.host.get(opened.terminalId) ?? opened;
 		const where = destination ? `on ${destination}` : "on this machine";
 		let text: string;
 		if (session.state === "idle") {
 			text = `Opened ${describeWhere(terminal)} ${where}, in ${terminal.cwd}. Run commands in it with exec; it shows in the omp app's Terminal panel.`;
 		} else if (session.exited) {
-			const screen = await this.host.readText(terminal.terminalId, STOP_OUTPUT_LINES);
+			const screen = await this.#readScreenSafe(terminal.terminalId, STOP_OUTPUT_LINES);
 			text = `${terminal.terminalId} ended before its shell was ready (${describeState(terminal)}).\n\n${screen}`;
 		} else {
-			text = await this.#notReady(terminal, session);
+			text = await this.#notReady(terminal, session, { passwordRejected });
 		}
-		return { content: [{ type: "text", text }], details: { action: "open", terminal } };
+		return {
+			content: [{ type: "text", text }],
+			details: {
+				action: "open",
+				terminal,
+				...(password !== undefined ? { secretInput: true } : {}),
+			},
+		};
 	}
 
 	async #exec(params: TerminalParams, signal?: AbortSignal): Promise<AgentToolResult<TerminalToolDetails>> {
 		const command = params.command?.trim();
 		if (!command) throw new ToolError("terminal exec requires a command.");
+		const password = normalizePassword(params.password);
 		const { terminal, session } = this.#requireSession(params.id, "exec");
 		if (session.state !== "idle") throw new ToolError(await this.#notReady(terminal, session));
 		await session.type(command);
 		const waitMs = clamp(params.wait, DEFAULT_SESSION_WAIT_SECONDS, 0, MAX_SESSION_WAIT_SECONDS) * 1000;
-		await session.waitUntil(() => session.state === "idle", waitMs, signal);
+		const { passwordRejected } = await this.#driveUntilSettled(terminal.terminalId, session, waitMs, signal, {
+			password,
+			autoAcceptHostKey: true,
+		});
 		// An abandoned call must not leave the command running unattended.
 		if (signal?.aborted && session.state !== "idle") session.send(SESSION_KEYS["ctrl-c"]);
-		return this.#commandResult("exec", terminal.terminalId, session);
+		return this.#commandResult("exec", terminal.terminalId, session, {
+			secretInput: password !== undefined,
+			passwordRejected,
+		});
 	}
 
 	async #wait(params: TerminalParams, signal?: AbortSignal): Promise<AgentToolResult<TerminalToolDetails>> {
@@ -347,12 +394,19 @@ export class TerminalTool implements AgentTool<typeof terminalSchema, TerminalTo
 		const waitMs = clamp(params.wait, DEFAULT_SESSION_WAIT_SECONDS, 0, MAX_SESSION_WAIT_SECONDS) * 1000;
 		const session = this.#sessions.get(terminal.terminalId);
 		if (session) {
-			await session.waitUntil(() => session.state === "idle", waitMs, signal);
+			// If already waiting on an input prompt (e.g. waiting for a human to enter 2FA/OTP),
+			// stay until the shell returns to idle. If busy/starting, wake immediately on a new prompt.
+			const wakeOnInput = session.state !== "input";
+			await session.waitUntil(
+				() => session.state === "idle" || (wakeOnInput && session.questionKind !== undefined),
+				waitMs,
+				signal,
+			);
 			return this.#commandResult("wait", terminal.terminalId, session);
 		}
-		await this.host.waitForExit(terminal.terminalId, waitMs);
+		await this.host.waitForExit(terminal.terminalId, waitMs, signal);
 		const final = this.host.get(terminal.terminalId) ?? terminal;
-		const output = await this.host.readText(final.terminalId, RUN_OUTPUT_LINES);
+		const output = await this.#readScreenSafe(final.terminalId, RUN_OUTPUT_LINES);
 		const text = `${describeTerminal(final)}\n\n${output.length > 0 ? output : "(no output yet)"}`;
 		return { content: [{ type: "text", text }], details: { action: "wait", terminal: final } };
 	}
@@ -363,35 +417,125 @@ export class TerminalTool implements AgentTool<typeof terminalSchema, TerminalTo
 		if (!data) throw new ToolError("terminal send requires text or a key.");
 		if (!terminal.running) throw new ToolError(`${terminal.terminalId} has ${describeState(terminal)}.`);
 		const session = this.#sessions.get(terminal.terminalId);
+		let secretInput = params.secret === true;
+		let prevQuestion: string | undefined;
 		if (session) {
-			if (session.state === "input") {
+			if (session.state === "idle") {
 				throw new ToolError(
-					`${terminal.terminalId} is waiting for the user to answer ${JSON.stringify(session.question ?? "a prompt")}; that answer is theirs to type. Call wait.`,
+					`Nothing is running in ${terminal.terminalId}; send types into a running program or login prompt. Run commands with exec.`,
 				);
 			}
-			if (session.state !== "busy") {
-				throw new ToolError(
-					`Nothing is running in ${terminal.terminalId}; send types into a running program. Run commands with exec.`,
-				);
+			const pendingKind = session.pendingPromptKind();
+			const answeringPrompt = session.state === "input" || pendingKind !== undefined;
+			if (pendingKind === "secret") secretInput = true;
+			prevQuestion = session.question;
+			if (answeringPrompt) {
+				session.answerInput(data);
+			} else {
+				session.send(data);
 			}
-			session.send(data);
-			const waitMs = clamp(params.wait, DEFAULT_SEND_WAIT_SECONDS, 0, MAX_RUN_WAIT_SECONDS) * 1000;
-			await session.waitUntil(() => session.state === "idle", waitMs, signal);
-		} else if (terminal.kind === "background") {
+			const defaultWait = answeringPrompt ? DEFAULT_INPUT_SEND_WAIT_SECONDS : DEFAULT_SEND_WAIT_SECONDS;
+			const waitMs = clamp(params.wait, defaultWait, 0, MAX_RUN_WAIT_SECONDS) * 1000;
+			await session.waitUntil(() => session.state === "idle" || session.state === "input", waitMs, signal);
+		} else if (this.host.isAgentWritable(terminal.terminalId)) {
 			this.host.write(terminal.terminalId, data);
 			await this.host.waitForExit(
 				terminal.terminalId,
 				clamp(params.wait, DEFAULT_SEND_WAIT_SECONDS, 0, MAX_RUN_WAIT_SECONDS) * 1000,
+				signal,
 			);
 		} else {
 			throw new ToolError(
-				`${terminal.terminalId} is ${terminal.kind === "shell" ? "the user's shell" : "an interactive bash call"}; send only types into terminals you started with run or open.`,
+				`${terminal.terminalId} is not an agent-writable terminal; send only types into agent-started terminals.`,
 			);
 		}
 		const final = this.host.get(terminal.terminalId) ?? terminal;
-		const screen = await this.host.readText(final.terminalId, SEND_OUTPUT_LINES);
-		const text = `${describeTerminal(final)}\n\n${screen.length > 0 ? screen : "(nothing on screen)"}`;
-		return { content: [{ type: "text", text }], details: { action: "send", terminal: final } };
+		const screen = await this.#readScreenSafe(final.terminalId, SEND_OUTPUT_LINES);
+		const passwordRejected =
+			Boolean(session) &&
+			secretInput &&
+			session!.state === "input" &&
+			session!.questionKind === "secret" &&
+			(AUTH_REJECTED_RE.test(screen) || (prevQuestion !== undefined && session!.question === prevQuestion));
+		const extra =
+			session && session.state === "input"
+				? `\n${this.#inputPromptHint(final, session, passwordRejected)}`
+				: session && session.state === "idle"
+					? "\nSession is ready (idle); run commands with exec."
+					: "";
+		const text = `${describeTerminal(final)}${extra}\n\n${screen.length > 0 ? screen : "(nothing on screen)"}`;
+		return {
+			content: [{ type: "text", text }],
+			details: { action: "send", terminal: final, ...(secretInput ? { secretInput: true } : {}) },
+		};
+	}
+
+	/**
+	 * Wait for a session to become `idle`, automatically answering OpenSSH
+	 * new-host-key prompts and (at most once) a password prompt when
+	 * `options.password` is supplied. Stops immediately on any unhandled `input`
+	 * prompt instead of burning the full wait timeout.
+	 */
+	async #driveUntilSettled(
+		terminalId: string,
+		session: ShellSession,
+		waitMs: number,
+		signal: AbortSignal | undefined,
+		options: { password?: string; autoAcceptHostKey?: boolean; loginOnly?: boolean } = {},
+	): Promise<{ passwordSent: boolean; passwordRejected: boolean; hostKeyAccepted: boolean }> {
+		const deadline = Date.now() + waitMs;
+		let passwordSent = false;
+		let passwordQuestion: string | undefined;
+		let hostKeyAccepted = false;
+		let hostKeyAttempts = 0;
+
+		for (;;) {
+			const remaining = Math.max(0, deadline - Date.now());
+			await session.waitUntil(() => session.state === "idle" || session.state === "input", remaining, signal);
+			if (session.state !== "input" || session.exited || signal?.aborted) break;
+
+			if (session.questionKind === "host_key" && options.autoAcceptHostKey && hostKeyAttempts < 2) {
+				hostKeyAttempts++;
+				hostKeyAccepted = true;
+				session.answerInput("yes\r");
+				continue;
+			}
+			const allowPassword = !options.loginOnly || session.awaitingLogin;
+			if (session.questionKind === "secret" && allowPassword && options.password !== undefined && !passwordSent) {
+				passwordSent = true;
+				passwordQuestion = session.question;
+				session.answerInput(`${options.password}\r`);
+				continue;
+			}
+			break;
+		}
+		let passwordRejected = false;
+		if (passwordSent && session.state === "input" && session.questionKind === "secret") {
+			const screen = await this.#readScreenSafe(terminalId, STOP_OUTPUT_LINES);
+			passwordRejected =
+				AUTH_REJECTED_RE.test(screen) || (passwordQuestion !== undefined && session.question === passwordQuestion);
+		}
+		return { passwordSent, passwordRejected, hostKeyAccepted };
+	}
+
+	async #readScreenSafe(terminalId: string, lines: number): Promise<string> {
+		if (!this.host.get(terminalId)) return "";
+		try {
+			return await this.host.readText(terminalId, lines);
+		} catch {
+			return "";
+		}
+	}
+
+	#inputPromptHint(terminal: RpcTerminalInfo, session: ShellSession, passwordRejected = false): string {
+		const question = JSON.stringify(session.question ?? "a prompt");
+		if (session.questionKind === "host_key") {
+			return `${terminal.terminalId} is waiting for host-key confirmation (${question}). Send text "yes" with key "enter" via terminal send to trust and continue.`;
+		}
+		if (passwordRejected) {
+			return `${terminal.terminalId} rejected the supplied password and is prompting again (${question}). Do not retry the same password; check the output and inform the user or use a different credential.`;
+		}
+		return `${terminal.terminalId} is waiting for input (${question}). If the user already provided the password/passphrase in this conversation, answer it now with terminal send (text + key: "enter", secret: true); otherwise ask the user to type it in the Terminal panel and call wait.`;
 	}
 
 	/** A session command's result: its output and how it ended, or why it has not. */
@@ -399,20 +543,23 @@ export class TerminalTool implements AgentTool<typeof terminalSchema, TerminalTo
 		action: "exec" | "wait",
 		terminalId: string,
 		session: ShellSession,
+		options: { secretInput?: boolean; passwordRejected?: boolean } = {},
 	): Promise<AgentToolResult<TerminalToolDetails>> {
 		const terminal = this.host.get(terminalId);
 		if (!terminal) throw new ToolError(`${terminalId} was closed.`);
 		const result = await session.result();
 		const where = `${describeWhere(terminal)} in ${terminal.cwd}`;
 		let status: string;
-		if (result?.done) {
+		if (session.exited && result?.exitCode === undefined) {
+			status = `${terminal.terminalId}'s session ended (${describeState(terminal)}).`;
+		} else if (result?.done) {
 			status = `${where}: exit ${result.exitCode ?? "unknown"}`;
 		} else if (session.exited) {
 			status = `${terminal.terminalId}'s session ended (${describeState(terminal)}).`;
 		} else if (!result) {
-			status = await this.#notReady(terminal, session);
+			status = await this.#notReady(terminal, session, { passwordRejected: options.passwordRejected });
 		} else if (session.state === "input") {
-			status = `${where}: waiting for the user to answer ${JSON.stringify(session.question ?? "a prompt")} in the terminal; that answer is theirs to type. Call wait to continue.`;
+			status = `${where}: ${this.#inputPromptHint(terminal, session, options.passwordRejected)}`;
 		} else {
 			status = `${where}: still running after ${session.running?.seconds ?? 0}s. Call wait to keep waiting, read to see the screen, or send ctrl-c to interrupt.`;
 		}
@@ -425,15 +572,23 @@ export class TerminalTool implements AgentTool<typeof terminalSchema, TerminalTo
 				action,
 				terminal,
 				...(result?.done && result.exitCode !== undefined ? { exitCode: result.exitCode } : {}),
+				...(options.secretInput ? { secretInput: true } : {}),
 			},
 		};
 	}
 
 	/** Why a session cannot take a command now. */
-	async #notReady(terminal: RpcTerminalInfo, session: ShellSession): Promise<string> {
+	async #notReady(
+		terminal: RpcTerminalInfo,
+		session: ShellSession,
+		options: { passwordRejected?: boolean } = {},
+	): Promise<string> {
 		switch (session.state) {
-			case "input":
-				return `${terminal.terminalId} is waiting for the user to answer ${JSON.stringify(session.question ?? "a prompt")} in the terminal; that answer is theirs to type. Call wait.`;
+			case "input": {
+				const screen = await this.#readScreenSafe(terminal.terminalId, STOP_OUTPUT_LINES);
+				const hint = this.#inputPromptHint(terminal, session, options.passwordRejected);
+				return screen ? `${hint}\n\n${screen}` : hint;
+			}
 			case "busy": {
 				const running = session.running;
 				return running
@@ -441,8 +596,8 @@ export class TerminalTool implements AgentTool<typeof terminalSchema, TerminalTo
 					: `${terminal.terminalId} is running a command the user typed. Call wait, or open another session.`;
 			}
 			case "starting": {
-				const screen = await this.host.readText(terminal.terminalId, STOP_OUTPUT_LINES);
-				return `${terminal.terminalId}'s shell has not reported ready. Sessions need bash, zsh, or another POSIX shell; read shows what the terminal says.${screen ? `\n\n${screen}` : ""}`;
+				const screen = await this.#readScreenSafe(terminal.terminalId, STOP_OUTPUT_LINES);
+				return `${terminal.terminalId}'s shell has not reported ready. Sessions need bash, zsh, or another POSIX shell; use send if it is waiting on a login menu or prompt, or read to inspect the screen.${screen ? `\n\n${screen}` : ""}`;
 			}
 			default:
 				return `${terminal.terminalId} is ready.`;

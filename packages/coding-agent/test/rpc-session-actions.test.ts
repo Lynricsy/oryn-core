@@ -94,20 +94,16 @@ afterEach(async () => {
 });
 
 describe("applyRpcSetPrewalk", () => {
-	it("arms the resolved smol model and steers the plan nudge", () => {
+	it("arms the resolved smol model and leaves the plan nudge for after the first turn", () => {
 		expect(applyRpcSetPrewalk(session, true)).toEqual({ enabled: true });
 		expect(session.getPrewalkState()?.target.id).toBe("claude-sonnet-4-5");
-		const nudges = session.agent
-			.peekSteeringQueue()
-			.filter(message => message.role === "custom" && message.customType === "prewalk-plan");
-		expect(nudges).toHaveLength(1);
+		expect(session.agent.peekSteeringQueue()).toHaveLength(0);
 	});
 
-	it("disarms a pending prewalk and pulls the queued nudge", () => {
+	it("disarms a pending prewalk", () => {
 		applyRpcSetPrewalk(session, true);
 		expect(applyRpcSetPrewalk(session, false)).toEqual({ enabled: false });
 		expect(session.getPrewalkState()).toBeUndefined();
-		expect(session.agent.peekSteeringQueue()).toHaveLength(0);
 	});
 
 	it("disarm is idempotent when nothing is armed", () => {

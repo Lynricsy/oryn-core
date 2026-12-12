@@ -78,7 +78,6 @@ import type { TodoItem, TodoPhase } from "@oh-my-pi/pi-coding-agent/tools/detail
 
 type Assert<T extends true> = T;
 type Leaf = string | number | boolean | null;
-type KeysOf<T> = T extends unknown ? keyof T : never;
 type RequiredKeysOf<T> = { [K in keyof T]-?: {} extends Pick<T, K> ? never : K }[keyof T];
 type Element<T> = T extends readonly (infer E)[] ? E : never;
 /** String enum members compare by value: `Effort.High` and `"high"` are the same wire value. */
