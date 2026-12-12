@@ -33,6 +33,7 @@ import gitDoc from "../prompts/internal-urls/git.md" with { type: "text" };
 import gitReferenceDoc from "../prompts/internal-urls/git-reference.md" with { type: "text" };
 import { contentTypeForPath, formatDirectoryListing } from "./filesystem-resource";
 import { resolveCwd } from "./forge-diff";
+import { resolveGitUrlCwd } from "./oryn-git-repo";
 import type {
 	InternalResource,
 	InternalUrl,
@@ -1114,7 +1115,7 @@ export class GitProtocolHandler implements ProtocolHandler {
 
 	async resolve(url: InternalUrl, context?: ResolveContext): Promise<InternalResource<string | Buffer>> {
 		const parsed = parseGitUrl(url);
-		const cwd = resolveCwd(context);
+		const cwd = resolveGitUrlCwd(url, context);
 		const repo = vcs.git(cwd);
 		if (!repo) {
 			throw new Error(`git:// requires a git repository (not found from '${cwd}')`);

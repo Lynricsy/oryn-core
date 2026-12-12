@@ -5663,6 +5663,7 @@ export async function runRpcMode(session: AgentSession, options: RpcModeOptions 
 					mentionSessionId = sessionId;
 					mentionEngine = new UnifiedMentionEngine({
 						getBasePath: () => session.sessionManager.getCwd(),
+						additionalRoots: () => session.sessionManager.getAdditionalDirectories(),
 						getCurrentSessionId: () => sessionId,
 						models: {
 							source: createModelBrowserSource(session.settings),
