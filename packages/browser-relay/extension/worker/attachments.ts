@@ -131,6 +131,13 @@ export function releaseLink(origin: RelayLink): void {
 	}
 }
 
+/** Oryn: the tabs `origin` holds now. A cloud link outlives many hellos, and each must report what it already holds. */
+export function heldTabs(origin: RelayLink): number[] {
+	const tabs: number[] = [];
+	for (const [tabId, tab] of shared) if (tab.holders.has(origin)) tabs.push(tabId);
+	return tabs;
+}
+
 /** Chrome ended tab `tabId`'s attachment (`chrome.debugger.onDetach`): drop its holders; whether a holder's detach did. */
 export function attachmentEnded(tabId: number): boolean {
 	shared.delete(tabId);

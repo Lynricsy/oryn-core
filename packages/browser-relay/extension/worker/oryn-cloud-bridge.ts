@@ -7,15 +7,12 @@ import type { ExtToRelayMessage } from "../../../coding-agent/src/tools/browser/
 import { loadCloudConfig, OrynCloudClient } from "../oryn-cloud";
 import type { ApprovalDecision } from "../policy";
 import { detachTab, releaseLink } from "./attachments";
-import { buildHello, connectRelay, disconnectRelay, type RelayLink, relayStatus, setRelayEventInterceptor } from "./relay";
+import { buildCloudHello, CloudLink } from "./oryn-cloud-link";
+import { connectRelay, disconnectRelay, relayStatus, setRelayEventInterceptor } from "./relay";
 import { runRelayRpc } from "./relay-rpc";
 import { snapshot } from "./tabs";
 
-/** 云端模式的一个链路纪元：经它附加的标签页记在它名下，离开云端模式时一并释放。 */
-class CloudLink implements RelayLink {
-	open = true;
-}
-
+/** 当前云端纪元；离开云端模式时释放它附加的标签页。 */
 let cloudLink = new CloudLink();
 
 /** 结束当前云端纪元（释放它附加的标签页），之后的请求落在新纪元上。 */
@@ -35,7 +32,7 @@ async function setBadgeRaw(text: string, color: string): Promise<void> {
 }
 
 const cloud = new OrynCloudClient({
-	buildFullHello: () => buildHello(cloudLink) as Promise<Extract<ExtToRelayMessage, { t: "hello" }>>,
+	buildFullHello: () => buildCloudHello(cloudLink),
 	executeRpc: rpc => runRelayRpc(rpc, cloudLink),
 	detachAndUngroup: async tabId => {
 		await detachTab(tabId, cloudLink).catch(() => {});
