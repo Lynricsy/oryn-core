@@ -5,6 +5,12 @@
 ### Fixed
 
 - The overview and per-model cache hit rates count cache writes in the total prompt size.
+## [19.5.1] - 2026-12-11
+
+### Fixed
+
+- Fixed uneven trend chart alignment across tiles in the same row of the stats overview, including tiles without hints ([#22432](https://github.com/can1357/oh-my-pi/pull/22432) by [@sincerefly](https://github.com/sincerefly)).
+
 ## [19.4.10] - 2026-12-09
 
 ### Fixed

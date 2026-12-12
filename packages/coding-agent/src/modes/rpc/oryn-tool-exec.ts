@@ -19,7 +19,6 @@ import {
 	type AgentToolResult,
 	validateAgentToolArguments,
 } from "@oh-my-pi/pi-agent-core";
-import type { ImageContent, TextContent } from "@oh-my-pi/pi-ai";
 import { toolWireSchema } from "@oh-my-pi/pi-ai/utils/schema";
 import { isRecord } from "@oh-my-pi/pi-utils";
 import { INTENT_FIELD } from "@oh-my-pi/pi-wire";
@@ -51,7 +50,7 @@ export interface OrynToolDef {
 }
 
 export interface OrynToolCallResult {
-	content: (TextContent | ImageContent)[];
+	content: AgentToolResult["content"];
 	details?: unknown;
 	isError?: boolean;
 }

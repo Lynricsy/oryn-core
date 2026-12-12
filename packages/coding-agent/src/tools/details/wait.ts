@@ -23,6 +23,8 @@ export interface JobSnapshot {
 	/** True while a scheduled job is waiting for an execution slot. */
 	queued?: boolean;
 	label: string;
+	/** The shell step executing when sampled, or the final step of a settled command. */
+	step?: string;
 	/** What the job is for, in the model's words (a process job's `label` is its command line). */
 	intent?: string;
 	durationMs: number;

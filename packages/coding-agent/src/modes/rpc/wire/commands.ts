@@ -47,7 +47,7 @@ export const rpcCommands: readonly RpcCommandSpec[] = [
 	{
 		name: "get_mention_candidates",
 		doc: "Complete a composer mention in the current session. Oryn: `lock` keeps the results to one category (the palette's scope); a bare `@` defaults to `files`.",
-		params: { token: "string", "lock?": "'files' | 'models' | 'chat' | 'vcs' | 'mcp' | 'ssh' | 'secrets'" },
+		params: { token: "string", "lock?": "'files' | 'models' | 'chat' | 'vcs' | 'integrations' | 'ssh' | 'secrets'" },
 		result: { items: "MentionCandidate[]" },
 	},
 	{

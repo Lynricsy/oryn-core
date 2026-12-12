@@ -210,8 +210,10 @@ const MEMORY_SNAPSHOT_ENTRY_TYPE = "memory-snapshot";
 
 // The memory root is recorded with the snapshot: a session moved to another project must not reuse the old one.
 // Records written by builds without user notes carry no `notes`.
-interface PersistedMemoryToolDeveloperInstructionsSnapshot
-	extends Omit<MemoryToolDeveloperInstructionsSnapshot, "notes"> {
+interface PersistedMemoryToolDeveloperInstructionsSnapshot extends Omit<
+	MemoryToolDeveloperInstructionsSnapshot,
+	"notes"
+> {
 	root: string;
 	notes?: string;
 }

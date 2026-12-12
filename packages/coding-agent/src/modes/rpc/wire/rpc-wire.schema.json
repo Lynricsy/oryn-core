@@ -1239,6 +1239,40 @@
 			"description": "Inline image; also the shape hosts send with prompts.",
 			"x-open": true
 		},
+		"AudioContent": {
+			"type": "object",
+			"properties": {
+				"type": {
+					"const": "audio"
+				},
+				"data": {
+					"type": "string",
+					"description": "Base64-encoded audio bytes."
+				},
+				"mimeType": {
+					"type": "string"
+				},
+				"format": {
+					"type": "string"
+				},
+				"sampleRate": {
+					"type": "number"
+				},
+				"durationSeconds": {
+					"type": "number"
+				},
+				"sourcePath": {
+					"type": "string"
+				}
+			},
+			"required": [
+				"type",
+				"data",
+				"mimeType"
+			],
+			"description": "Inline audio attachment carried in user or tool-result messages.",
+			"x-open": true
+		},
 		"ToolCall": {
 			"type": "object",
 			"properties": {
@@ -1332,6 +1366,9 @@
 				},
 				{
 					"$ref": "#/$defs/ImageContent"
+				},
+				{
+					"$ref": "#/$defs/AudioContent"
 				}
 			]
 		},
@@ -2359,7 +2396,8 @@
 				"medium",
 				"high",
 				"xhigh",
-				"max"
+				"max",
+				"persistent"
 			],
 			"type": "string"
 		},
@@ -2372,7 +2410,8 @@
 				"medium",
 				"high",
 				"xhigh",
-				"max"
+				"max",
+				"persistent"
 			],
 			"type": "string",
 			"description": "Thinking selector; `inherit` defers to a higher-level selector."
@@ -2387,7 +2426,8 @@
 				"medium",
 				"high",
 				"xhigh",
-				"max"
+				"max",
+				"persistent"
 			],
 			"type": "string",
 			"description": "User-configured thinking selector, including automatic selection."
@@ -3712,6 +3752,12 @@
 					"type": "array",
 					"items": {
 						"$ref": "#/$defs/ImageContent"
+					}
+				},
+				"audios": {
+					"type": "array",
+					"items": {
+						"$ref": "#/$defs/AudioContent"
 					}
 				}
 			},
@@ -6179,6 +6225,10 @@
 					"type": "integer",
 					"description": "Leading options that get a marker; trailing ones are actions. Defaults to all options when `selectionMarker` is set."
 				},
+				"approval": {
+					"type": "boolean",
+					"description": "The select asks for a permission (such as a tool approval), not an answer. Omitted otherwise."
+				},
 				"timeout": {
 					"type": "integer"
 				}
@@ -7734,7 +7784,7 @@
 						"models",
 						"chat",
 						"vcs",
-						"mcp",
+						"integrations",
 						"ssh",
 						"secrets"
 					],

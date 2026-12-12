@@ -379,6 +379,7 @@ export class RemoteAgentSession implements AgentViewSession {
 			getBranch: fromId => this.#entryIndex.pathTo(fromId),
 			getLeafId: () => this.#entryIndex.leafId(),
 			getCompactionCount: () => this.#entryIndex.compactionCount(),
+			getAssistantCacheStatistics: () => this.#entryIndex.assistantCacheUsage(),
 			getConversationTip: () => conversationTip(this.#entries, this.#entryIndex.branchView()),
 			appendCustomEntry: (customType, data) => this.#appendCustomEntry(customType, data),
 			flush: () => this.#command("flushSession"),
@@ -701,8 +702,8 @@ export class RemoteAgentSession implements AgentViewSession {
 		return this.#view.advisorUsingSubscription;
 	}
 
-	fetchUsageReports(signal?: AbortSignal): Promise<UsageReport[] | null> {
-		return this.#command("fetchUsageReports", signal);
+	fetchUsageReports(signal?: AbortSignal, background?: boolean): Promise<UsageReport[] | null> {
+		return this.#command("fetchUsageReports", signal, background);
 	}
 
 	getAsyncJobSnapshot(options?: AsyncJobSnapshotOptions): AsyncJobSnapshot | null {
