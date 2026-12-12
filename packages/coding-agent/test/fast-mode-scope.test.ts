@@ -233,8 +233,9 @@ describe("/fast targets the current model's service-tier family", () => {
 		expect([openai.isFastModeSupported(), openai.isUltrafastModeSupported()]).toEqual([true, true]);
 		await openai.dispose();
 
+		// Ultrafast on a priority-only Codex model falls back to Fast, so the setter accepts it.
 		const priorityOnly = createSession(codexModel(["priority"]));
-		expect([priorityOnly.isFastModeSupported(), priorityOnly.isUltrafastModeSupported()]).toEqual([true, false]);
+		expect([priorityOnly.isFastModeSupported(), priorityOnly.isUltrafastModeSupported()]).toEqual([true, true]);
 		await priorityOnly.dispose();
 
 		const ultrafastOnly = createSession(codexModel(["ultrafast"]));

@@ -11,6 +11,7 @@ import { AuthStorage } from "@oh-my-pi/pi-coding-agent/session/auth-storage";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import {
 	cfgCompactionIdleEnabled,
+	cfgCompactionIdleMethodOrder,
 	cfgCompactionIdleThresholdTokens,
 	cfgCompactionIdleTimeoutSeconds,
 } from "@oh-my-pi/pi-coding-agent/session/context-settings";
@@ -24,7 +25,7 @@ import {
 // （扩展命令流式中也立即执行），用来在流式期间确定性地提交输入。
 // ORYN_COMPOSER_PREDICTIONS="1"：打开 `composer.predictions`；预测的旁路请求同样由脚本模型回答 "ok"。
 // ORYN_RPC_UI="1"：按 `--mode rpc-ui` 运行（传 setToolUIContext）。
-// ORYN_IDLE_COMPACTION="1"：打开空闲压缩，阈值 1 token、延迟 1 小时（测试期间不会真的压缩）。
+// ORYN_IDLE_COMPACTION="1"：打开空闲压缩（handoff），阈值 1 token、延迟 1 小时（测试期间不会真的压缩）。
 const cwd = process.cwd();
 const authStorage = await AuthStorage.create(path.join(cwd, "auth.db"));
 authStorage.keys.setRuntime("anthropic", "test-key");
@@ -37,6 +38,8 @@ if (Bun.env.ORYN_IDLE_COMPACTION === "1") {
 	cfgCompactionIdleEnabled.set(settings, true);
 	cfgCompactionIdleThresholdTokens.set(settings, 1);
 	cfgCompactionIdleTimeoutSeconds.set(settings, 3600);
+	// 上游 19.5 起缺省的空闲方法不需热前缀（冷恢复时才跑），handoff 才排空闲定时器。
+	cfgCompactionIdleMethodOrder.set(settings, ["handoff"]);
 }
 const firstTurnGate = Promise.withResolvers<void>();
 if (Bun.env.ORYN_RPC_HOLD_FIRST_TURN !== "1") firstTurnGate.resolve();

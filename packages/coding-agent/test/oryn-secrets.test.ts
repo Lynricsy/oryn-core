@@ -74,7 +74,6 @@ describe("oryn_register_secret / oryn_unregister_secret", () => {
 				"secrets.enabled": "auto",
 				"compaction.enabled": false,
 				"retry.enabled": false,
-				"async.enabled": false,
 				"tools.commands": false,
 				...overrides,
 			}),

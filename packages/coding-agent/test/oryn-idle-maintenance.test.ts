@@ -52,6 +52,8 @@ function fakeSession(promptCacheEntry?: { touchedAt: number; tier: "short" | "lo
 	const state = {
 		settings: Settings.isolated({
 			"compaction.idleEnabled": true,
+			// 上游 19.5 起缺省的空闲方法（spotlight、shake）不需热前缀、改在冷恢复时跑；用 handoff 才会排空闲定时器。
+			"compaction.idleMethodOrder": ["handoff"],
 			"compaction.idleThresholdTokens": 1,
 			"compaction.idleTimeoutSeconds": IDLE_TIMEOUT_MS / 1000,
 			"recap.enabled": true,
@@ -77,6 +79,7 @@ function fakeSession(promptCacheEntry?: { touchedAt: number; tier: "short" | "lo
 		getTodoPhases: () => [],
 		runIdleCompaction: vi.fn(() => compaction.promise),
 		runEphemeralTurn: vi.fn(async () => ({ replyText: "recap" })),
+		isSpotlightCompactionAvailable: () => true,
 	};
 	const emit = (event: AgentSessionEvent) => {
 		for (const listener of listeners) listener(event);

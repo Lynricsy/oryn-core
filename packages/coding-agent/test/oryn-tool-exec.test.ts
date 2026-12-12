@@ -50,6 +50,8 @@ class CliRpc {
 					NO_COLOR: "1",
 					PI_NO_PTY: "1",
 					PI_NOTIFICATIONS: "off",
+					// 上游 19.5 起 edit.mode 缺省为 sloppy；本测试用 hashline 锚点改文件。
+					PI_EDIT_VARIANT: "hashline",
 					AWS_EC2_METADATA_DISABLED: "true",
 				},
 				stdin: "pipe",
