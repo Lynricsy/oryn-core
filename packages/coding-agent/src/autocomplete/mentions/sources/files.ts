@@ -15,6 +15,7 @@ import { fuzzyFind } from "@oh-my-pi/pi-natives";
 import { currentTheme } from "@oh-my-pi/pi-tui/theme/runtime";
 import { isOsJunkName } from "../../os-junk";
 import { subsequenceMatch } from "../../tokens";
+import { matchExtraRoot, searchExtraRoots } from "./oryn-extra-roots";
 import {
 	bestMatchTier,
 	MATCH_TIER,
@@ -38,6 +39,8 @@ export interface FilesMentionHost {
 	readonly getBasePath: () => string;
 	readonly dirtyFiles?: () => ReadonlySet<string>;
 	readonly recentFiles?: () => readonly string[];
+	/** Oryn：会话的额外工作区根（关联仓库），`@` 搜索也覆盖它们。 */
+	readonly additionalRoots?: () => readonly string[];
 }
 
 function expandHomePath(filePath: string): string {
@@ -89,6 +92,8 @@ function buildFileItem(
 		dirty?: boolean;
 		recent?: boolean;
 		lineSuffix?: string;
+		/** Oryn：额外根里的条目以 `<根目录名>/<路径>` 展示，插入文本仍用相对 cwd 的路径。 */
+		shownPath?: string;
 	},
 ): MentionItem {
 	const cleanPath = displayPath.endsWith("/") ? displayPath.slice(0, -1) : displayPath;
@@ -100,8 +105,8 @@ function buildFileItem(
 		quoted: options.quoted,
 		lineSuffix: options.lineSuffix,
 	});
-	const label = `${baseName}${options.isDirectory ? "/" : ""}${!options.isDirectory && options.lineSuffix ? options.lineSuffix : ""}`;
-	const detail = parentDir === "." ? "" : parentDir;
+	const label = `${options.shownPath ?? baseName}${options.isDirectory ? "/" : ""}${!options.isDirectory && options.lineSuffix ? options.lineSuffix : ""}`;
+	const detail = options.shownPath || parentDir === "." ? "" : parentDir;
 	const facts: Record<string, string> = {};
 	if (options.dirty) facts.right = "dirty";
 	else if (options.recent) facts.right = "recent";
@@ -115,7 +120,7 @@ function buildFileItem(
 		appendSpace: !options.isDirectory,
 		isDirectory: options.isDirectory,
 		label,
-		description: cleanPath,
+		description: options.shownPath ?? cleanPath,
 		nativeDetail: detail,
 		state: options.dirty ? "dirty" : options.recent ? "recent" : undefined,
 		icon: currentTheme().symbols.symbol(options.isDirectory ? "mention.folder" : "mention.file"),
@@ -163,6 +168,7 @@ export class FilesMentionSource implements MentionSource {
 	 */
 	isKnownDirSync(head: string): boolean {
 		if (!head || head.includes("\0")) return false;
+		if (matchExtraRoot(head, this.#host.additionalRoots?.() ?? [])) return true;
 		const base = this.#host.getBasePath();
 		const cachedDir = this.#dirCache.get(base);
 		const now = Date.now();
@@ -462,16 +468,32 @@ export class FilesMentionSource implements MentionSource {
 		}
 		if (signal.aborted) return null;
 
-		const fuzzyPromise = fuzzyFind({
-			query: fuzzyQuery,
-			path: searchPath,
-			maxResults: 60,
-			hidden: true,
-			gitignore: true,
-			cache: true,
+		// Oryn：额外工作区根与主搜索并行；查询第一段是某个根的目录名时只在该根里搜，结果代替主搜索。
+		const extraRoots = this.#host.additionalRoots?.() ?? [];
+		const firstSlash = trimmed.indexOf("/");
+		const scopedRoot =
+			displayBase || firstSlash <= 0 ? undefined : matchExtraRoot(trimmed.slice(0, firstSlash), extraRoots);
+		const extraPromise = searchExtraRoots({
+			roots: scopedRoot ? [scopedRoot] : extraRoots,
+			base,
+			query: scopedRoot ? trimmed.slice(firstSlash + 1) : trimmed,
+			limit: MAX_FILE_ITEMS,
 			timeoutMs: FUZZY_TIMEOUT_MS,
 			signal,
-		}).catch(() => ({ matches: [] as Array<{ path: string; isDirectory: boolean }> }));
+		});
+
+		const fuzzyPromise = scopedRoot
+			? Promise.resolve({ matches: [] as Array<{ path: string; isDirectory: boolean }> })
+			: fuzzyFind({
+					query: fuzzyQuery,
+					path: searchPath,
+					maxResults: 60,
+					hidden: true,
+					gitignore: true,
+					cache: true,
+					timeoutMs: FUZZY_TIMEOUT_MS,
+					signal,
+				}).catch(() => ({ matches: [] as Array<{ path: string; isDirectory: boolean }> }));
 
 		// If fuzzyFind takes longer than PARTIAL_DELAY_MS, report immediate directory matches first.
 		const settledFast = await Promise.race([
@@ -550,6 +572,23 @@ export class FilesMentionSource implements MentionSource {
 			const bBoost = b.state === "dirty" ? 0 : b.state === "recent" ? 1 : 2;
 			return aBoost - bBoost;
 		});
+
+		// Oryn：额外根的结果接在主结果之后，总数不超过 MAX_FILE_ITEMS。
+		const extraMatches = await extraPromise;
+		if (signal.aborted) return null;
+		for (const match of extraMatches) {
+			if (items.length >= MAX_FILE_ITEMS) break;
+			if (seen.has(match.relativePath)) continue;
+			items.push(
+				buildFileItem(match.relativePath, {
+					isDirectory: match.isDirectory,
+					quoted: Boolean(q.quoted),
+					tier: classifyFileTier(trimmed, match.shownPath, path.posix.basename(match.shownPath)),
+					lineSuffix: q.fileLineSuffix,
+					shownPath: match.shownPath,
+				}),
+			);
+		}
 
 		const bestTier = bestMatchTier(items);
 		return {

@@ -45,6 +45,8 @@ export interface UnifiedMentionEngineOptions {
 	readonly models?: ModelsMentionHost;
 	readonly secrets?: SecretsMentionHost;
 	readonly recentFiles?: () => readonly string[];
+	/** Oryn：会话的额外工作区根（关联仓库），文件提及也搜索它们。 */
+	readonly additionalRoots?: () => readonly string[];
 	/** Custom sources for testing; overrides default built-in sources when supplied. */
 	readonly sources?: readonly MentionSource[];
 }
@@ -88,6 +90,7 @@ export class UnifiedMentionEngine {
 			getBasePath: options.getBasePath,
 			dirtyFiles: () => gitRefs.dirtyFiles(),
 			recentFiles: options.recentFiles,
+			additionalRoots: options.additionalRoots,
 		});
 		const chatSource = new ChatMentionSource({
 			getCwd: options.getBasePath,
