@@ -70,7 +70,7 @@ const todoSchema = type({
 	// an op that ignores it (e.g. `view`) must not be a hard schema rejection.
 	"items?": type("string").array().describe("tasks for flat init or append"),
 	// Ignored outside `init`, like a stray `items`: a model that fills it on another op must not lose the call.
-	"title?": type("string").describe("init only: new session title, only when the goal changed"),
+	"title?": type("string").describe("init only: session title, not a task label; omit unless switching subjects"),
 });
 
 type TodoParams = TodoSchema;
