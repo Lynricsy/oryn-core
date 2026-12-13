@@ -3531,6 +3531,10 @@ export async function runRpcMode(session: AgentSession, options: RpcModeOptions 
 			case "switch_session":
 			case "branch":
 			case "fork": {
+				// RPC 不像 TUI 那样交接 vibe 的 worker 和工具集。切换前先拒绝，不能把只读工具带到目标会话。
+				if (vibeModeController.enabled && (command.type === "switch_session" || command.type === "branch")) {
+					return error(id, command.type, "Exit vibe mode first.");
+				}
 				// Fast refusal before the goal controller voids a waiting continuation;
 				// fork() repeats the check after each of its own awaits.
 				if (command.type === "fork" && session.isBusyForSnapshot) {
@@ -3705,6 +3709,8 @@ export async function runRpcMode(session: AgentSession, options: RpcModeOptions 
 				const requestedModel = await resolveRequestedRpcModel(session, command);
 				// Validation first, as for the other session changes.
 				const target = await findRpcOpenSessionTarget(session, command);
+				if (!target.alreadyOpen && vibeModeController.enabled)
+					return error(id, command.type, "Exit vibe mode first.");
 				const request = await planModelController.resolveOpenSessionRequest(target, {
 					model: requestedModel,
 					thinkingLevel: command.thinkingLevel,

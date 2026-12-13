@@ -210,6 +210,8 @@ Precise mode uses the same automatic corrections as the TUI. It starts off, pers
 
 When opening by `sessionDir` alone, an explicit precise mode selection on the active branch counts as resumable even before the first message. Other empty startup files are still skipped.
 
+Exit vibe mode before `switch_session`, `branch`, or opening another session with `open_session`. Reopening the current session with `open_session` is still allowed. A refused switch leaves the original workers and tools in place.
+
 `guided_goal` starts one interview, not a persistent mode toggle. Omit `initial` to ask for an objective. A successful `{ started: true }` means the synthetic developer message was admitted or queued, not that a goal has been created. Do not send a second `prompt` or `set_goal`. A non-blank `initial` supplies the automatic title for an unnamed session, subject to the usual title settings. The interview cannot start in precise mode.
 
 ### Oryn: UI-command parity

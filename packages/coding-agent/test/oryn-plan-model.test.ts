@@ -187,6 +187,42 @@ test("precise mode follows the active branch across process restarts and session
 	expect(resumed.frames.some(frame => frame.type === "config_update")).toBe(true);
 }, 60_000);
 
+test("vibe refuses to leave its session until disabled, then restores precise with writable tools", async () => {
+	const rpc = await start();
+	const tools = async () => {
+		const result = await rpc.data<{ tools: { name: string }[] }>({ type: "get_active_tools" });
+		return result.tools.map(tool => tool.name).sort();
+	};
+	await rpc.data({ type: "set_precise_mode", enabled: true });
+	const a = await rpc.state();
+	if (!a.sessionFile) throw new Error("expected a persisted session");
+	const original = await tools();
+	expect(original).toContain("write");
+	await rpc.data({ type: "new_session" });
+	const b = await rpc.state();
+	await rpc.data({ type: "set_vibe_mode", enabled: true });
+	const restricted = await tools();
+	expect(restricted).not.toContain("write");
+	const open = { type: "open_session", sessionDir: path.dirname(a.sessionFile), sessionId: a.sessionId };
+	// 重绑当前会话是幂等操作，不应被误拒或中断现有工作。
+	await rpc.data({ ...open, sessionId: b.sessionId });
+	for (const command of [
+		open,
+		{ type: "switch_session", sessionPath: a.sessionFile },
+		{ type: "branch", entryId: "e1" },
+	]) {
+		expect(await rpc.send(command)).toMatchObject({ success: false, error: "Exit vibe mode first." });
+		expect(await rpc.state()).toMatchObject({ sessionId: b.sessionId, preciseModeEnabled: false });
+		expect(await rpc.data({ type: "get_vibe_mode" })).toMatchObject({ enabled: true });
+		expect(await tools()).toEqual(restricted);
+	}
+	await rpc.data({ type: "set_vibe_mode", enabled: false });
+	await rpc.data(open);
+	expect(await rpc.state()).toMatchObject({ sessionId: a.sessionId, preciseModeEnabled: true });
+	expect(await rpc.data({ type: "get_vibe_mode" })).toMatchObject({ enabled: false });
+	expect(await tools()).toEqual(original);
+}, 60_000);
+
 describe("RPC plan mode model switching", () => {
 	test("switches to plan role model and thinking level on enter, restores on exit, and preserves oryn-model-source", async () => {
 		const rpc = await start({

@@ -43,7 +43,9 @@ export class OrynPreciseModeController {
 	/** 只读活动分支，不能把恢复操作再次记入日志。切换会话时旧会话的 goal / plan 可能尚未清除。 */
 	restore(scope: "session" | "leaf" = "session"): void {
 		const last = this.session.sessionManager.getBranchView().findLast(entry => entry.type === "mode_change");
-		const enabled = last?.mode === "precise" && !this.session.restrictToolNames;
+		// 扩展也能直接切换会话，不能在仍受 vibe 工具集约束时激活精确模式。
+		const enabled =
+			last?.mode === "precise" && !this.session.restrictToolNames && !this.session.getVibeModeState()?.enabled;
 		if (enabled && scope === "leaf" && !this.enabled && this.#conflict()) return;
 		const changed = enabled !== this.enabled;
 		// 两个开启精准模式的会话之间切换也要清零上一轮的纠偏次数。
