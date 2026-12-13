@@ -17,6 +17,21 @@ export type { DaemonRestartPolicy, ProcSpec, UnitPolicy, UnitScope, UnitSnapshot
 export const DAEMON_PROTOCOL_VERSION = 1;
 /** Hidden CLI selector that runs the daemon. */
 export const DAEMON_WORKER_ARG = "__omp_worker_daemon";
+
+/**
+ * Platforms where a daemon upgrade must exit and respawn under a fresh PID
+ * rather than replacing its image in place via `execve`.
+ *
+ * - Windows has no `execve`.
+ * - macOS 26+ pins kernel Local Network TCC decisions to the daemon's original
+ *   process identity / launchd responsibility chain; an in-place `execve`
+ *   retains the pre-upgrade PID and start time forever, leaving daemon-spawned
+ *   MCP servers permanently blocked with `EHOSTUNREACH` even when the upgraded
+ *   app bundle is Allowed.
+ */
+export function daemonUsesRespawnUpgrade(platform: NodeJS.Platform = process.platform): boolean {
+	return platform === "win32" || platform === "darwin";
+}
 /** `host:port`; makes the daemon listen on, and clients dial, loopback TCP instead of the local IPC endpoint. */
 export const DAEMON_TCP_ENV = "OMP_DAEMON_TCP";
 /** Runtime directory override, for smoke tests and isolated consumers. */

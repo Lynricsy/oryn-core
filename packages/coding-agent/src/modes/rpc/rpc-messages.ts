@@ -29,12 +29,21 @@ export interface RpcMessageSnapshot {
 	sessionId: string;
 	leafId: string | null;
 	messageCount: number;
+	bodyRevision?: number;
 }
 
 export interface RpcMessagesPage {
 	messages: AgentMessage[];
 	nextCursor?: string;
 	totalMessages: number;
+	/** Authoritative session identity of this page snapshot. */
+	sessionId?: string;
+	/** Authoritative SessionManager.bodyRevision of this page snapshot. */
+	bodyRevision?: number;
+	/** True when this page begins strictly after a requested `afterEntryId` anchor. */
+	incremental?: boolean;
+	/** Present on the first page when `afterEntryId` was supplied: whether the anchor exists on the active branch. */
+	anchorFound?: boolean;
 }
 
 interface RpcMessageCursorPayload extends RpcMessageSnapshot {
@@ -45,6 +54,9 @@ interface RpcMessageCursorPayload extends RpcMessageSnapshot {
 export interface RpcMessagesPageOptions {
 	cursor?: string;
 	limit?: number;
+	afterEntryId?: string;
+	expectedSessionId?: string;
+	expectedBodyRevision?: number;
 }
 
 /** Attach persisted tree node ids to committed conversation messages on the RPC wire. */
@@ -102,7 +114,7 @@ function decodeCursor(cursor: string): RpcMessageCursorPayload {
 		throw new Error("Invalid RPC message cursor");
 	}
 	if (!isRecord(value)) throw new Error("Invalid RPC message cursor");
-	const { version, sessionId, leafId, messageCount, offset } = value;
+	const { version, sessionId, leafId, messageCount, bodyRevision, offset } = value;
 	if (
 		version !== 1 ||
 		typeof sessionId !== "string" ||
@@ -112,20 +124,30 @@ function decodeCursor(cursor: string): RpcMessageCursorPayload {
 		typeof messageCount !== "number" ||
 		!Number.isSafeInteger(messageCount) ||
 		messageCount < 0 ||
+		(bodyRevision !== undefined &&
+			(typeof bodyRevision !== "number" || !Number.isSafeInteger(bodyRevision) || bodyRevision < 0)) ||
 		typeof offset !== "number" ||
 		!Number.isSafeInteger(offset) ||
 		offset < 0 ||
 		offset > messageCount
 	)
 		throw new Error("Invalid RPC message cursor");
-	return { version, sessionId, leafId, messageCount, offset };
+	return {
+		version,
+		sessionId,
+		leafId,
+		messageCount,
+		...(bodyRevision !== undefined ? { bodyRevision } : {}),
+		offset,
+	};
 }
 
 function sameSnapshot(cursor: RpcMessageCursorPayload, snapshot: RpcMessageSnapshot): boolean {
 	return (
 		cursor.sessionId === snapshot.sessionId &&
 		cursor.leafId === snapshot.leafId &&
-		cursor.messageCount === snapshot.messageCount
+		cursor.messageCount === snapshot.messageCount &&
+		cursor.bodyRevision === snapshot.bodyRevision
 	);
 }
 
@@ -141,11 +163,36 @@ export function pageRpcMessages(
 	if (!Number.isSafeInteger(limit) || limit < 1 || limit > MAX_RPC_MESSAGE_PAGE_LIMIT)
 		throw new Error(`RPC message page limit must be between 1 and ${MAX_RPC_MESSAGE_PAGE_LIMIT}`);
 	let offset = 0;
+	let incremental: boolean | undefined;
+	let anchorFound: boolean | undefined;
 	if (options.cursor !== undefined) {
 		const cursor = decodeCursor(options.cursor);
 		if (!sameSnapshot(cursor, snapshot))
 			throw new RpcMessagesPageError(RPC_MESSAGES_PAGE_STALE_ERROR, "stale_cursor");
 		offset = cursor.offset;
+	} else if (typeof options.afterEntryId === "string" && options.afterEntryId.length > 0) {
+		const sessionMatches =
+			options.expectedSessionId === undefined || options.expectedSessionId === snapshot.sessionId;
+		const revisionMatches =
+			options.expectedBodyRevision === undefined || options.expectedBodyRevision === snapshot.bodyRevision;
+		let anchorIndex = -1;
+		if (sessionMatches && revisionMatches) {
+			for (let i = messages.length - 1; i >= 0; i--) {
+				if ((messages[i] as { entryId?: unknown }).entryId === options.afterEntryId) {
+					anchorIndex = i;
+					break;
+				}
+			}
+		}
+		if (anchorIndex >= 0) {
+			offset = anchorIndex + 1;
+			incremental = true;
+			anchorFound = true;
+		} else {
+			offset = 0;
+			incremental = false;
+			anchorFound = false;
+		}
 	}
 
 	const page: AgentMessage[] = [];
@@ -163,5 +210,9 @@ export function pageRpcMessages(
 		messages: page,
 		...(nextOffset < messages.length ? { nextCursor: encodeCursor(snapshot, nextOffset) } : {}),
 		totalMessages: messages.length,
+		sessionId: snapshot.sessionId,
+		...(snapshot.bodyRevision !== undefined ? { bodyRevision: snapshot.bodyRevision } : {}),
+		...(incremental !== undefined ? { incremental } : {}),
+		...(anchorFound !== undefined ? { anchorFound } : {}),
 	};
 }
