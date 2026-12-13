@@ -93,7 +93,6 @@ import { CACHE_WARMING_MODES } from "../../session/cache-warmer";
 import type { NewSessionOptions, SessionEntry } from "../../session/session-entries";
 import {
 	assertSessionIdFormat,
-	findMostRecentNonEmptySession,
 	findRecentSessionContinuation,
 	resolveResumeTarget,
 } from "../../session/session-listing";
@@ -281,7 +280,7 @@ import { handleOrynMarkSessionStart, handleOrynSelectModel } from "./oryn-model-
 import { type OrynModelSourceData } from "./oryn-model-source";
 import { OrynPlanModelController } from "./oryn-plan-model";
 import { createOrynPlanExecutionTiers } from "./oryn-plan-tiers";
-import { OrynPreciseModeController } from "./oryn-precise";
+import { findRpcResumeFile, OrynPreciseModeController } from "./oryn-precise";
 import { handleOrynRegisterSecret, handleOrynUnregisterSecret } from "./oryn-secrets";
 import { OrynShellPseudoProjector } from "./oryn-shell-pseudo";
 import { OrynToolExecutor } from "./oryn-tool-exec";
@@ -1338,8 +1337,8 @@ export interface RpcOpenSessionTarget {
 /**
  * What `open_session` opens, checked before any session change.
  *
- * - `sessionDir` alone: the newest non-empty session there, or a fresh one there — the runtime equivalent of
- *   `--session-dir <dir> --continue`, so a host can bind a pre-spawned process to a conversation it keys by
+ * - `sessionDir` alone: the newest resumable session (including an explicit precise toggle), or a fresh one there.
+ *   As with `--session-dir <dir> --continue`, a host can bind a pre-spawned process to a conversation it keys by
  *   directory. Like `--continue`, it opens the copy the conversation went on in when that session moved off its
  *   file (see {@link findRecentSessionContinuation}).
  * - `sessionId`: the session with that id, found as `switch_session` finds it (only in `sessionDir` when given),
@@ -1362,7 +1361,7 @@ export async function findRpcOpenSessionTarget(
 	const current = path.resolve(session.sessionFile);
 	if (sessionId === undefined) {
 		if (dir === undefined) throw new Error("sessionDir or sessionId is required");
-		const recent = await findMostRecentNonEmptySession(dir);
+		const recent = await findRpcResumeFile(dir);
 		const resume = recent ? ((await findRecentSessionContinuation(recent))?.session.path ?? recent) : null;
 		const alreadyOpen = resume
 			? current === path.resolve(resume)

@@ -1,4 +1,7 @@
 import type { AgentSession } from "../../session/agent-session";
+import { isEmptySession, listSessions } from "../../session/session-listing";
+import { FileSessionStorage } from "../../session/session-storage";
+import { readActiveBranchFromFile } from "./oryn-plan-model";
 import { orynPlanModeConflict } from "./oryn-ui-parity";
 
 export type OrynPreciseRpcCommand =
@@ -8,6 +11,16 @@ export type OrynPreciseRpcCommand =
 export type OrynPreciseRpcResponse =
 	| { id?: string; type: "response"; command: "get_precise_mode"; success: true; data: { enabled: boolean } }
 	| { id?: string; type: "response"; command: "set_precise_mode"; success: true; data: { enabled: boolean } };
+
+/** Oryn 按目录恢复。首条消息前显式切换精确模式也是用户操作，不能像普通启动元数据一样跳过。 */
+export async function findRpcResumeFile(dir: string): Promise<string | null> {
+	for (const session of await listSessions(dir, new FileSessionStorage())) {
+		if (!isEmptySession(session)) return session.path;
+		const branch = await readActiveBranchFromFile(session.path);
+		if (branch.some(entry => entry.type === "mode_change" && entry.mode === "precise")) return session.path;
+	}
+	return null;
+}
 
 /** 只接管 RPC 的模式切换。纠偏、次数上限和退出时清零均由会话层负责。 */
 export class OrynPreciseModeController {

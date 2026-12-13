@@ -208,6 +208,8 @@ Check `get_state.preciseModeEnabled` before showing `/precise`. It is a boolean 
 
 Precise mode uses the same automatic corrections as the TUI. It starts off, persists on the active branch, and emits `config_update` when it changes; refresh `get_state` on that frame. Repeating the same setting adds no journal entry. A tool-free session rejects activation with `mode_unavailable_in_chat`. Precise mode and plan, vibe, or an active or paused goal are mutually exclusive: exit the current mode first.
 
+When opening by `sessionDir` alone, an explicit precise mode selection on the active branch counts as resumable even before the first message. Other empty startup files are still skipped.
+
 `guided_goal` starts one interview, not a persistent mode toggle. Omit `initial` to ask for an objective. A successful `{ started: true }` means the synthetic developer message was admitted or queued, not that a goal has been created. Do not send a second `prompt` or `set_goal`. A non-blank `initial` supplies the automatic title for an unnamed session, subject to the usual title settings. The interview cannot start in precise mode.
 
 ### Oryn: UI-command parity

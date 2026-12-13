@@ -163,7 +163,9 @@ test("precise mode follows the active branch across process restarts and session
 	// 首条 prompt 前就重启：不能依赖模型输出触发落盘。
 	first.stop();
 	const rpc = startIn(first.dir);
-	await rpc.data({ type: "open_session", sessionDir: path.dirname(sessionFile), sessionId });
+	// Oryn 重启只传目录，不会传 sessionId；仅有模式记录的会话也应被选中。
+	await rpc.data({ type: "open_session", sessionDir: path.dirname(sessionFile) });
+	expect((await rpc.state()).sessionId).toBe(sessionId);
 	expect((await rpc.state()).preciseModeEnabled).toBe(true);
 	await rpc.data({ type: "new_session" });
 	expect((await rpc.state()).preciseModeEnabled).toBe(false);

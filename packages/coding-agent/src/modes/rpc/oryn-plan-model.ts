@@ -182,7 +182,7 @@ function readBranchPlanState(branch: readonly SessionEntry[]): BranchPlanState {
 	return { mode, planFilePath, baseline };
 }
 
-async function readActiveBranchFromFile(sessionFile: string): Promise<SessionEntry[]> {
+export async function readActiveBranchFromFile(sessionFile: string): Promise<SessionEntry[]> {
 	try {
 		const raw = await loadEntriesFromFile(sessionFile);
 		const entries = raw.filter((e): e is SessionEntry => e.type !== "session");
