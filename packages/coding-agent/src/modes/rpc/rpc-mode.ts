@@ -281,6 +281,7 @@ import { handleOrynMarkSessionStart, handleOrynSelectModel } from "./oryn-model-
 import { type OrynModelSourceData } from "./oryn-model-source";
 import { OrynPlanModelController } from "./oryn-plan-model";
 import { createOrynPlanExecutionTiers } from "./oryn-plan-tiers";
+import { OrynPreciseModeController } from "./oryn-precise";
 import { handleOrynRegisterSecret, handleOrynUnregisterSecret } from "./oryn-secrets";
 import { OrynShellPseudoProjector } from "./oryn-shell-pseudo";
 import { OrynToolExecutor } from "./oryn-tool-exec";
@@ -2514,6 +2515,7 @@ export async function runRpcMode(session: AgentSession, options: RpcModeOptions 
 			planModelController.recordRestoredSourceAfterNewSession(restored as OrynModelSourceData | undefined),
 		executionTiers: createOrynPlanExecutionTiers(session, target => planModelController.setExecutionTarget(target)),
 	});
+	const preciseModeController = new OrynPreciseModeController(session, output);
 	const vibeModeController = new RpcVibeModeController(session);
 	const goalModeController = new RpcGoalModeController({
 		session,
@@ -3032,6 +3034,7 @@ export async function runRpcMode(session: AgentSession, options: RpcModeOptions 
 		}
 		// A resumed session may already carry plan mode (and persisted pre-plan baseline) from the journal.
 		await planModelController.reconcileAfterSessionOpen(() => planApprovalController.syncArmed());
+		preciseModeController.restore();
 
 		// Mirror print-mode's startup arming, minus the abort-after-proposal hook.
 		if (
@@ -3673,6 +3676,7 @@ export async function runRpcMode(session: AgentSession, options: RpcModeOptions 
 					if (!result.cancelled && !result.aborted) {
 						const flush = persistRpcLeaf(session);
 						if (flush) await flush;
+						preciseModeController.restore("leaf");
 					}
 					return success(id, "navigate_tree", {
 						cancelled: result.cancelled,
@@ -3837,6 +3841,7 @@ export async function runRpcMode(session: AgentSession, options: RpcModeOptions 
 					compactionCount: session.sessionManager.getCompactionCount(),
 					scheduledPrompts: [...session.scheduledPrompts.prompts],
 					planModeEnabled: session.getPlanModeState()?.enabled ?? false,
+					preciseModeEnabled: preciseModeController.enabled,
 					prewalkArmed: session.getPrewalkState() !== undefined,
 					agentsPaused: agentPauseGate.paused,
 					agentsPausedAt: agentPauseGate.pausedAt,
@@ -4914,6 +4919,7 @@ export async function runRpcMode(session: AgentSession, options: RpcModeOptions 
 					if (!result.cancelled && !result.aborted && !result.reopenAsk) {
 						const flush = persistRpcLeaf(session);
 						if (flush) await flush;
+						preciseModeController.restore("leaf");
 					}
 					askReanswerAwaitingResumeLeafId = result.askReanswerCommitted ? result.activeLeafId : undefined;
 					return success(id, "switch_leaf", result);
@@ -6001,6 +6007,25 @@ export async function runRpcMode(session: AgentSession, options: RpcModeOptions 
 			// =================================================================
 			// Session Modes (vibe / goal / loop)
 			// =================================================================
+
+			case "get_precise_mode":
+				return success(id, command.type, { enabled: preciseModeController.enabled });
+
+			case "set_precise_mode": {
+				if (command.enabled === true && session.restrictToolNames) {
+					return error(
+						id,
+						command.type,
+						"Precise mode is unavailable in a tool-free (chat) session.",
+						"mode_unavailable_in_chat",
+					);
+				}
+				try {
+					return success(id, command.type, await preciseModeController.setEnabled(command.enabled));
+				} catch (err) {
+					return error(id, command.type, err instanceof Error ? err.message : String(err));
+				}
+			}
 
 			case "get_vibe_mode": {
 				return success(id, "get_vibe_mode", {

@@ -252,6 +252,28 @@
 				"clientOmit": []
 			},
 			{
+				"name": "get_precise_mode",
+				"doc": "Oryn: read whether `/precise` is enabled for the current session.",
+				"params": null,
+				"result": "GetPreciseModeResult",
+				"nullable": false,
+				"unwrap": "enabled",
+				"timeoutMs": null,
+				"completion": null,
+				"clientOmit": []
+			},
+			{
+				"name": "set_precise_mode",
+				"doc": "Oryn: turn `/precise` on or off for the current session; returns whether it is now on.",
+				"params": "SetPreciseModeParams",
+				"result": "SetPreciseModeResult",
+				"nullable": false,
+				"unwrap": "enabled",
+				"timeoutMs": null,
+				"completion": null,
+				"clientOmit": []
+			},
+			{
 				"name": "goal",
 				"doc": "Read or change goal mode with the lifecycle of the interactive `/goal` command.",
 				"params": "GoalParams",
@@ -3243,6 +3265,10 @@
 				},
 				"contextUsage": {
 					"$ref": "#/$defs/ContextUsage"
+				},
+				"preciseModeEnabled": {
+					"type": "boolean",
+					"description": "Oryn: `/precise` is enabled. Absent on hosts without precise mode RPC."
 				},
 				"goal": {
 					"anyOf": [
@@ -8059,6 +8085,39 @@
 			]
 		},
 		"SetSlowModeResult": {
+			"type": "object",
+			"properties": {
+				"enabled": {
+					"type": "boolean"
+				}
+			},
+			"required": [
+				"enabled"
+			]
+		},
+		"GetPreciseModeResult": {
+			"type": "object",
+			"properties": {
+				"enabled": {
+					"type": "boolean"
+				}
+			},
+			"required": [
+				"enabled"
+			]
+		},
+		"SetPreciseModeParams": {
+			"type": "object",
+			"properties": {
+				"enabled": {
+					"type": "boolean"
+				}
+			},
+			"required": [
+				"enabled"
+			]
+		},
+		"SetPreciseModeResult": {
 			"type": "object",
 			"properties": {
 				"enabled": {

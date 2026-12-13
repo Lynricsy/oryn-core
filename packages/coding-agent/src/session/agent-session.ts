@@ -3593,6 +3593,10 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		this.#todo.syncFromBranch();
 		this.#syncBranchRegistries();
 		this.#goalRuntime = new GoalRuntime({
+			// 访谈已暴露的 goal 工具也可能创建目标，不能绕过精准模式的互斥检查。
+			assertCanEnter: () => {
+				if (this.#preciseModeState?.enabled) throw new Error("Exit precise mode first.");
+			},
 			getState: () => this.#goalModeState,
 			setState: state => {
 				this.#goalModeState = state;

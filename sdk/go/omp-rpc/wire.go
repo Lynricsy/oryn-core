@@ -2763,6 +2763,8 @@ type SessionState struct {
 	SystemPrompt []string         `json:"systemPrompt"`
 	DumpTools    []ToolDescriptor `json:"dumpTools"`
 	ContextUsage *ContextUsage    `json:"contextUsage,omitempty"`
+	// Oryn: `/precise` is enabled. Absent on hosts without precise mode RPC.
+	PreciseModeEnabled *bool `json:"preciseModeEnabled,omitempty"`
 	// Current goal mode; null when the session has no goal.
 	Goal *GoalModeState `json:"goal"`
 }
@@ -2811,6 +2813,7 @@ func (v *SessionState) decodeFrom(raw map[string]json.RawMessage) error {
 	d.defaulted("systemPrompt", &out.SystemPrompt, `[]`)
 	d.defaulted("dumpTools", &out.DumpTools, `[]`)
 	d.optional("contextUsage", &out.ContextUsage)
+	d.optional("preciseModeEnabled", &out.PreciseModeEnabled)
 	d.defaulted("goal", &out.Goal, `null`)
 	if d.err != nil {
 		return d.err
@@ -8947,6 +8950,44 @@ func (v *SetSlowModeResult) decodeFrom(raw map[string]json.RawMessage) error {
 	return nil
 }
 
+type GetPreciseModeResult struct {
+	Enabled bool `json:"enabled"`
+}
+
+func (v *GetPreciseModeResult) UnmarshalJSON(data []byte) error {
+	return decodeWith(data, "GetPreciseModeResult", v.decodeFrom)
+}
+
+func (v *GetPreciseModeResult) decodeFrom(raw map[string]json.RawMessage) error {
+	var out GetPreciseModeResult
+	d := fieldDecoder{raw: raw, owner: "GetPreciseModeResult"}
+	d.required("enabled", &out.Enabled)
+	if d.err != nil {
+		return d.err
+	}
+	*v = out
+	return nil
+}
+
+type SetPreciseModeResult struct {
+	Enabled bool `json:"enabled"`
+}
+
+func (v *SetPreciseModeResult) UnmarshalJSON(data []byte) error {
+	return decodeWith(data, "SetPreciseModeResult", v.decodeFrom)
+}
+
+func (v *SetPreciseModeResult) decodeFrom(raw map[string]json.RawMessage) error {
+	var out SetPreciseModeResult
+	d := fieldDecoder{raw: raw, owner: "SetPreciseModeResult"}
+	d.required("enabled", &out.Enabled)
+	if d.err != nil {
+		return d.err
+	}
+	*v = out
+	return nil
+}
+
 type SetAskDialogResult struct {
 	Enabled bool `json:"enabled"`
 }
@@ -10103,6 +10144,25 @@ type SetSlowModeCommand struct {
 func (c Commands) SetSlowMode(ctx context.Context, p SetSlowModeCommand) (bool, error) {
 	var out SetSlowModeResult
 	err := c.call(ctx, "set_slow_mode", p, 0, &out)
+	return out.Enabled, err
+}
+
+// GetPreciseMode sends "get_precise_mode": Oryn: read whether `/precise` is enabled for the current session.
+func (c Commands) GetPreciseMode(ctx context.Context) (bool, error) {
+	var out GetPreciseModeResult
+	err := c.call(ctx, "get_precise_mode", nil, 0, &out)
+	return out.Enabled, err
+}
+
+// SetPreciseModeCommand holds the parameters of "set_precise_mode".
+type SetPreciseModeCommand struct {
+	Enabled bool `json:"enabled"`
+}
+
+// SetPreciseMode sends "set_precise_mode": Oryn: turn `/precise` on or off for the current session; returns whether it is now on.
+func (c Commands) SetPreciseMode(ctx context.Context, p SetPreciseModeCommand) (bool, error) {
+	var out SetPreciseModeResult
+	err := c.call(ctx, "set_precise_mode", p, 0, &out)
 	return out.Enabled, err
 }
 

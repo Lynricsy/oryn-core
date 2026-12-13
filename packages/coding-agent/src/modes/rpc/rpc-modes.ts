@@ -68,6 +68,7 @@ export class RpcVibeModeController {
 			if (session.getPlanModeState()?.enabled) {
 				throw new Error("Exit plan mode first.");
 			}
+			if (session.getPreciseModeState()?.enabled) throw new Error("Exit precise mode first.");
 			const goalState = session.getGoalModeState();
 			if (goalState?.enabled || (goalState && !goalState.enabled && goalState.goal.status === "paused")) {
 				throw new Error("Exit goal mode first.");
@@ -175,6 +176,7 @@ export class RpcGoalModeController {
 		if (session.getVibeModeState()?.enabled) {
 			throw new Error("Exit vibe mode first.");
 		}
+		if (session.getPreciseModeState()?.enabled) throw new Error("Exit precise mode first.");
 		if (!cfgGoalEnabled.get(session.settings)) {
 			throw new Error("Goal mode is disabled. Enable it in settings (goal.enabled).");
 		}
@@ -235,7 +237,8 @@ export class RpcGoalModeController {
 		if (!enabledTools.includes("goal")) {
 			await session.setActiveToolsByName([...previousTools, "goal"]);
 		}
-		const kickoff = prompt.render(guidedGoalInterviewPrompt, { initial: initial?.trim() || undefined });
+		const objective = initial?.trim() || undefined;
+		const kickoff = prompt.render(guidedGoalInterviewPrompt, { initial: objective });
 		try {
 			if (session.isStreaming) {
 				await session.followUp(kickoff, undefined, { synthetic: true });
@@ -243,7 +246,11 @@ export class RpcGoalModeController {
 				// Answer once the interview turn is admitted, not when it ends: the
 				// whole turn (the user's answers included) ran on the RPC serial tail.
 				const admitted = Promise.withResolvers<void>();
-				const run = session.prompt(kickoff, { synthetic: true, onPromptAdmitted: () => admitted.resolve() });
+				const run = session.prompt(kickoff, {
+					synthetic: true,
+					throwOnDrop: true,
+					onPromptAdmitted: () => admitted.resolve(),
+				});
 				try {
 					await Promise.race([admitted.promise, run]);
 				} catch (error) {
@@ -255,6 +262,8 @@ export class RpcGoalModeController {
 					logger.warn("Guided goal interview turn failed", { error: String(error) });
 				});
 			}
+			// 合成的访谈开场不算用户发言；只在受理后用原始意向走会话的脱敏标题生成流程。
+			if (objective) session.startAutoTitleFrom(objective);
 			return { started: true };
 		} catch (error) {
 			await session.setActiveToolsByName(previousTools);

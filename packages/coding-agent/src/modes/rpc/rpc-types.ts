@@ -80,6 +80,7 @@ import type { RpcMessagesPage } from "./rpc-messages";
 import type { OrynRpcCommand, OrynRpcResponse } from "./oryn-model-source";
 import type { OrynMentionLock } from "./oryn-mention-lock";
 import type { RpcPlanExecutionTier } from "./oryn-plan-tiers";
+import type { OrynPreciseRpcCommand, OrynPreciseRpcResponse } from "./oryn-precise";
 import type { OrynSecretsRpcCommand, OrynSecretsRpcResponse } from "./oryn-secrets";
 import type { OrynUiParityRpcCommand, OrynUiParityRpcResponse } from "./oryn-ui-parity";
 import type { OrynToolExecRpcCommand, OrynToolExecRpcResponse } from "./oryn-tool-exec";
@@ -784,6 +785,7 @@ export type RpcCommand =
 	| { id?: string; type: "schedule_prompt"; text: string; when?: string; dueAt?: number }
 	| { id?: string; type: "cancel_scheduled_prompt"; promptId?: number; all?: boolean }
 	| OrynRpcCommand
+	| OrynPreciseRpcCommand
 	| OrynUiParityRpcCommand
 	| OrynToolExecRpcCommand
 	| OrynSecretsRpcCommand;
@@ -876,6 +878,8 @@ export interface RpcSessionState {
 	scheduledPrompts?: readonly ScheduledPrompt[];
 	/** Whether plan mode is currently enabled. */
 	planModeEnabled: boolean;
+	/** Oryn：支持精准模式的内核即使关闭也返回 false，旧版没有该字段。 */
+	preciseModeEnabled?: boolean;
 	/** Whether a prewalk model switch is armed and waiting for the first edit/write. */
 	prewalkArmed?: boolean;
 	/** Process-global agent pause state. */
@@ -4089,6 +4093,7 @@ export type RpcResponse =
 			data: { cancelled: number };
 	  }
 	| OrynRpcResponse
+	| OrynPreciseRpcResponse
 	| OrynUiParityRpcResponse
 	| OrynToolExecRpcResponse
 	| OrynSecretsRpcResponse

@@ -149,6 +149,19 @@ export const rpcCommands: readonly RpcCommandSpec[] = [
 		unwrap: "enabled",
 	},
 	{
+		name: "get_precise_mode",
+		doc: "Oryn: read whether `/precise` is enabled for the current session.",
+		result: { enabled: "boolean" },
+		unwrap: "enabled",
+	},
+	{
+		name: "set_precise_mode",
+		doc: "Oryn: turn `/precise` on or off for the current session; returns whether it is now on.",
+		params: { enabled: "boolean" },
+		result: { enabled: "boolean" },
+		unwrap: "enabled",
+	},
+	{
 		name: "goal",
 		doc: "Read or change goal mode with the lifecycle of the interactive `/goal` command.",
 		params: { op: "GoalOp", "objective?": "string", "token_budget?": "number.integer" },

@@ -63,6 +63,7 @@ const { session } = await createAgentSession({
 	cwd,
 	agentDir: cwd,
 	sessionManager: SessionManager.inMemory(cwd),
+	restrictToolNames: Bun.env.ORYN_NO_TOOLS === "1",
 	authStorage,
 	modelRegistry,
 	settings,

@@ -10,6 +10,8 @@ function createSession(overrides: Record<string, unknown> = {}) {
 	const session = {
 		settings: Settings.isolated({ "goal.enabled": true }),
 		getPlanModeState: vi.fn(() => undefined),
+		getPreciseModeState: vi.fn(() => undefined),
+		startAutoTitleFrom: vi.fn(() => false),
 		getVibeModeState: vi.fn(() => undefined),
 		getGoalModeState: vi.fn(() => undefined),
 		getEnabledToolNames: vi.fn(() => ["read"]),

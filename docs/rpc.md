@@ -155,7 +155,10 @@ Important edge behavior from runtime:
 - `{ id?, type: "set_fast_mode", enabled: boolean }`
 - `{ id?, type: "set_ultrafast_mode", enabled: boolean }`
 - `{ id?, type: "set_slow_mode", enabled: boolean }`
+- `{ id?, type: "get_precise_mode" }` (Oryn)
+- `{ id?, type: "set_precise_mode", enabled: boolean }` (Oryn)
 - `{ id?, type: "goal", op: "get" | "create" | "resume" | "pause" | "drop", objective?: string, token_budget?: number }`
+- `{ id?, type: "guided_goal", initial?: string }`
 - `{ id?, type: "set_ask_dialog", enabled: boolean }`
 - `{ id?, type: "get_available_commands" }`
 - `{ id?, type: "get_entries", since?: string }`
@@ -199,6 +202,14 @@ Oryn Core only. Both commands append a `custom` session entry with `customType: 
 
 How Oryn clients judge a turn's role from these records (and which later `model_change` entries invalidate them) is specified in Oryn's `docs/protocol.md`.
 
+### Oryn: precise mode and guided goals
+
+Check `get_state.preciseModeEnabled` before showing `/precise`. It is a boolean even when the mode is off (`false`); older hosts without this RPC omit the field. Both `get_precise_mode` and `set_precise_mode` return `{ enabled: boolean }`. The setter accepts only a boolean and never starts a turn. To start work in precise mode, wait for `enabled: true` before sending `prompt`.
+
+Precise mode uses the same automatic corrections as the TUI. It starts off, persists on the active branch, and emits `config_update` when it changes; refresh `get_state` on that frame. Repeating the same setting adds no journal entry. A tool-free session rejects activation with `mode_unavailable_in_chat`. Precise mode and plan, vibe, or an active or paused goal are mutually exclusive: exit the current mode first.
+
+`guided_goal` starts one interview, not a persistent mode toggle. Omit `initial` to ask for an objective. A successful `{ started: true }` means the synthetic developer message was admitted or queued, not that a goal has been created. Do not send a second `prompt` or `set_goal`. A non-blank `initial` supplies the automatic title for an unnamed session, subject to the usual title settings. The interview cannot start in precise mode.
+
 ### Oryn: UI-command parity
 
 - `{ id?, type: "oryn_cancel_job", jobId: string }`
@@ -208,7 +219,7 @@ Oryn Core only. `oryn_cancel_job` is the structured `/jobs kill <id>`: it cancel
 Other Oryn-only behavior on existing commands:
 
 - Loop mode: while `set_loop_mode` is on, an idle `prompt` (after builtins; local extension commands and TUI-only builtins excepted) becomes the loop prompt, and so does a skill command whether or not the agent is streaming — as in the TUI. `steer` / `follow_up` never change it. Every iteration (including the inline prompt of `set_loop_mode{args}`) re-dispatches a skill loop prompt through the skill path, so each turn sends a `skill-prompt` custom message rather than the literal `/skill:…` text.
-- `set_plan_mode{enabled:true}` fails with `"Exit goal mode first."` while a goal is active or paused and `"Exit vibe mode first."` while vibe mode is on; disabling is always allowed.
+- `set_plan_mode{enabled:true}` fails with `"Exit goal mode first."` while a goal is active or paused, `"Exit vibe mode first."` in vibe mode, or `"Exit precise mode first."` in precise mode; disabling is always allowed.
 - Plan approval mirrors the TUI review's "continue with" slider: `plan_proposal` carries `tiers` (`{ role, provider, model, name, thinkingLevel? }[]`, the `cycleOrder` roles that resolve to a model, omitted when fewer than two) and `defaultTier` (`default` when present, else the active model's tier). `plan_approval{role}` picks the tier execution runs on, from the snapshot (model and role alias) taken when the proposal was emitted, so reassigning the role during review does not change it; a role not in that snapshot fails with `"Unknown plan execution role: <role>"` before anything changes. The tier replaces the pre-plan model as the target that leaving plan mode restores to (its explicit thinking level, else the pre-plan one), so it lands wherever the restore lands — immediately, after compaction on `compact`, or before the fresh session on `execute` — and writes `oryn-model-source{source:"role", role}`; if switching to it fails, a `notice` warning (`source: "plan-mode"`) is emitted and the pre-plan model is restored instead. Approving while a planning turn still runs (the host prompted again during review) silently aborts that turn first. `compact` passes the execution model (tier, else pre-plan, else active model) as the compaction `readerModel`, as the TUI does, and sets `suppressContinuation`. `keep_context` fails with `"Context is over 95% full for <model>; approve with compact or execute instead"` when the context exceeds 95% of the execution model's window (the TUI disables the option at the same threshold). `save` ignores `role`; a relative `savePath` resolves against the session cwd like the TUI, an absolute one is used as given (`savedPath` is the written path; missing parent directories are created).
 - `omfg` mirrors the TUI panel: each panel status arrives as `setStatus` with key `omfg` (`"/omfg · Attempt 1/3 · generating…"`), the candidate rule as a `setWidget` (key `omfg`) whose first line is `TTSR rule — <validation state>` (`validating against this conversation…` / `matches this conversation` / `could not confirm a match in this conversation`), and confirm dialogs append the rule text to `message`. Both keys are cleared when the command ends.
 - `get_available_commands` entries declare `textModeExecutable` (false for TUI-only builtins); `get_active_tools` marks xd:// mounted entries with `mounted: true`.

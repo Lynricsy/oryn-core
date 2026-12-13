@@ -945,6 +945,17 @@ export class RpcClient {
 		return this.#getData<{ enabled: boolean }>(response).enabled;
 	}
 
+	/** 旧内核的 getState() 不带 preciseModeEnabled，调用前可据此判断支持情况。 */
+	async getPreciseMode(): Promise<boolean> {
+		const response = await this.#send({ type: "get_precise_mode" });
+		return this.#getData<{ enabled: boolean }>(response).enabled;
+	}
+
+	async setPreciseMode(enabled: boolean): Promise<boolean> {
+		const response = await this.#send({ type: "set_precise_mode", enabled });
+		return this.#getData<{ enabled: boolean }>(response).enabled;
+	}
+
 	/**
 	 * Read or change goal mode. `get` never mutates or starts a turn; `create`/`resume`
 	 * start a turn only when the server enables `goal.continuationModes: ["rpc"]`.

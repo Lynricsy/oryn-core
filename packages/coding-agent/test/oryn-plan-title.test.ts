@@ -6,6 +6,7 @@ import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
 import { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { resolveLocalUrlToPath } from "@oh-my-pi/pi-coding-agent/internal-urls";
+import { RpcGoalModeController } from "@oh-my-pi/pi-coding-agent/modes/rpc/rpc-modes";
 import { RpcPlanApprovalController } from "@oh-my-pi/pi-coding-agent/modes/rpc/rpc-plan";
 import { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
 import { AuthStorage } from "@oh-my-pi/pi-coding-agent/session/auth-storage";
@@ -85,6 +86,43 @@ function nextName(): Promise<string> {
 	});
 	return promise;
 }
+
+describe("RPC guided goal title", () => {
+	it("titles the interview from the admitted rough objective, not the developer template", async () => {
+		const generate = vi
+			.spyOn(session, "generateTitle")
+			.mockImplementation(async (_text, custom) => (custom ? null : "修复断线同步"));
+		const controller = new RpcGoalModeController({ session, onError: vi.fn() });
+		const named = nextName();
+		await controller.startGuidedInterview("  修复断线同步  ");
+		expect(generate.mock.calls[0]?.[0]).toBe("修复断线同步");
+		expect(await named).toBe("修复断线同步");
+		expect(session.sessionManager.titleSource).toBe("auto");
+	});
+
+	it("does not title an interview refused before admission", async () => {
+		const generate = vi.spyOn(session, "generateTitle").mockResolvedValue("不应出现");
+		session.setPreciseModeState({ enabled: true });
+		const controller = new RpcGoalModeController({ session, onError: vi.fn() });
+		await expect(controller.startGuidedInterview("修复断线同步")).rejects.toThrow("Exit precise mode first.");
+		expect(generate).not.toHaveBeenCalled();
+	});
+
+	it("does not name a bare interview from the template", async () => {
+		const generate = vi.spyOn(session, "generateTitle").mockResolvedValue("不应出现");
+		const controller = new RpcGoalModeController({ session, onError: vi.fn() });
+		await controller.startGuidedInterview("  ");
+		await session.waitForIdle();
+		expect(generate).not.toHaveBeenCalled();
+	});
+});
+
+it("a goal tool left available after an interview cannot create a goal over precise mode", async () => {
+	session.setPreciseModeState({ enabled: true });
+	await expect(session.goalRuntime.createGoal({ objective: "ship it" })).rejects.toThrow("Exit precise mode first.");
+	expect(session.getGoalModeState()).toBeUndefined();
+	expect(session.sessionManager.getBranchView().some(entry => entry.type === "mode_change")).toBe(false);
+});
 
 describe("RPC plan approval session title", () => {
 	it("unnamed: execute titles the fresh session from the plan through the normal generator", async () => {

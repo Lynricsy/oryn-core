@@ -179,6 +179,7 @@ export const stateDefs = {
 		systemPrompt: absentAs(doc("string[]", "System prompt sections, for session dumps."), []),
 		dumpTools: absentAs("ToolDescriptor[]", []),
 		"contextUsage?": "ContextUsage",
+		"preciseModeEnabled?": doc("boolean", "Oryn: `/precise` is enabled. Absent on hosts without precise mode RPC."),
 		goal: absentAs(doc("GoalModeState | null", "Current goal mode; null when the session has no goal."), null),
 	},
 

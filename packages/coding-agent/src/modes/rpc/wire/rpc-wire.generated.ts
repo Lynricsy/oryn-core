@@ -591,6 +591,8 @@ export interface SessionState {
 	systemPrompt?: string[];
 	dumpTools?: ToolDescriptor[];
 	contextUsage?: ContextUsage;
+	/** Oryn: `/precise` is enabled. Absent on hosts without precise mode RPC. */
+	preciseModeEnabled?: boolean;
 	/** Current goal mode; null when the session has no goal. */
 	goal?: GoalModeState | null;
 }
@@ -2071,6 +2073,18 @@ export interface SetSlowModeResult {
 	enabled: boolean;
 }
 
+export interface GetPreciseModeResult {
+	enabled: boolean;
+}
+
+export interface SetPreciseModeParams {
+	enabled: boolean;
+}
+
+export interface SetPreciseModeResult {
+	enabled: boolean;
+}
+
 export interface GoalParams {
 	op: GoalOp;
 	objective?: string;
@@ -2576,6 +2590,8 @@ export interface RpcWireCommands {
 	set_fast_mode: { params: SetFastModeParams; result: FastModeResult };
 	set_ultrafast_mode: { params: SetUltrafastModeParams; result: FastModeResult };
 	set_slow_mode: { params: SetSlowModeParams; result: SetSlowModeResult };
+	get_precise_mode: { params: undefined; result: GetPreciseModeResult };
+	set_precise_mode: { params: SetPreciseModeParams; result: SetPreciseModeResult };
 	goal: { params: GoalParams; result: GoalResult };
 	set_ask_dialog: { params: SetAskDialogParams; result: SetAskDialogResult };
 	get_available_commands: { params: undefined; result: GetAvailableCommandsResult };

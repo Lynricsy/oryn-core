@@ -155,6 +155,36 @@ afterEach(async () => {
 	for (const directory of directories.splice(0)) await removeWithRetries(directory);
 });
 
+test("precise mode follows the active branch across process restarts and session changes", async () => {
+	const first = await start();
+	await first.data({ type: "set_precise_mode", enabled: true });
+	const { sessionId, sessionFile } = await first.state();
+	if (!sessionFile) throw new Error("expected a persisted session");
+	// 首条 prompt 前就重启：不能依赖模型输出触发落盘。
+	first.stop();
+	const rpc = startIn(first.dir);
+	await rpc.data({ type: "open_session", sessionDir: path.dirname(sessionFile), sessionId });
+	expect((await rpc.state()).preciseModeEnabled).toBe(true);
+	await rpc.data({ type: "new_session" });
+	expect((await rpc.state()).preciseModeEnabled).toBe(false);
+	await rpc.data({ type: "switch_session", sessionPath: sessionFile });
+	expect((await rpc.state()).preciseModeEnabled).toBe(true);
+	await rpc.data({ type: "set_precise_mode", enabled: false });
+	const changes = (await rpc.readSessionEntries(sessionFile)).filter(entry => entry.type === "mode_change");
+	expect(changes.map(entry => entry.mode)).toEqual(["precise", "none"]);
+	await rpc.data({ type: "switch_leaf", entryId: changes[0].id });
+	expect((await rpc.state()).preciseModeEnabled).toBe(true);
+	await rpc.data({ type: "navigate_tree", entryId: changes[1].id });
+	expect((await rpc.state()).preciseModeEnabled).toBe(false);
+	// 原文件已经存在时再进入，收到应答后立刻重启也应读到最后的切换。
+	await rpc.data({ type: "set_precise_mode", enabled: true });
+	rpc.stop();
+	const resumed = startIn(first.dir);
+	await resumed.data({ type: "switch_session", sessionPath: sessionFile });
+	expect((await resumed.state()).preciseModeEnabled).toBe(true);
+	expect(resumed.frames.some(frame => frame.type === "config_update")).toBe(true);
+}, 60_000);
+
 describe("RPC plan mode model switching", () => {
 	test("switches to plan role model and thinking level on enter, restores on exit, and preserves oryn-model-source", async () => {
 		const rpc = await start({

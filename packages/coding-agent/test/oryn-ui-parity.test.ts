@@ -231,6 +231,73 @@ describe("loop mode over RPC", () => {
 	}, 60_000);
 });
 
+describe("precise mode over RPC", () => {
+	test("reports support even when off and only journals and announces real changes", async () => {
+		const client = await start();
+		expect(await client.data({ type: "get_state" })).toMatchObject({ preciseModeEnabled: false });
+		const set = (enabled: unknown) => client.send({ type: "set_precise_mode", enabled });
+		const updates = () => client.frames.filter(frame => frame.type === "config_update");
+		const before = updates().length;
+		expect(await set("false")).toMatchObject({ success: false });
+		expect(await client.data({ type: "get_precise_mode" })).toEqual({ enabled: false });
+		expect(await set(true)).toMatchObject({ success: true, data: { enabled: true } });
+		expect(await client.data({ type: "get_state" })).toMatchObject({ preciseModeEnabled: true });
+		expect(await set(true)).toMatchObject({ success: true, data: { enabled: true } });
+		expect(updates()).toHaveLength(before + 1);
+		expect(await set(false)).toMatchObject({ success: true, data: { enabled: false } });
+		expect(await client.data({ type: "get_precise_mode" })).toEqual({ enabled: false });
+		expect(updates()).toHaveLength(before + 2);
+		const { entries } = await client.data<{ entries: { type: string; mode?: string }[] }>({ type: "get_entries" });
+		expect(entries.filter(entry => entry.type === "mode_change").map(entry => entry.mode)).toEqual([
+			"precise",
+			"none",
+		]);
+	}, 60_000);
+
+	test("blocks plan, vibe, both goal APIs and the guided interview without dropping precise", async () => {
+		const client = await start();
+		await client.data({ type: "set_precise_mode", enabled: true });
+		for (const command of [
+			{ type: "set_plan_mode", enabled: true },
+			{ type: "set_vibe_mode", enabled: true },
+			{ type: "goal", op: "create", objective: "ship it" },
+			{ type: "goal", op: "resume" },
+			{ type: "set_goal", objective: "ship it" },
+			{ type: "guided_goal" },
+		]) {
+			expect(await client.send(command)).toMatchObject({ success: false, error: "Exit precise mode first." });
+		}
+		expect(await client.data({ type: "get_state" })).toMatchObject({ preciseModeEnabled: true, goal: null });
+		expect(await client.data({ type: "get_messages" })).toMatchObject({ messages: [] });
+	}, 60_000);
+
+	test("refuses to enter while plan, vibe or an active or paused goal owns the session", async () => {
+		const client = await start();
+		const enter = () => client.send({ type: "set_precise_mode", enabled: true });
+		for (const mode of ["plan", "vibe"]) {
+			const type = `set_${mode}_mode`;
+			await client.data({ type, enabled: true });
+			expect(await enter()).toMatchObject({ success: false, error: `Exit ${mode} mode first.` });
+			await client.data({ type, enabled: false });
+		}
+		await client.data({ type: "goal", op: "create", objective: "ship it" });
+		expect(await enter()).toMatchObject({ success: false, error: "Exit goal mode first." });
+		await client.data({ type: "goal", op: "pause" });
+		expect(await enter()).toMatchObject({ success: false, error: "Exit goal mode first." });
+		await client.data({ type: "goal", op: "drop" });
+		expect(await enter()).toMatchObject({ success: true, data: { enabled: true } });
+	}, 60_000);
+
+	test("tool-free sessions refuse activation but can still disable precise", async () => {
+		const client = await start({ ORYN_NO_TOOLS: "1" });
+		expect(await client.send({ type: "set_precise_mode", enabled: true })).toMatchObject({
+			success: false,
+			code: "mode_unavailable_in_chat",
+		});
+		expect(await client.data({ type: "set_precise_mode", enabled: false })).toEqual({ enabled: false });
+	}, 60_000);
+});
+
 describe("set_plan_mode exclusion", () => {
 	test("refuses to arm plan mode while vibe mode is on", async () => {
 		const client = await start();

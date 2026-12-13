@@ -3,7 +3,7 @@
  *
  * - loop：TUI 在 loop 开启时把用户空闲时提交的下一条 prompt 记为循环 prompt
  *   （`input-controller` 的 `setLoopPrompt`）；RPC 的 `prompt` 命令要做同样的判定。
- * - 计划模式：TUI `handlePlanModeCommand` 在 goal（含暂停）或 vibe 开着时拒绝进入，
+ * - 计划模式：TUI `handlePlanModeCommand` 在 goal（含暂停）、vibe 或 precise 开着时拒绝进入，
  *   文案与 RPC `set_vibe_mode` 的同类拒绝一致。
  * - `oryn_cancel_job`：`/jobs kill <id>` 的结构化版本，走同一个按归属限定的
  *   `AgentSession.cancelAsyncJob`。
@@ -48,11 +48,12 @@ export function isOrynLoopPromptCandidate(
 
 /** 进入计划模式前的互斥检查；可以进入时返回 `undefined`。 */
 export function orynPlanModeConflict(
-	session: Pick<AgentSession, "getGoalModeState" | "getVibeModeState">,
+	session: Pick<AgentSession, "getGoalModeState" | "getVibeModeState" | "getPreciseModeState">,
 ): string | undefined {
 	const goalState = session.getGoalModeState();
 	if (goalState?.enabled || goalState?.goal.status === "paused") return "Exit goal mode first.";
 	if (session.getVibeModeState()?.enabled) return "Exit vibe mode first.";
+	if (session.getPreciseModeState()?.enabled) return "Exit precise mode first.";
 	return undefined;
 }
 

@@ -756,6 +756,8 @@ class SessionState:
     """System prompt sections, for session dumps."""
     dump_tools: tuple[ToolDescriptor, ...] = ()
     context_usage: ContextUsage | None = None
+    precise_mode_enabled: bool | None = None
+    """Oryn: `/precise` is enabled. Absent on hosts without precise mode RPC."""
     goal: GoalModeState | None = None
     """Current goal mode; null when the session has no goal."""
 
@@ -2650,6 +2652,7 @@ def parse_session_state(value: object, path: str = "SessionState") -> SessionSta
         system_prompt=defaulted(payload, "systemPrompt", scalar_or_array(decode_str), path, ()),
         dump_tools=defaulted(payload, "dumpTools", array(parse_tool_descriptor), path, ()),
         context_usage=optional(payload, "contextUsage", parse_context_usage, path),
+        precise_mode_enabled=optional(payload, "preciseModeEnabled", decode_bool, path),
         goal=defaulted(payload, "goal", nullable(parse_goal_mode_state), path, None),
     )
 
@@ -4562,6 +4565,17 @@ class WireClient:
         params: dict[str, object] = {}
         params["enabled"] = enabled
         return required(expect_object(self._command("set_slow_mode", params), "set_slow_mode"), "enabled", decode_bool, "set_slow_mode")
+
+    def get_precise_mode(self) -> bool:
+        """Oryn: read whether `/precise` is enabled for the current session."""
+        params: dict[str, object] = {}
+        return required(expect_object(self._command("get_precise_mode", params), "get_precise_mode"), "enabled", decode_bool, "get_precise_mode")
+
+    def set_precise_mode(self, enabled: bool) -> bool:
+        """Oryn: turn `/precise` on or off for the current session; returns whether it is now on."""
+        params: dict[str, object] = {}
+        params["enabled"] = enabled
+        return required(expect_object(self._command("set_precise_mode", params), "set_precise_mode"), "enabled", decode_bool, "set_precise_mode")
 
     def goal(self, op: GoalOp, *, objective: str | None = None, token_budget: int | None = None) -> GoalResult:
         """Read or change goal mode with the lifecycle of the interactive `/goal` command."""
