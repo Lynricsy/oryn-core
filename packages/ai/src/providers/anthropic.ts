@@ -79,6 +79,7 @@ import {
 	isRecord,
 	normalizeSystemPrompts,
 	normalizeToolCallId,
+	resolveCacheAffinitySessionId,
 	resolveCacheRetention,
 } from "../utils";
 import { createAbortSourceTracker } from "../utils/abort";
@@ -681,8 +682,8 @@ export type AnthropicClientOptionsArgs = {
 	fetch?: FetchImpl;
 	maxRetryDelayMs?: number;
 	sessionId?: string;
-	/** Parent conversation of a side request; routes OpenCode's `x-opencode-session` (see `applyInferenceHeaders`). */
-	parentSessionId?: string;
+	/** Session routing headers carry (`resolveCacheAffinitySessionId`; see `applyInferenceHeaders`). */
+	affinitySessionId?: string;
 	/** Working-identity cache key for this credential+host; undefined off the Copilot path. */
 	copilotCacheKey?: string;
 	/** Cached value the headers were built from (`null`: cache empty); `undefined` rereads it at dispatch. */
@@ -1789,7 +1790,7 @@ const streamAnthropicOnce = (
 						options?.sessionId ??
 						extractClaudeMetadataSessionId(options?.metadata?.user_id) ??
 						options?.promptCacheKey,
-					parentSessionId: options?.parentSessionId,
+					affinitySessionId: resolveCacheAffinitySessionId(options),
 					disableStrictTools,
 					dropPromptCacheBetas: dropCacheControl || dropCacheControlOptions,
 					rejectedBetas,
@@ -3170,7 +3171,7 @@ export interface GitHubCopilotAnthropicHeaderArgs {
 	/** Per-request Copilot headers (`buildCopilotDynamicHeaders`). */
 	dynamicHeaders?: Record<string, string>;
 	sessionId?: string;
-	parentSessionId?: string;
+	affinitySessionId?: string;
 	dropPromptCacheBetas?: boolean;
 }
 
@@ -3197,7 +3198,7 @@ export function buildGitHubCopilotAnthropicHeaders(args: GitHubCopilotAnthropicH
 		providerType: model.providerType,
 		protocol: "anthropic",
 		sessionId: args.sessionId,
-		parentSessionId: args.parentSessionId,
+		affinitySessionId: args.affinitySessionId,
 		compat: model.compat,
 	});
 	return headers;
@@ -3222,7 +3223,7 @@ export function buildAnthropicClientOptions(args: AnthropicClientOptionsArgs): A
 		omitClaudeCodeAppHeaders,
 		maxRetryDelayMs,
 		sessionId,
-		parentSessionId,
+		affinitySessionId,
 		dropPromptCacheBetas = false,
 		rejectedBetas,
 		copilotCacheKey,
@@ -3276,7 +3277,7 @@ export function buildAnthropicClientOptions(args: AnthropicClientOptionsArgs): A
 			headers,
 			dynamicHeaders,
 			sessionId,
-			parentSessionId,
+			affinitySessionId,
 			dropPromptCacheBetas,
 		});
 		return result(
@@ -3343,7 +3344,7 @@ export function buildAnthropicClientOptions(args: AnthropicClientOptionsArgs): A
 		providerType: model.providerType,
 		protocol: "anthropic",
 		sessionId,
-		parentSessionId,
+		affinitySessionId,
 		compat,
 	});
 
