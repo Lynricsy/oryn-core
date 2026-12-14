@@ -1,6 +1,6 @@
 import type { AgentMessage } from "@oh-my-pi/pi-agent-core";
 import type { ToolCall } from "@oh-my-pi/pi-ai";
-import { lexMarkdown } from "@oh-my-pi/pi-tui/text/markdown/lexer";
+import { isDirective, lexMarkdown } from "@oh-my-pi/pi-tui/text/markdown/lexer";
 import type { Token, Tokens } from "@oh-my-pi/pi-utils/marked";
 
 /** A runnable command found in the transcript. */
@@ -72,8 +72,8 @@ export function extractBlocks(text: string): MessageBlock[] {
 				blocks.push({ kind: "quote", text: (token as Tokens.Blockquote).text.replace(/\n+$/, "") });
 			} else if (token.type === "list") {
 				walk((token as Tokens.List).items);
-			} else if (token.type === "list_item") {
-				walk((token as Tokens.ListItem).tokens);
+			} else if (token.type === "list_item" || isDirective(token)) {
+				walk(token.tokens);
 			}
 		}
 	};
@@ -135,6 +135,7 @@ export function extractLinks(text: string): LinkTarget[] {
 				for (const row of table.rows) for (const cell of row) walk(cell.tokens);
 				continue;
 			}
+			if (isDirective(token)) walk(token.titleTokens);
 			const node = token as TokenWithChildren;
 			walk(node.items);
 			walk(node.tokens);

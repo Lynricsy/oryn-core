@@ -26,6 +26,10 @@ export async function startRpcTan(
 		// The RPC client rehydrates after the command response; no terminal
 		// transcript exists to rebuild in the sidecar process.
 		rebuildChatFromMessages: () => {},
+		dispatchTangent: () => ({
+			start: () => {},
+			[Symbol.dispose]: () => {},
+		}),
 	} as unknown as InteractiveModeContext;
 	const jobId = await new TanCommandController(context).start(work);
 	if (!jobId) throw new Error(diagnostic);

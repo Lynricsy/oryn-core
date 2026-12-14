@@ -78,7 +78,6 @@ test("the key help wraps instead of cutting off the keys past the panel width", 
 	expect(help).toMatch(/(Ctrl\+|⌃)O: filter\./);
 	expect(help).toContain("Type to search");
 });
-
 pickerSuite({
 	dir: "overlays/tree-selector",
 	mount(caseName) {
