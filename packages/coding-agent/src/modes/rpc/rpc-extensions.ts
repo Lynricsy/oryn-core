@@ -55,6 +55,7 @@ function mapUsageLimit(limit: UsageReport["limits"][number]): RpcUsageLimit {
 		windowLabel: limit.window?.label,
 		resetsAt: limit.window?.resetsAt,
 		status: limit.status,
+		...(limit.modelUsages?.length ? { modelUsages: limit.modelUsages } : {}),
 		notes: limit.notes,
 	};
 }
@@ -228,6 +229,8 @@ export function buildRpcProvidersResult(session: AgentSession): { providers: Rpc
 		}
 
 		const logo = providerLogo(id) ?? (credentialId !== id ? providerLogo(credentialId) : undefined);
+		const planMaxInFlight =
+			authPolicyFor(id)?.maxInFlight ?? (credentialId !== id ? authPolicyFor(credentialId)?.maxInFlight : undefined);
 		providers.push({
 			id,
 			name: loginNameById.get(id) ?? id,
@@ -240,6 +243,7 @@ export function buildRpcProvidersResult(session: AgentSession): { providers: Rpc
 			baseUrl:
 				session.modelRegistry.getProviderBaseUrl(id) ??
 				(credentialId !== id ? session.modelRegistry.getProviderBaseUrl(credentialId) : undefined),
+			...(planMaxInFlight !== undefined ? { planMaxInFlight } : {}),
 			...(logo ? { logo } : {}),
 			...(loginMeta?.loginGroup ? { loginGroup: loginMeta.loginGroup } : {}),
 			...(loginMeta?.storeCredentialsAs ? { storeCredentialsAs: loginMeta.storeCredentialsAs } : {}),

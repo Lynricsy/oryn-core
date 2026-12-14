@@ -68,6 +68,9 @@ export class RpcVibeModeController {
 			if (session.getPlanModeState()?.enabled) {
 				throw new Error("Exit plan mode first.");
 			}
+			if (session.getPreciseModeState()?.enabled) {
+				throw new Error("Exit precise mode first.");
+			}
 			const goalState = session.getGoalModeState();
 			if (goalState?.enabled || (goalState && !goalState.enabled && goalState.goal.status === "paused")) {
 				throw new Error("Exit goal mode first.");
@@ -174,6 +177,9 @@ export class RpcGoalModeController {
 		}
 		if (session.getVibeModeState()?.enabled) {
 			throw new Error("Exit vibe mode first.");
+		}
+		if (session.getPreciseModeState()?.enabled) {
+			throw new Error("Exit precise mode first.");
 		}
 		if (!cfgGoalEnabled.get(session.settings)) {
 			throw new Error("Goal mode is disabled. Enable it in settings (goal.enabled).");
@@ -589,6 +595,7 @@ export class RpcLoopModeController {
 				await this.#deps.session.compact();
 			} else if (action === "reset") {
 				await this.#deps.session.newSession();
+				this.#deps.session.setPreciseModeState(undefined);
 			}
 		} catch (error) {
 			this.#deps.onError(error instanceof Error ? error : new Error(String(error)));

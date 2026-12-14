@@ -39,7 +39,7 @@ import type { Settings, SettingProvenance } from "./settings";
 const PRESET_NAME_PATTERN = /^[a-zA-Z][\w-]*$/;
 
 export function isValidModelPresetName(name: string): boolean {
-	return PRESET_NAME_PATTERN.test(name);
+	return typeof name === "string" && PRESET_NAME_PATTERN.test(name);
 }
 
 type PresetLookup = { kind: "found"; preset: ModelPreset } | { kind: "missing" } | { kind: "invalid"; reason: string };

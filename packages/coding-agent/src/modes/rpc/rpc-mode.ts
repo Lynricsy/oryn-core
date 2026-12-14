@@ -144,7 +144,17 @@ import { MrProtocolHandler, parseMrUrl } from "../../internal-urls/mr-protocol";
 import { parseInternalUrl } from "../../internal-urls/parse";
 import { gitlab } from "../../utils/gitlab";
 import { Settings } from "../../config/settings";
-import { getModelPresetNames } from "../../config/model-presets";
+import {
+	applyModelPreset,
+	deleteModelPreset,
+	editSessionModelRole,
+	formatModelPresetSwitch,
+	getModelPresetNames,
+	saveSessionModelPreset,
+	sessionModelPresetInEffect,
+} from "../../config/model-presets";
+import { cfgModelPreset } from "../../config/model-settings";
+import type { ExtensionUISearchSource } from "../../extensibility/extensions/search-select";
 import { createModelBrowserSource } from "../model-browser-source";
 import { reviewForeignConfig } from "../foreign-config-migration";
 import { bindAgentMesh } from "../../irc/mesh";
@@ -193,7 +203,13 @@ import {
 	RPC_MESSAGES_PAGE_BUSY_ERROR,
 	RpcMessagesPageError,
 } from "./rpc-messages";
-import { buildRpcModelRoleMetadata, buildRpcModelRoles, rpcModelRoleValue } from "./rpc-model-roles";
+import {
+	buildRpcActiveModelPreset,
+	buildRpcModelPresets,
+	buildRpcModelRoleMetadata,
+	buildRpcModelRoles,
+	rpcModelRoleValue,
+} from "./rpc-model-roles";
 import { RpcGoalModeController, RpcLoopModeController, RpcVibeModeController } from "./rpc-modes";
 import { runRpcOmfg } from "./rpc-omfg";
 import {
@@ -730,6 +746,9 @@ const BACKGROUND_COMMANDS: ReadonlySet<string> = new Set<RpcCommand["type"]>([
 	"abort_branch_summary",
 	// Runs beside a background handoff instead of queueing behind it.
 	"abort_compaction",
+	// Live searchSelect queries must run concurrently with the blocking dialog &
+	// abort superseded searches instead of deadlocking behind the serial tail.
+	"search_select_query",
 ]);
 
 /**
@@ -1997,10 +2016,11 @@ export function requestRpcDialog<T>(
 	defaultValue: T,
 	request: Record<string, unknown>,
 	parseResponse: (response: RpcExtensionUIResponse) => T,
+	explicitId?: string,
 ): Promise<T> {
 	if (opts?.signal?.aborted) return Promise.resolve(defaultValue);
 
-	const id = Snowflake.next() as string;
+	const id = explicitId ?? (Snowflake.next() as string);
 	const { promise, resolve, reject } = Promise.withResolvers<T>();
 	let timeoutId: NodeJS.Timeout | undefined;
 
@@ -2492,6 +2512,17 @@ export async function runRpcMode(session: AgentSession, options: RpcModeOptions 
 		askDialogEnabled = false;
 		/** Use parsed sections for hosts that opt in; otherwise send upstream's HTML form. */
 		formDialogEnabled = false;
+		/** Opt-in live searchable/paginated picker for hosts that handle `method: "searchSelect"`. */
+		searchSelectEnabled = false;
+		readonly #searchSelects = new Map<
+			string,
+			{
+				source: ExtensionUISearchSource<unknown>;
+				values: Map<string, unknown>;
+				nextItemId: number;
+				inFlight?: AbortController;
+			}
+		>();
 		/** Set by `terminal_configure`; `pty: true` bash runs here instead of without a terminal. */
 		interactiveTerminal: InteractiveTerminalHost | undefined;
 		nativeCustom = false;
@@ -2529,6 +2560,91 @@ export async function runRpcMode(session: AgentSession, options: RpcModeOptions 
 					dialogOptions,
 					this.formDialogEnabled,
 				);
+		}
+
+		get searchSelect(): ExtensionUIContext["searchSelect"] {
+			if (!this.searchSelectEnabled) return undefined;
+			return <T>(
+				title: string,
+				source: ExtensionUISearchSource<T>,
+				dialogOptions?: ExtensionUIDialogOptions,
+			): Promise<T | undefined> => {
+				if (dialogOptions?.signal?.aborted) return Promise.resolve(undefined);
+				const requestId = Snowflake.next() as string;
+				const entry = {
+					source: source as ExtensionUISearchSource<unknown>,
+					values: new Map<string, unknown>(),
+					nextItemId: 1,
+					inFlight: undefined as AbortController | undefined,
+				};
+				this.#searchSelects.set(requestId, entry);
+				return requestRpcDialog<T | undefined>(
+					this.pendingRequests,
+					this.output,
+					dialogOptions,
+					undefined,
+					{
+						method: "searchSelect",
+						title,
+						...(source.noun ? { noun: source.noun } : {}),
+						...(source.placeholder ? { placeholder: source.placeholder } : {}),
+						...(source.minQueryLength !== undefined ? { minQueryLength: source.minQueryLength } : {}),
+						...(source.debounceMs !== undefined ? { debounceMs: source.debounceMs } : {}),
+						timeout: dialogOptions?.timeout,
+					},
+					response => {
+						const selectedId = parseValueDialogResponse(response, dialogOptions);
+						if (selectedId === undefined) return undefined;
+						return entry.values.get(selectedId) as T | undefined;
+					},
+					requestId,
+				).finally(() => {
+					entry.inFlight?.abort();
+					this.#searchSelects.delete(requestId);
+				});
+			};
+		}
+
+		async querySearchSelect(requestId: string, query: string, cursor?: string) {
+			const entry = this.#searchSelects.get(requestId);
+			if (!entry) throw new Error(`Unknown or closed searchSelect request: ${requestId}`);
+			entry.inFlight?.abort();
+			const controller = new AbortController();
+			entry.inFlight = controller;
+			const trimmed = query.trim();
+			const toWire = (
+				items: ReadonlyArray<{ label: string; description?: string; hint?: string; value: unknown }>,
+			) =>
+				items.map(item => {
+					const itemId = `s${entry.nextItemId++}`;
+					entry.values.set(itemId, item.value);
+					return {
+						id: itemId,
+						label: item.label,
+						...(item.description ? { description: item.description } : {}),
+						...(item.hint ? { hint: item.hint } : {}),
+					};
+				});
+			const direct = trimmed && !cursor && entry.source.direct ? toWire(entry.source.direct(trimmed)) : [];
+			const minLen = Math.max(1, entry.source.minQueryLength ?? 1);
+			const effectiveQuery = trimmed.length >= minLen ? trimmed : "";
+			try {
+				const page = await entry.source.search(effectiveQuery, cursor, controller.signal);
+				if (
+					controller.signal.aborted ||
+					entry.inFlight !== controller ||
+					this.#searchSelects.get(requestId) !== entry
+				) {
+					throw new Error("searchSelect query cancelled");
+				}
+				return {
+					direct,
+					items: toWire(page.items),
+					...(page.next !== undefined ? { next: page.next } : {}),
+				};
+			} finally {
+				if (entry.inFlight === controller) entry.inFlight = undefined;
+			}
 		}
 
 		select(
@@ -2793,7 +2909,11 @@ export async function runRpcMode(session: AgentSession, options: RpcModeOptions 
 	const setAskDialog = (command: RpcCommand & { type: "set_ask_dialog" }): RpcResponse => {
 		rpcUiContext.askDialogEnabled = command.enabled === true;
 		rpcUiContext.formDialogEnabled = command.enabled === true && command.form === true;
-		return success(command.id, "set_ask_dialog", { enabled: rpcUiContext.askDialogEnabled });
+		rpcUiContext.searchSelectEnabled = command.enabled === true && command.searchSelect === true;
+		return success(command.id, "set_ask_dialog", {
+			enabled: rpcUiContext.askDialogEnabled,
+			searchSelect: rpcUiContext.searchSelectEnabled,
+		});
 	};
 	const onPromptError = (id: string | undefined, command: string) => (promptError: Error) =>
 		output(error(id, command, promptError.message));
@@ -2894,6 +3014,7 @@ export async function runRpcMode(session: AgentSession, options: RpcModeOptions 
 							// close the prompts it was answering. Branch and navigation leave a live
 							// run streaming to its normal yield.
 							if (detachesRun) promptResults.abortOpen();
+							syncPreciseModeFromSession();
 							void settleWatcher.check();
 						}
 					}
@@ -2966,8 +3087,9 @@ export async function runRpcMode(session: AgentSession, options: RpcModeOptions 
 				output({ type: "config_update", model: session.model, thinkingLevel: session.thinkingLevel });
 			});
 		}
-		// A resumed session may already carry plan mode from the journal.
+		// A resumed session may already carry plan or precise mode from the journal.
 		planApprovalController.syncArmed();
+		syncPreciseModeFromSession();
 
 		// Mirror print-mode's startup arming, minus the abort-after-proposal hook.
 		if (
@@ -3011,6 +3133,18 @@ export async function runRpcMode(session: AgentSession, options: RpcModeOptions 
 		pluginReloadChain = result.catch(() => {});
 		return result;
 	};
+	const syncPreciseModeFromSession = () => {
+		const restoredMode = session.sessionManager.buildSessionContext().mode;
+		const canEnable =
+			restoredMode === "precise" &&
+			!session.restrictToolNames &&
+			!session.getPlanModeState()?.enabled &&
+			!vibeModeController.enabled &&
+			!goalModeController.state.enabled &&
+			goalModeController.state.status !== "paused";
+		session.setPreciseModeState(canEnable ? { enabled: true } : undefined);
+	};
+
 	const emitAvailableCommandsUpdate = async () => {
 		output({
 			type: "available_commands_update",
@@ -3530,6 +3664,7 @@ export async function runRpcMode(session: AgentSession, options: RpcModeOptions 
 					void settleWatcher.check();
 					await emitAvailableCommandsUpdate();
 					emitSessionInfoUpdate();
+					syncPreciseModeFromSession();
 				}
 				planApprovalController.syncArmed();
 				return success(id, result.type, result.data);
@@ -3579,6 +3714,9 @@ export async function runRpcMode(session: AgentSession, options: RpcModeOptions 
 							"Re-answering an ask is not available over RPC; select another entry",
 							"ask_reanswer_unsupported",
 						);
+					}
+					if (!result.cancelled) {
+						syncPreciseModeFromSession();
 					}
 					return success(id, "navigate_tree", {
 						cancelled: result.cancelled,
@@ -3632,6 +3770,7 @@ export async function runRpcMode(session: AgentSession, options: RpcModeOptions 
 					void settleWatcher.check();
 					await emitAvailableCommandsUpdate();
 					emitSessionInfoUpdate();
+					syncPreciseModeFromSession();
 				}
 				planApprovalController.syncArmed();
 				return success(id, "open_session", result);
@@ -3727,6 +3866,10 @@ export async function runRpcMode(session: AgentSession, options: RpcModeOptions 
 					compactionCount: session.sessionManager.getCompactionCount(),
 					scheduledPrompts: [...session.scheduledPrompts.prompts],
 					planModeEnabled: session.getPlanModeState()?.enabled ?? false,
+					preciseModeEnabled: session.getPreciseModeState()?.enabled ?? false,
+					pendingColdCompaction: session.getPendingColdCompaction() ?? null,
+					activeModelPreset: buildRpcActiveModelPreset(session.settings),
+					defaultModelPreset: cfgModelPreset.get(session.settings) ?? null,
 					prewalkArmed: session.getPrewalkState() !== undefined,
 					agentsPaused: agentPauseGate.paused,
 					agentsPausedAt: agentPauseGate.pausedAt,
@@ -4761,6 +4904,9 @@ export async function runRpcMode(session: AgentSession, options: RpcModeOptions 
 				try {
 					const result = await applyRpcSwitchLeaf(session, command, rpcUiContext);
 					askReanswerAwaitingResumeLeafId = result.askReanswerCommitted ? result.activeLeafId : undefined;
+					if (!result.cancelled) {
+						syncPreciseModeFromSession();
+					}
 					return success(id, "switch_leaf", result);
 				} catch (err) {
 					askReanswerAwaitingResumeLeafId = undefined;
@@ -5102,7 +5248,9 @@ export async function runRpcMode(session: AgentSession, options: RpcModeOptions 
 
 			case "collab_join": {
 				try {
-					return success(id, "collab_join", await collabController.join(command.link));
+					const result = await collabController.join(command.link);
+					syncPreciseModeFromSession();
+					return success(id, "collab_join", result);
 				} catch (err: unknown) {
 					return error(id, "collab_join", err instanceof Error ? err.message : String(err));
 				}
@@ -5468,7 +5616,7 @@ export async function runRpcMode(session: AgentSession, options: RpcModeOptions 
 			// =================================================================
 
 			case "btw": {
-				const record = await btw.ask(command.question, command.recordId, command.inject);
+				const record = await btw.ask(command.question, command.recordId, command.inject, command.images);
 				return success(id, "btw", { record });
 			}
 
@@ -5802,6 +5950,15 @@ export async function runRpcMode(session: AgentSession, options: RpcModeOptions 
 					);
 				}
 				if (command.enabled) {
+					if (session.getPreciseModeState()?.enabled) {
+						return error(id, "set_plan_mode", "Exit precise mode first.");
+					}
+					if (vibeModeController.enabled) {
+						return error(id, "set_plan_mode", "Exit vibe mode first.");
+					}
+					if (goalModeController.state.enabled || goalModeController.state.status === "paused") {
+						return error(id, "set_plan_mode", "Exit goal mode first.");
+					}
 					session.setPlanModeState({
 						enabled: true,
 						planFilePath: "local://PLAN.md",
@@ -5845,6 +6002,9 @@ export async function runRpcMode(session: AgentSession, options: RpcModeOptions 
 						"mode_unavailable_in_chat",
 					);
 				}
+				if (command.enabled && session.getPreciseModeState()?.enabled) {
+					return error(id, "set_vibe_mode", "Exit precise mode first.");
+				}
 				try {
 					return success(id, "set_vibe_mode", await vibeModeController.setEnabled(command.enabled));
 				} catch (err: unknown) {
@@ -5864,6 +6024,9 @@ export async function runRpcMode(session: AgentSession, options: RpcModeOptions 
 						"Goal mode is unavailable in a tool-free (chat) session.",
 						"mode_unavailable_in_chat",
 					);
+				}
+				if (session.getPreciseModeState()?.enabled) {
+					return error(id, "guided_goal", "Exit precise mode first.");
 				}
 				try {
 					return success(id, "guided_goal", await goalModeController.startGuidedInterview(command.initial));
@@ -5891,6 +6054,7 @@ export async function runRpcMode(session: AgentSession, options: RpcModeOptions 
 						subagentRegistry?.clear();
 						await emitAvailableCommandsUpdate();
 						planApprovalController.syncArmed();
+						syncPreciseModeFromSession();
 					}
 					return success(id, "btw_branch", result);
 				} catch (err: unknown) {
@@ -5957,6 +6121,64 @@ export async function runRpcMode(session: AgentSession, options: RpcModeOptions 
 				});
 			}
 
+			case "get_precise_mode": {
+				return success(id, "get_precise_mode", {
+					enabled: session.getPreciseModeState()?.enabled ?? false,
+				});
+			}
+
+			case "set_precise_mode": {
+				if (command.enabled && session.restrictToolNames) {
+					return error(
+						id,
+						"set_precise_mode",
+						"Precise mode is unavailable in a tool-free (chat) session.",
+						"mode_unavailable_in_chat",
+					);
+				}
+				if (command.enabled) {
+					if (session.getPlanModeState()?.enabled) return error(id, "set_precise_mode", "Exit plan mode first.");
+					if (vibeModeController.enabled) return error(id, "set_precise_mode", "Exit vibe mode first.");
+					if (goalModeController.state.enabled || goalModeController.state.status === "paused") {
+						return error(id, "set_precise_mode", "Exit goal mode first.");
+					}
+					if (!session.getPreciseModeState()?.enabled) {
+						session.setPreciseModeState({ enabled: true });
+						session.sessionManager.appendModeChange("precise");
+					}
+				} else if (session.getPreciseModeState()?.enabled) {
+					session.setPreciseModeState(undefined);
+					session.sessionManager.appendModeChange("none");
+				}
+				return success(id, "set_precise_mode", {
+					enabled: session.getPreciseModeState()?.enabled ?? false,
+				});
+			}
+
+			case "cancel_pending_cold_compaction": {
+				return success(id, "cancel_pending_cold_compaction", {
+					cancelled: session.cancelPendingColdCompaction(),
+				});
+			}
+
+			case "search_select_query": {
+				if (typeof command.requestId !== "string" || !command.requestId) {
+					return error(id, "search_select_query", "requestId must be a non-empty string");
+				}
+				if (typeof command.query !== "string") {
+					return error(id, "search_select_query", "query must be a string");
+				}
+				if (command.cursor !== undefined && typeof command.cursor !== "string") {
+					return error(id, "search_select_query", "cursor must be a string");
+				}
+				try {
+					const result = await rpcUiContext.querySearchSelect(command.requestId, command.query, command.cursor);
+					return success(id, "search_select_query", result);
+				} catch (err: unknown) {
+					return error(id, "search_select_query", err instanceof Error ? err.message : String(err));
+				}
+			}
+
 			case "get_model_roles": {
 				return success(id, "get_model_roles", buildRpcModelRoles(session.settings, session.modelRegistry));
 			}
@@ -5970,7 +6192,13 @@ export async function runRpcMode(session: AgentSession, options: RpcModeOptions 
 						session.settings,
 						session.modelRegistry,
 					);
-					session.settings.setModelRole(command.role, roleValue);
+					const activePreset = sessionModelPresetInEffect(session.settings);
+					let savedToPreset: string | undefined;
+					if (activePreset && editSessionModelRole(session.settings, session, command.role, roleValue)) {
+						savedToPreset = activePreset.preset;
+					} else {
+						session.settings.setModelRole(command.role, roleValue);
+					}
 					await session.settings.flush();
 					output({
 						type: "config_update",
@@ -5980,9 +6208,109 @@ export async function runRpcMode(session: AgentSession, options: RpcModeOptions 
 					return success(id, "set_model_role", {
 						role: command.role,
 						modelId: roleValue ?? null,
+						...(savedToPreset ? { savedToPreset } : {}),
 					});
 				} catch (err: unknown) {
 					return error(id, "set_model_role", err instanceof Error ? err.message : String(err));
+				}
+			}
+
+			case "get_model_presets": {
+				return success(id, "get_model_presets", buildRpcModelPresets(session.settings));
+			}
+
+			case "apply_model_preset": {
+				if (typeof command.name !== "string" || !command.name.trim()) {
+					return error(id, "apply_model_preset", "Preset name must be a non-empty string");
+				}
+				try {
+					const result = await applyModelPreset(session.settings, session, command.name);
+					if (result.kind === "switched" || result.kind === "failed") {
+						await session.settings.flush();
+						output({
+							type: "config_update",
+							model: session.model,
+							thinkingLevel: session.thinkingLevel,
+						});
+					}
+					return success(id, "apply_model_preset", {
+						kind: result.kind,
+						message: formatModelPresetSwitch(command.name, result),
+						activeModelPreset: buildRpcActiveModelPreset(session.settings),
+						defaultModelPreset: cfgModelPreset.get(session.settings) ?? null,
+					});
+				} catch (err: unknown) {
+					return error(id, "apply_model_preset", err instanceof Error ? err.message : String(err));
+				}
+			}
+
+			case "save_model_preset": {
+				if (typeof command.name !== "string" || !command.name.trim()) {
+					return error(id, "save_model_preset", "Preset name must be a non-empty string");
+				}
+				try {
+					const outcome = saveSessionModelPreset(session.settings, session, command.name);
+					await session.settings.flush();
+					output({
+						type: "config_update",
+						model: session.model,
+						thinkingLevel: session.thinkingLevel,
+					});
+					return success(id, "save_model_preset", {
+						name: command.name,
+						message: outcome.message,
+						shadowed: outcome.shadowed,
+						activeModelPreset: buildRpcActiveModelPreset(session.settings),
+						defaultModelPreset: cfgModelPreset.get(session.settings) ?? null,
+					});
+				} catch (err: unknown) {
+					return error(id, "save_model_preset", err instanceof Error ? err.message : String(err));
+				}
+			}
+
+			case "clear_model_preset": {
+				try {
+					const result = await applyModelPreset(session.settings, session, undefined);
+					if (result.kind === "switched" || result.kind === "failed") {
+						await session.settings.flush();
+						output({
+							type: "config_update",
+							model: session.model,
+							thinkingLevel: session.thinkingLevel,
+						});
+					}
+					return success(id, "clear_model_preset", {
+						kind: result.kind,
+						message: formatModelPresetSwitch(undefined, result),
+						activeModelPreset: buildRpcActiveModelPreset(session.settings),
+						defaultModelPreset: cfgModelPreset.get(session.settings) ?? null,
+					});
+				} catch (err: unknown) {
+					return error(id, "clear_model_preset", err instanceof Error ? err.message : String(err));
+				}
+			}
+
+			case "delete_model_preset": {
+				if (typeof command.name !== "string" || !command.name.trim()) {
+					return error(id, "delete_model_preset", "Preset name must be a non-empty string");
+				}
+				try {
+					const result = deleteModelPreset(session.settings, command.name);
+					if (result !== "missing") {
+						await session.settings.flush();
+						output({
+							type: "config_update",
+							model: session.model,
+							thinkingLevel: session.thinkingLevel,
+						});
+					}
+					return success(id, "delete_model_preset", {
+						result,
+						activeModelPreset: buildRpcActiveModelPreset(session.settings),
+						defaultModelPreset: cfgModelPreset.get(session.settings) ?? null,
+					});
+				} catch (err: unknown) {
+					return error(id, "delete_model_preset", err instanceof Error ? err.message : String(err));
 				}
 			}
 
@@ -6511,8 +6839,10 @@ export async function runRpcMode(session: AgentSession, options: RpcModeOptions 
 	let startupSucceeded = false;
 	const dispatchFrameDeps: RpcInputFrameDeps = {
 		handleCommand: async command => {
-			const failure = await startup.promise;
-			if (failure) throw failure;
+			if (command.type !== "search_select_query") {
+				const failure = await startup.promise;
+				if (failure) throw failure;
+			}
 			return handleCommand(command);
 		},
 		output,

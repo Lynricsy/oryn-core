@@ -5078,7 +5078,7 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 				renderSvg: tuiTranscript && cfgTuiRenderSvg.get(settings),
 				renderEmbeds: tuiTranscript && cfgTuiRenderEmbeds.get(settings),
 				autoGraph: tuiTranscript && cfgTuiAutoGraph.get(settings) !== "off",
-				renderBlocks: tuiTranscript,
+				renderBlocks: tuiTranscript || (!isSubagentSession && options.hasUI === true),
 				reactions: agentKind === "main" && options.hasUI === true && cfgTuiReactions.get(settings),
 				activeRepoContext,
 			});

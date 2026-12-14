@@ -38,6 +38,8 @@ export type RpcGoalSession = Pick<
 	| "getGoalModeState"
 	| "setGoalModeState"
 	| "getPlanModeState"
+	| "getVibeModeState"
+	| "getPreciseModeState"
 	| "restrictToolNames"
 	| "getEnabledToolNames"
 	| "setActiveToolsByName"
@@ -236,6 +238,12 @@ export class RpcGoalController {
 		}
 		if (this.#session.getPlanModeState()?.enabled) {
 			throw new Error("Exit plan mode before starting a goal.");
+		}
+		if (this.#session.getVibeModeState()?.enabled) {
+			throw new Error("Exit vibe mode before starting a goal.");
+		}
+		if (this.#session.getPreciseModeState()?.enabled) {
+			throw new Error("Exit precise mode before starting a goal.");
 		}
 		if (this.#session.restrictToolNames) {
 			throw new Error("Goal mode is unavailable in a --no-tools session.");
