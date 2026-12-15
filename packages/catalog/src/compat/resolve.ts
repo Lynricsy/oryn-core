@@ -54,6 +54,7 @@ import {
 	resolveCascadeCatalogAxis,
 	resolveCascadeWireAxis,
 } from "./cascade";
+import { isForeignModelOnDeepseekProvider } from "./oryn-deepseek-proxy";
 import { endpointTypes, providerEntry } from "./providers";
 import { compareRevision, parseRevision, type Revision } from "./revision";
 import { classifyModel, stripThinkingVariantSuffix } from "./taxonomy";
@@ -364,6 +365,9 @@ interface OpenAIDetection {
 	isOpenCodeHost: boolean;
 	isOpenCodeProvider: boolean;
 	isDirectDeepseekApi: boolean;
+	isDeepseekFamily: boolean;
+	/** Oryn: a non-DeepSeek model behind the `deepseek` provider id on a third-party relay. */
+	isForeignOnDeepseekProvider: boolean;
 	isDeepseekReasoning: boolean;
 	isDirectDeepseekReasoning: boolean;
 	isVenice: boolean;
@@ -386,8 +390,14 @@ function detectOpenAI(
 	const isZhipu = endpoint.hosts.model.zhipu;
 	const isMoonshotNative = endpoint.hosts.model.moonshotNative;
 	const isXiaomiHost = endpoint.hosts.model.xiaomi;
-	const isDirectDeepseekApi = endpoint.hosts.model.deepseekDirect;
-	const isDeepseekFamily = endpoint.hosts.model.deepseekFamily || facts.is("deepseek");
+	const isForeignOnDeepseekProvider = isForeignModelOnDeepseekProvider(
+		spec.baseUrl,
+		endpoint.hosts,
+		facts.is("deepseek"),
+	);
+	const isDirectDeepseekApi = endpoint.hosts.model.deepseekDirect && !isForeignOnDeepseekProvider;
+	const isDeepseekFamily =
+		(endpoint.hosts.model.deepseekFamily && !isForeignOnDeepseekProvider) || facts.is("deepseek");
 	const isDeepseekReasoning = isDeepseekFamily && reasoningCapable;
 	const isLocalOpenAICompatBackend =
 		PROXY_OPENAI_COMPAT_PROVIDERS[backendProvider] !== true &&
@@ -401,6 +411,8 @@ function detectOpenAI(
 		isOpenCodeHost: endpoint.hosts.model.opencode,
 		isOpenCodeProvider: provider === "opencode-go" || provider === "opencode-zen",
 		isDirectDeepseekApi,
+		isDeepseekFamily,
+		isForeignOnDeepseekProvider,
 		isDeepseekReasoning,
 		isDirectDeepseekReasoning: isDirectDeepseekApi && isDeepseekReasoning,
 		isVenice: endpoint.hosts.model.venice,
@@ -446,7 +458,7 @@ function detectOpenAICompat(
 	const usesMoonshotKimiPreservedThinking = isMoonshotKimi && facts.family("k2.6");
 	const isAnthropicModel = endpoint.hosts.model.anthropic || facts.is("anthropic");
 	const isQwen = facts.is("qwen");
-	const isDeepseekFamily = endpoint.hosts.model.deepseekFamily || facts.is("deepseek");
+	const isDeepseekFamily = d.isDeepseekFamily;
 	const supportsZaiReasoningEffort = (d.isZai || d.isZhipu) && facts.is("glm") && facts.revGte("5.2");
 
 	const isNonStandard =
@@ -676,12 +688,15 @@ function fixupOpenAICompat(
 ): void {
 	const deepseekThinking = compat.extraBody?.thinking;
 	if (
-		d.isDirectDeepseekReasoning &&
-		typeof deepseekThinking === "object" &&
-		deepseekThinking !== null &&
-		"type" in deepseekThinking &&
-		deepseekThinking.type === "enabled"
+		(d.isForeignOnDeepseekProvider && spec.compat?.extraBody?.thinking === undefined) ||
+		(d.isDirectDeepseekReasoning &&
+			typeof deepseekThinking === "object" &&
+			deepseekThinking !== null &&
+			"type" in deepseekThinking &&
+			deepseekThinking.type === "enabled")
 	) {
+		// Direct DeepSeek reasoning moves the toggle into `whenThinking` below; a relayed
+		// foreign model (Oryn) drops the provider rule's toggle unless its own config set one.
 		const extraBody = { ...compat.extraBody };
 		delete extraBody.thinking;
 		compat.extraBody = Object.keys(extraBody).length > 0 ? extraBody : undefined;

@@ -79,6 +79,7 @@ import { handleSpotlight } from "./routes/spotlight";
 import { handleSystemOne } from "./routes/systemone";
 import { handleTranscriptions } from "./routes/transcriptions";
 import { handleVideoContent, handleVideoPoll, handleVideoSubmit } from "./routes/video";
+import { adoptStructuredOutput } from "./oryn-structured-output";
 import { type AuthGatewaySessionStateLease, AuthGatewaySessionStateStore } from "./session-state";
 import type {
 	AuthGatewayServerHandle,
@@ -209,9 +210,11 @@ function structuredResponseFormat(responseFormat: unknown): unknown {
 }
 
 /**
- * Structured output is forwarded only to Chat Completions upstreams, which take
- * `response_format` verbatim. Any other wire would return unconstrained text as
- * a 200, so the request is rejected and the caller can fall back on purpose.
+ * Structured output is forwarded verbatim only to Chat Completions upstreams;
+ * other wires get it as a forced tool or prompt constraint
+ * (`oryn-structured-output.ts`). A provider shim that re-routes a Chat
+ * Completions model to another wire at payload time would return unconstrained
+ * text as a 200, so that request is rejected instead.
  */
 function responseFormatUnsupported(model: Model<Api>): string {
 	return `response_format (structured output) is not supported by ${model.provider}/${model.id} (${model.api}); put the schema in the prompt or force a tool call instead`;
@@ -288,7 +291,7 @@ function buildStreamOptions(parsed: ParsedFormatRequest, model: Model<Api>, sign
 	}
 	const responseFormat = structuredResponseFormat(options.responseFormat);
 	if (responseFormat !== undefined) {
-		// The route already rejected non-Chat-Completions models; a provider
+		// Only Chat Completions models keep `response_format` here; a provider
 		// shim can still re-route the wire (Kimi / Cloudflare to Anthropic), so
 		// check the model the payload is actually built for.
 		opts.onPayload = (payload, payloadModel = model) => {
@@ -532,8 +535,11 @@ async function handleFormatEndpoint(
 		return route.module.formatError(400, "invalid_request_error", message);
 	}
 	if (controller.signal.aborted) return clientClosedResponse(route);
-	if (model.api !== "openai-completions" && structuredResponseFormat(parsed.options.responseFormat) !== undefined) {
-		return route.module.formatError(400, "invalid_request_error", responseFormatUnsupported(model));
+	const structuredFormat = structuredResponseFormat(parsed.options.responseFormat);
+	const structured =
+		structuredFormat === undefined ? undefined : adoptStructuredOutput(model, parsed, structuredFormat);
+	if (structured !== undefined && "error" in structured) {
+		return route.module.formatError(400, "invalid_request_error", structured.error);
 	}
 
 	const supportsOpenAIImageFileReferences =
@@ -630,8 +636,15 @@ async function handleFormatEndpoint(
 		wire: {
 			label: route.label,
 			errorResponse: route.module.formatError,
-			encodeResponse: message => route.module.encodeResponse(message, parsed.modelId),
-			encodeStream: (events, control) => route.module.encodeStream(events, parsed.modelId, parsed.options, control),
+			encodeResponse: message =>
+				route.module.encodeResponse(structured ? structured.message(message) : message, parsed.modelId),
+			encodeStream: (events, control) =>
+				route.module.encodeStream(
+					structured ? structured.stream(events) : events,
+					parsed.modelId,
+					parsed.options,
+					control,
+				),
 		},
 	});
 }
