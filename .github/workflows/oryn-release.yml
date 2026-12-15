@@ -1,4 +1,4 @@
-# Oryn 发布：tag `oryn-v*` 触发，构建 linux-x64 / linux-arm64 / darwin-arm64 的单文件 omp、RPC 类型声明与浏览器中继扩展 ZIP 并发布 Release。
+# Oryn 发布：tag `oryn-v*` 触发，构建 linux-x64 / linux-arm64 / darwin-arm64 / windows-x64 的单文件 omp、RPC 类型声明与浏览器中继扩展 ZIP 并发布 Release。
 # 不出 Intel mac（darwin-x64）：macos-15-intel 构建近一小时，拖慢每次发布；Runner 只支持 Apple 芯片的 mac。
 # 规程见 ORYN.md。
 name: oryn-release
@@ -27,6 +27,10 @@ jobs:
       name: build ${{ matrix.asset }}
       runs-on: ${{ matrix.runner }}
       timeout-minutes: 120
+      # Windows 也用 bash（Git Bash），各步骤的命令与 Linux / macOS 共用一份。
+      defaults:
+         run:
+            shell: bash
       strategy:
          fail-fast: false
          matrix:
@@ -45,7 +49,20 @@ jobs:
                  asset: omp-darwin-arm64
                  emit_dts: false
                  uname_m: arm64
+               # natives 在 Windows runner 上从源码构建（MSVC 工具链，静态 CRT），桌面 App 的本机 Agent 用。
+               - runner: windows-2025
+                 target: bun-windows-x64-baseline
+                 asset: omp-windows-x64.exe
+                 emit_dts: false
       steps:
+         # Windows 镜像的 git 默认 core.autocrlf=true：检出成 CRLF 会让内嵌进二进制的提示词与模板带上 \r，
+         # 与其它平台的构建不一致；longpaths 防 node_modules 深路径检出失败。
+         - name: Git line endings (Windows)
+           if: runner.os == 'Windows'
+           run: |
+              git config --global core.autocrlf false
+              git config --global core.eol lf
+              git config --global core.longpaths true
          - uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10 # v6.0.3
            with:
               ref: ${{ env.RELEASE_TAG }}
@@ -72,6 +89,19 @@ jobs:
               for tool in cmake ninja; do command -v "$tool" >/dev/null || brew install "$tool"; done
               cmake --version
               ninja --version
+         # Windows：cmake 与 LLVM（bindgen 用的 libclang）用镜像自带的，只补 ninja（opusic-sys 的 CMake Ninja 生成器）；
+         # cl.exe / link.exe 由 cc-rs 与 rustc 经 VS 注册表自行找到。
+         - name: Native build dependencies (Windows)
+           if: runner.os == 'Windows'
+           run: |
+              command -v ninja >/dev/null || choco install -y --no-progress ninja
+              llvm_bin="/c/Program Files/LLVM/bin"
+              if [ -f "$llvm_bin/libclang.dll" ]; then
+                 echo "LIBCLANG_PATH=C:\\Program Files\\LLVM\\bin" >> "$GITHUB_ENV"
+              fi
+              cmake --version
+              ninja --version
+              clang --version
          - name: Rust toolchain
            run: |
               if ! command -v rustup >/dev/null; then
@@ -98,6 +128,10 @@ jobs:
            run: ./dist/${{ matrix.asset }} --smoke-test
          - name: smoke-rpc
            run: node scripts/oryn/smoke-rpc.mjs ./dist/${{ matrix.asset }}
+         # Oryn 自有行为的单测只在 Linux 的同步规程里跑；Windows 是新平台，发布前在这里补跑一遍。
+         - name: Oryn tests (Windows)
+           if: runner.os == 'Windows'
+           run: bun test packages/coding-agent/test/oryn-*.test.ts
          - name: Emit omp-rpc-types.d.ts
            if: ${{ matrix.emit_dts }}
            run: bun scripts/oryn/emit-rpc-dts.ts --out dist/omp-rpc-types.d.ts
@@ -148,7 +182,7 @@ jobs:
            working-directory: dist
            run: |
               ls -la
-              sha256sum omp-linux-x64 omp-linux-arm64 omp-darwin-arm64 omp-rpc-types.d.ts omp-browser-relay-extension.zip > SHA256SUMS
+              sha256sum omp-linux-x64 omp-linux-arm64 omp-darwin-arm64 omp-windows-x64.exe omp-rpc-types.d.ts omp-browser-relay-extension.zip > SHA256SUMS
               cat SHA256SUMS
          - name: Publish release
            env:
@@ -158,5 +192,5 @@ jobs:
               commit="$(gh api "repos/$GH_REPO/commits/$RELEASE_TAG" --jq .sha)"
               notes="Oryn agent build from \`$commit\`. See ORYN.md."
               gh release create "$RELEASE_TAG" --title "$RELEASE_TAG" --notes "$notes" \
-                 dist/omp-linux-x64 dist/omp-linux-arm64 dist/omp-darwin-arm64 \
+                 dist/omp-linux-x64 dist/omp-linux-arm64 dist/omp-darwin-arm64 dist/omp-windows-x64.exe \
                  dist/omp-rpc-types.d.ts dist/omp-browser-relay-extension.zip dist/SHA256SUMS

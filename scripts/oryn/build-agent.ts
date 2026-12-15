@@ -7,7 +7,7 @@
  *   1. 从本仓库源码构建 natives 原生插件（Oryn Core 改了 crates/natives，见 ORYN.md，不能用 npm 上的官方 leaf 包）：
  *      走上游的本地 cargo 路径（`packages/natives/scripts/build-bindings.ts`，cargo profile 默认 `ci`），
  *      x64 插件由上游构建脚本固定为 x86-64-v2（Core 19.4 起每个平台只有一个 `pi_natives.<平台>.node`）；
- *      只能在目标架构的机器上构建（CI 用 x64 与 arm64 两种 runner）；
+ *      只能在目标架构的机器上构建（CI 用 x64 与 arm64 两种 runner，Windows x64 在 Windows runner 上构建）；
  *   2. 生成 stats 前端归档与导出 HTML 的 viewer（viewer 内嵌进二进制，见下方说明）；
  *   3. 调用 `packages/coding-agent/scripts/compile-binary.ts` 的 `compileCodingAgent` 编译单文件二进制；
  *   4. 无论成功与否都还原临时生成物，使仓库保持干净。
@@ -15,7 +15,8 @@
  * 用法（仓库根目录）：
  *   bun scripts/oryn/build-agent.ts --target bun-linux-x64-baseline --out dist/omp-linux-x64
  *   bun scripts/oryn/build-agent.ts --target bun-linux-arm64 --out dist/omp-linux-arm64
- * 省略 `--target` 时构建宿主平台；省略 `--out` 时输出到 `dist/omp-<os>-<arch>`。
+ *   bun scripts/oryn/build-agent.ts --target bun-windows-x64-baseline --out dist/omp-windows-x64.exe
+ * 省略 `--target` 时构建宿主平台；省略 `--out` 时输出到 `dist/omp-<natives 平台标签>`（Windows 上带 `.exe`）。
  */
 import * as fs from "node:fs/promises";
 import * as path from "node:path";
@@ -43,7 +44,7 @@ const argValue = (flag: string): string | undefined => {
 interface AgentTarget {
 	/** Bun --compile 目标；undefined 表示宿主平台。 */
 	readonly target?: Bun.Build.CompileTarget;
-	/** natives 平台标签，如 linux-x64。 */
+	/** natives 平台标签，按 `process.platform` 命名，如 linux-x64、win32-x64。 */
 	readonly platformTag: string;
 }
 
@@ -52,11 +53,15 @@ function resolveTarget(): AgentTarget {
 	if (!targetFlag || targetFlag === `bun-${process.platform}-${process.arch}`) {
 		return { platformTag: `${process.platform}-${process.arch}` };
 	}
-	const match = /^bun-(linux|darwin)-(arm64|x64)(?:-.*)?$/.exec(targetFlag);
+	const match = /^bun-(linux|darwin|windows)-(arm64|x64)(?:-.*)?$/.exec(targetFlag);
 	if (!match) {
-		throw new Error(`不支持的 --target '${targetFlag}'，应为 bun-linux-x64-baseline 或 bun-linux-arm64 等`);
+		throw new Error(
+			`不支持的 --target '${targetFlag}'，应为 bun-linux-x64-baseline、bun-linux-arm64 或 bun-windows-x64-baseline 等`,
+		);
 	}
-	return { target: targetFlag as Bun.Build.CompileTarget, platformTag: `${match[1]}-${match[2]}` };
+	// Bun 的目标名用 windows，natives 的平台标签随 process.platform 用 win32（pi_natives.win32-x64.node）。
+	const os = match[1] === "windows" ? "win32" : match[1];
+	return { target: targetFlag as Bun.Build.CompileTarget, platformTag: `${os}-${match[2]}` };
 }
 
 // ---------------------------------------------------------------------------
@@ -95,7 +100,8 @@ async function runCommand(command: string[], env: Record<string, string> = {}): 
 
 const target = resolveTarget();
 const [platform, arch] = target.platformTag.split("-") as [string, string];
-const out = path.resolve(argValue("--out") ?? path.join(repoRoot, "dist", `omp-${target.platformTag}`));
+const exeSuffix = platform === "win32" ? ".exe" : "";
+const out = path.resolve(argValue("--out") ?? path.join(repoRoot, "dist", `omp-${target.platformTag}${exeSuffix}`));
 await fs.mkdir(path.dirname(out), { recursive: true });
 
 await buildNativeAddon(target);

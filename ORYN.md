@@ -80,11 +80,11 @@ scripts/oryn/sync.sh
 
 | 文件 | 用途 |
 |---|---|
-| `scripts/oryn/build-agent.ts` | 构建单文件 omp：`bun scripts/oryn/build-agent.ts --target bun-linux-x64-baseline\|bun-linux-arm64\|bun-darwin-arm64\|bun-darwin-x64 --out <path>`（natives 在目标架构的机器上从源码构建） |
+| `scripts/oryn/build-agent.ts` | 构建单文件 omp：`bun scripts/oryn/build-agent.ts --target bun-linux-x64-baseline\|bun-linux-arm64\|bun-darwin-arm64\|bun-darwin-x64\|bun-windows-x64-baseline --out <path>`（natives 在目标架构的机器上从源码构建；Windows 的平台标签为 `win32-x64`，缺省输出名带 `.exe`） |
 | `scripts/oryn/smoke-rpc.mjs` | RPC 冒烟：`node scripts/oryn/smoke-rpc.mjs <omp>`，末行 `VERDICT PASS\|FAIL` |
 | `scripts/oryn/emit-rpc-dts.ts` | 产出自包含的 `dist/omp-rpc-types.d.ts`（`RpcCommand`、`RpcResponse`、全部帧），供 Oryn 前端使用 |
 | `scripts/oryn/sync.sh` | 合并 nornzach 与上游并完整验证 |
 
 ## 发布
 
-tag `oryn-v*` 触发 `oryn-release.yml`：`ubuntu-24.04` 构建 linux-x64、`ubuntu-24.04-arm` 构建 linux-arm64、`macos-15` 构建 darwin-arm64（mac 作业先断言 `uname -m`，构建后 ad-hoc `codesign`），各自跑 `omp --smoke-test` 与 `smoke-rpc.mjs`；另一个 `ubuntu-24.04` 作业执行 `bun run --cwd packages/browser-relay build`，产出盖好该 omp 版本的浏览器中继扩展。产物 `omp-linux-x64`、`omp-linux-arm64`、`omp-darwin-arm64`、`omp-rpc-types.d.ts`、`omp-browser-relay-extension.zip`、`SHA256SUMS` 发布到同名 Release。不出 Intel mac（darwin-x64）：`macos-15-intel` 构建近一小时，拖慢每次发布；`build-agent.ts` 仍接受 `bun-darwin-x64`，需要时可在 Intel mac 上本地构建。
+tag `oryn-v*` 触发 `oryn-release.yml`：`ubuntu-24.04` 构建 linux-x64、`ubuntu-24.04-arm` 构建 linux-arm64、`macos-15` 构建 darwin-arm64（mac 作业先断言 `uname -m`，构建后 ad-hoc `codesign`）、`windows-2025` 构建 windows-x64（全部步骤用 Git Bash；检出前关掉 `core.autocrlf`，natives 用 MSVC 工具链、镜像自带的 cmake 与 LLVM，另装 ninja；冒烟后另跑 `bun test packages/coding-agent/test/oryn-*.test.ts`），各自跑 `omp --smoke-test` 与 `smoke-rpc.mjs`；另一个 `ubuntu-24.04` 作业执行 `bun run --cwd packages/browser-relay build`，产出盖好该 omp 版本的浏览器中继扩展。产物 `omp-linux-x64`、`omp-linux-arm64`、`omp-darwin-arm64`、`omp-windows-x64.exe`（Oryn 桌面 App 在 Windows 上的本机 Agent 用）、`omp-rpc-types.d.ts`、`omp-browser-relay-extension.zip`、`SHA256SUMS` 发布到同名 Release。不出 Intel mac（darwin-x64）：`macos-15-intel` 构建近一小时，拖慢每次发布；`build-agent.ts` 仍接受 `bun-darwin-x64`，需要时可在 Intel mac 上本地构建。
