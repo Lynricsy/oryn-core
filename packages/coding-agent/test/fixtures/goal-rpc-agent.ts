@@ -227,6 +227,10 @@ if (Bun.env.GOAL_RPC_MEMORY === "mnemopi") {
 	}
 }
 if (Bun.env.GOAL_RPC_PLAN === "1") {
-	session.setPlanModeState({ enabled: true, planFilePath: path.join(cwd, "plan.md") });
+	// Oryn：rpc 启动时按活动分支对账计划模式（OrynPlanModelController.reconcileAfterSessionOpen），
+	// 只在内存里设的计划状态会被清掉；同 set_plan_mode 一样记一条 mode_change 才是真实的计划模式会话。
+	const planFilePath = path.join(cwd, "plan.md");
+	session.setPlanModeState({ enabled: true, planFilePath });
+	session.sessionManager.appendModeChange("plan", { planFilePath });
 }
 await runRpcMode(session);

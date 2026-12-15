@@ -9,7 +9,7 @@
  * - 之后计划再变（取消、到点开始、执行完毕、被阻塞）时推 `oryn_idle_maintenance` 帧；`get_state` 的 `idleMaintenance`
  *   供宿主断线重连后恢复。
  *
- * 是否真的压缩仍由 `compaction.idleEnabled`（缺省关）与 `compaction.idleThresholdTokens` 决定。
+ * 是否真的压缩仍由 `compaction.idleEnabled`（Core 19.5 起缺省开）与 `compaction.idleThresholdTokens` 决定。
  */
 import type { AgentSession } from "../../session/agent-session";
 import type { IdleMaintenancePlan } from "../../session/idle-maintenance";

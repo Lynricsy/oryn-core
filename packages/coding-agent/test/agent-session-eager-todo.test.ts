@@ -266,16 +266,17 @@ describe("AgentSession eager todo enforcement", () => {
 		expect(session.sessionManager.getSessionName()).toBe("Old title");
 	});
 
-	it("names an untitled session on todo init when the host shows its title", async () => {
-		// RPC and ACP clients display the session title without auto-titling from prompts.
+	it("does not name an untitled session on todo init even when the host shows its title", async () => {
+		// Oryn（ORYN.md「replan 由会话模型给标题」）：replan 只经 todo 的 title 参数改已有的自动标题，
+		// 不发标题模型请求，也不给还没有首个标题的会话起名；上游 b5b019546e 的「RPC 宿主在 todo init 时
+		// 用标题模型起首个名」不适用。
 		await createSession({ "title.refreshOnReplan": true }, { showsTitle: true });
-		mockTitles("Replanned title");
-		const titleApplied = waitForSessionName("Replanned title");
+		const titleModel = mockTitles("Model title");
 
-		await replan();
+		await replan("Replanned title");
 
-		await titleApplied;
-		expect(session.sessionManager.getSessionName()).toBe("Replanned title");
+		expect(titleModel).not.toHaveBeenCalled();
+		expect(session.sessionManager.getSessionName()).toBeUndefined();
 	});
 
 	it("does not name an untitled session on todo init when no host shows its title", async () => {

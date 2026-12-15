@@ -13,7 +13,7 @@ import type { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-sessi
 import * as gh from "@oh-my-pi/pi-coding-agent/tools/gh-pr-checkout";
 import { github } from "@oh-my-pi/pi-coding-agent/utils/github";
 import * as vcs from "@oh-my-pi/pi-natives/vcs";
-import { afterEach, describe, expect, it, vi } from "vitest";
+import { afterEach, describe, expect, it, vi } from "bun:test";
 
 // All GitHub access funnels through the shared github runner — spying there covers every
 // command without a live gh or network. The session stub only needs getCwd
@@ -44,7 +44,7 @@ function mockGithubRepo() {
 	vi.spyOn(vcs, "git").mockReturnValue(repository as never);
 	vi.spyOn(github, "json").mockImplementation(async (_cwd, args) => {
 		if (args[0] === "repo" && args[1] === "view") {
-			return { nameWithOwner: "acme/widgets", defaultBranchRef: { name: "main" } };
+			return { nameWithOwner: "acme/widgets", defaultBranchRef: { name: "main" } } as never;
 		}
 		throw new Error(`unexpected gh call: ${args.join(" ")}`);
 	});
@@ -75,7 +75,7 @@ describe("rpc-pr", () => {
 	it("pr_list maps rows with rollup CI counts", async () => {
 		mockGithubRepo();
 		vi.spyOn(github, "json").mockImplementation(async (_cwd, args) => {
-			if (args[0] === "repo") return { nameWithOwner: "acme/widgets", defaultBranchRef: { name: "main" } };
+			if (args[0] === "repo") return { nameWithOwner: "acme/widgets", defaultBranchRef: { name: "main" } } as never;
 			if (args[0] === "pr" && args[1] === "list") {
 				return [
 					{
@@ -96,7 +96,7 @@ describe("rpc-pr", () => {
 							{ status: "IN_PROGRESS", conclusion: null },
 						],
 					},
-				];
+				] as never;
 			}
 			throw new Error(`unexpected: ${args.join(" ")}`);
 		});
@@ -113,7 +113,7 @@ describe("rpc-pr", () => {
 	it("pr_get maps detail with files and checks", async () => {
 		mockGithubRepo();
 		vi.spyOn(github, "json").mockImplementation(async (_cwd, args) => {
-			if (args[0] === "repo") return { nameWithOwner: "acme/widgets", defaultBranchRef: { name: "main" } };
+			if (args[0] === "repo") return { nameWithOwner: "acme/widgets", defaultBranchRef: { name: "main" } } as never;
 			if (args[0] === "pr" && args[1] === "view") {
 				return {
 					number: 7,
@@ -130,7 +130,7 @@ describe("rpc-pr", () => {
 					reviewDecision: "APPROVED",
 					files: [{ path: "src/a.ts", additions: 5, deletions: 2, changeType: "MODIFIED" }],
 					statusCheckRollup: [{ name: "build", status: "COMPLETED", conclusion: "SUCCESS" }],
-				};
+				} as never;
 			}
 			throw new Error(`unexpected: ${args.join(" ")}`);
 		});
