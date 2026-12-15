@@ -43,6 +43,8 @@ interface Frame {
 }
 
 const FIXTURE = path.join(import.meta.dir, "fixtures", "oryn-plan-model-rpc-agent.ts");
+/** 依次拉起多个夹具进程的用例：Windows 上每次 spawn 加载夹具要 1–2 秒，bun 默认 5 秒不够。 */
+const MULTI_PROCESS_TIMEOUT_MS = 30_000;
 
 class FixtureRpc {
 	readonly frames: Frame[] = [];
@@ -616,57 +618,61 @@ describe("RPC plan mode model switching", () => {
 		});
 	});
 
-	test("keeps plan model on plan_approval reject/refine and restores on keep_context and save", async () => {
-		const rpc = await start({
-			ORYN_PLAN_ROLE: "anthropic/claude-opus-4-6:high",
-			ORYN_PROPOSE_ON_TURN: "1",
-		});
+	test(
+		"keeps plan model on plan_approval reject/refine and restores on keep_context and save",
+		async () => {
+			const rpc = await start({
+				ORYN_PLAN_ROLE: "anthropic/claude-opus-4-6:high",
+				ORYN_PROPOSE_ON_TURN: "1",
+			});
 
-		await rpc.data({ type: "set_plan_mode", enabled: true });
-		const proposal1 = rpc.waitFor(f => f.type === "plan_proposal");
-		await rpc.data({ type: "prompt", message: "make a plan" });
-		await proposal1;
+			await rpc.data({ type: "set_plan_mode", enabled: true });
+			const proposal1 = rpc.waitFor(f => f.type === "plan_proposal");
+			await rpc.data({ type: "prompt", message: "make a plan" });
+			await proposal1;
 
-		// 驳回不退出计划模式，保持 plan 模型
-		await rpc.data({ type: "plan_approval", approved: false });
-		const stillPlan = await rpc.state();
-		expect(stillPlan.planModeEnabled).toBe(true);
-		expect(stillPlan.model?.id).toBe("claude-opus-4-6");
+			// 驳回不退出计划模式，保持 plan 模型
+			await rpc.data({ type: "plan_approval", approved: false });
+			const stillPlan = await rpc.state();
+			expect(stillPlan.planModeEnabled).toBe(true);
+			expect(stillPlan.model?.id).toBe("claude-opus-4-6");
 
-		// keep_context 路径退出计划模式并恢复进入前模型（不新建会话）
-		const rpcKeep = await start({
-			ORYN_PLAN_ROLE: "anthropic/claude-opus-4-6:high",
-			ORYN_PROPOSE_ON_TURN: "1",
-		});
-		await rpcKeep.data({ type: "set_plan_mode", enabled: true });
-		const proposalKeep = rpcKeep.waitFor(f => f.type === "plan_proposal");
-		await rpcKeep.data({ type: "prompt", message: "make a plan" });
-		await proposalKeep;
-		await rpcKeep.data({ type: "plan_approval", approved: true, option: "keep_context" });
-		const afterKeep = await rpcKeep.state();
-		expect(afterKeep.planModeEnabled).toBe(false);
-		expect(afterKeep.model?.id).toBe("claude-sonnet-4-5");
-		expect(afterKeep.thinkingLevel).toBe(ThinkingLevel.Medium);
-		// save 路径退出计划模式并恢复进入前模型
-		const rpcSave = await start({
-			ORYN_PLAN_ROLE: "anthropic/claude-opus-4-6:high",
-			ORYN_PROPOSE_ON_TURN: "1",
-		});
-		await rpcSave.data({ type: "set_plan_mode", enabled: true });
-		const proposalSave = rpcSave.waitFor(f => f.type === "plan_proposal");
-		await rpcSave.data({ type: "prompt", message: "make a plan" });
-		await proposalSave;
-		await rpcSave.data({
-			type: "plan_approval",
-			approved: true,
-			option: "save",
-			savePath: path.join(rpcSave.dir, "saved-plan.md"),
-		});
-		const afterSave = await rpcSave.state();
-		expect(afterSave.planModeEnabled).toBe(false);
-		expect(afterSave.model?.id).toBe("claude-sonnet-4-5");
-		expect(afterSave.thinkingLevel).toBe(ThinkingLevel.Medium);
-	});
+			// keep_context 路径退出计划模式并恢复进入前模型（不新建会话）
+			const rpcKeep = await start({
+				ORYN_PLAN_ROLE: "anthropic/claude-opus-4-6:high",
+				ORYN_PROPOSE_ON_TURN: "1",
+			});
+			await rpcKeep.data({ type: "set_plan_mode", enabled: true });
+			const proposalKeep = rpcKeep.waitFor(f => f.type === "plan_proposal");
+			await rpcKeep.data({ type: "prompt", message: "make a plan" });
+			await proposalKeep;
+			await rpcKeep.data({ type: "plan_approval", approved: true, option: "keep_context" });
+			const afterKeep = await rpcKeep.state();
+			expect(afterKeep.planModeEnabled).toBe(false);
+			expect(afterKeep.model?.id).toBe("claude-sonnet-4-5");
+			expect(afterKeep.thinkingLevel).toBe(ThinkingLevel.Medium);
+			// save 路径退出计划模式并恢复进入前模型
+			const rpcSave = await start({
+				ORYN_PLAN_ROLE: "anthropic/claude-opus-4-6:high",
+				ORYN_PROPOSE_ON_TURN: "1",
+			});
+			await rpcSave.data({ type: "set_plan_mode", enabled: true });
+			const proposalSave = rpcSave.waitFor(f => f.type === "plan_proposal");
+			await rpcSave.data({ type: "prompt", message: "make a plan" });
+			await proposalSave;
+			await rpcSave.data({
+				type: "plan_approval",
+				approved: true,
+				option: "save",
+				savePath: path.join(rpcSave.dir, "saved-plan.md"),
+			});
+			const afterSave = await rpcSave.state();
+			expect(afterSave.planModeEnabled).toBe(false);
+			expect(afterSave.model?.id).toBe("claude-sonnet-4-5");
+			expect(afterSave.thinkingLevel).toBe(ThinkingLevel.Medium);
+		},
+		MULTI_PROCESS_TIMEOUT_MS,
+	);
 
 	/** 进入计划模式并让模型提交计划，返回 `plan_proposal` 帧。 */
 	async function propose(rpc: FixtureRpc): Promise<Frame> {
@@ -680,39 +686,43 @@ describe("RPC plan mode model switching", () => {
 		return entries.filter(e => e.type === "custom" && e.customType === ORYN_MODEL_SOURCE_ENTRY).at(-1)?.data;
 	}
 
-	test("plan_proposal lists execution tiers; approving with a role runs on that tier after the restore", async () => {
-		const env = {
-			ORYN_PLAN_ROLE: "anthropic/claude-opus-4-6:high",
-			ORYN_SLOW_ROLE: "anthropic/claude-opus-4-6",
-			ORYN_PROPOSE_ON_TURN: "1",
-		};
-		const rpc = await start(env);
-		const proposal = await propose(rpc);
-		expect(proposal.defaultTier).toBe("default");
-		expect(proposal.tiers).toEqual([
-			expect.objectContaining({ role: "default", provider: "anthropic", model: "claude-sonnet-4-5" }),
-			expect.objectContaining({ role: "slow", provider: "anthropic", model: "claude-opus-4-6" }),
-		]);
+	test(
+		"plan_proposal lists execution tiers; approving with a role runs on that tier after the restore",
+		async () => {
+			const env = {
+				ORYN_PLAN_ROLE: "anthropic/claude-opus-4-6:high",
+				ORYN_SLOW_ROLE: "anthropic/claude-opus-4-6",
+				ORYN_PROPOSE_ON_TURN: "1",
+			};
+			const rpc = await start(env);
+			const proposal = await propose(rpc);
+			expect(proposal.defaultTier).toBe("default");
+			expect(proposal.tiers).toEqual([
+				expect.objectContaining({ role: "default", provider: "anthropic", model: "claude-sonnet-4-5" }),
+				expect.objectContaining({ role: "slow", provider: "anthropic", model: "claude-opus-4-6" }),
+			]);
 
-		await rpc.data({ type: "plan_approval", approved: true, option: "keep_context", role: "slow" });
-		const after = await rpc.state();
-		expect(after.planModeEnabled).toBe(false);
-		expect(after.model?.id).toBe("claude-opus-4-6");
-		expect(lastSource(await rpc.readSessionEntries(after.sessionFile!))).toEqual({
-			v: 1,
-			source: "role",
-			model: "anthropic/claude-opus-4-6",
-			role: "slow",
-		});
+			await rpc.data({ type: "plan_approval", approved: true, option: "keep_context", role: "slow" });
+			const after = await rpc.state();
+			expect(after.planModeEnabled).toBe(false);
+			expect(after.model?.id).toBe("claude-opus-4-6");
+			expect(lastSource(await rpc.readSessionEntries(after.sessionFile!))).toEqual({
+				v: 1,
+				source: "role",
+				model: "anthropic/claude-opus-4-6",
+				role: "slow",
+			});
 
-		// execute 跨 newSession：档位落在新会话上
-		const rpcExec = await start(env);
-		await propose(rpcExec);
-		await rpcExec.data({ type: "plan_approval", approved: true, option: "execute", role: "slow" });
-		const afterExec = await rpcExec.state();
-		expect(afterExec.model?.id).toBe("claude-opus-4-6");
-		expect(lastSource(await rpcExec.readSessionEntries(afterExec.sessionFile!))).toMatchObject({ role: "slow" });
-	});
+			// execute 跨 newSession：档位落在新会话上
+			const rpcExec = await start(env);
+			await propose(rpcExec);
+			await rpcExec.data({ type: "plan_approval", approved: true, option: "execute", role: "slow" });
+			const afterExec = await rpcExec.state();
+			expect(afterExec.model?.id).toBe("claude-opus-4-6");
+			expect(lastSource(await rpcExec.readSessionEntries(afterExec.sessionFile!))).toMatchObject({ role: "slow" });
+		},
+		MULTI_PROCESS_TIMEOUT_MS,
+	);
 
 	test("an unknown execution role fails before any state change and leaves the proposal answerable", async () => {
 		const rpc = await start({
@@ -946,220 +956,236 @@ describe("RPC plan mode model switching", () => {
 		expect(warnings).toHaveLength(1);
 	});
 
-	test("persists plan mode and baseline across restart: continue in plan mode, then exit restores original model A", async () => {
-		const env = {
-			ORYN_SLOW_ROLE: "anthropic/claude-opus-4-6:high",
-			ORYN_PLAN_ROLE: "@slow",
-		};
-		const rpc1 = await start(env);
-		const sessionDir = path.join(rpc1.dir, "sessions");
+	test(
+		"persists plan mode and baseline across restart: continue in plan mode, then exit restores original model A",
+		async () => {
+			const env = {
+				ORYN_SLOW_ROLE: "anthropic/claude-opus-4-6:high",
+				ORYN_PLAN_ROLE: "@slow",
+			};
+			const rpc1 = await start(env);
+			const sessionDir = path.join(rpc1.dir, "sessions");
 
-		// 在常驻模型 A 上建立来源记录并跑一轮，确保会话文件非空可被 open_session 恢复
-		await rpc1.data({ type: "oryn_select_model", role: "default" });
-		const firstDone = rpc1.waitFor(f => f.type === "agent_end");
-		await rpc1.data({ type: "prompt", message: "hello before plan" });
-		await firstDone;
+			// 在常驻模型 A 上建立来源记录并跑一轮，确保会话文件非空可被 open_session 恢复
+			await rpc1.data({ type: "oryn_select_model", role: "default" });
+			const firstDone = rpc1.waitFor(f => f.type === "agent_end");
+			await rpc1.data({ type: "prompt", message: "hello before plan" });
+			await firstDone;
 
-		// 进入计划模式 → 切到计划模型 B（opus:high）
-		await rpc1.data({ type: "set_plan_mode", enabled: true });
-		const inPlan1 = await rpc1.state();
-		expect(inPlan1.planModeEnabled).toBe(true);
-		expect(inPlan1.model?.id).toBe("claude-opus-4-6");
-		expect(inPlan1.thinkingLevel).toBe(ThinkingLevel.High);
-		rpc1.stop();
+			// 进入计划模式 → 切到计划模型 B（opus:high）
+			await rpc1.data({ type: "set_plan_mode", enabled: true });
+			const inPlan1 = await rpc1.state();
+			expect(inPlan1.planModeEnabled).toBe(true);
+			expect(inPlan1.model?.id).toBe("claude-opus-4-6");
+			expect(inPlan1.thinkingLevel).toBe(ThinkingLevel.High);
+			rpc1.stop();
 
-		// 重启进程 2：无显式模型 open_session → 恢复计划模式与模型 B，继续对话仍在 B
-		const rpc2 = startIn(rpc1.dir, env);
-		await rpc2.data({ type: "open_session", sessionDir });
-		const afterRestart = await rpc2.state();
-		expect(afterRestart.planModeEnabled).toBe(true);
-		expect(afterRestart.model?.id).toBe("claude-opus-4-6");
-		expect(afterRestart.thinkingLevel).toBe(ThinkingLevel.High);
+			// 重启进程 2：无显式模型 open_session → 恢复计划模式与模型 B，继续对话仍在 B
+			const rpc2 = startIn(rpc1.dir, env);
+			await rpc2.data({ type: "open_session", sessionDir });
+			const afterRestart = await rpc2.state();
+			expect(afterRestart.planModeEnabled).toBe(true);
+			expect(afterRestart.model?.id).toBe("claude-opus-4-6");
+			expect(afterRestart.thinkingLevel).toBe(ThinkingLevel.High);
 
-		// 在重启后的进程里继续一轮计划对话，模型仍保持 B
-		const secondDone = rpc2.waitFor(f => f.type === "agent_end");
-		await rpc2.data({ type: "prompt", message: "continue planning after restart" });
-		await secondDone;
-		expect((await rpc2.state()).model?.id).toBe("claude-opus-4-6");
+			// 在重启后的进程里继续一轮计划对话，模型仍保持 B
+			const secondDone = rpc2.waitFor(f => f.type === "agent_end");
+			await rpc2.data({ type: "prompt", message: "continue planning after restart" });
+			await secondDone;
+			expect((await rpc2.state()).model?.id).toBe("claude-opus-4-6");
 
-		// 退出计划模式 → 恢复最初的原基线 A（sonnet:medium + role:default），而非留在 B
-		await rpc2.data({ type: "set_plan_mode", enabled: false });
-		const afterExit = await rpc2.state();
-		expect(afterExit.planModeEnabled).toBe(false);
-		expect(afterExit.model?.id).toBe("claude-sonnet-4-5");
-		expect(afterExit.thinkingLevel).toBe(ThinkingLevel.Medium);
+			// 退出计划模式 → 恢复最初的原基线 A（sonnet:medium + role:default），而非留在 B
+			await rpc2.data({ type: "set_plan_mode", enabled: false });
+			const afterExit = await rpc2.state();
+			expect(afterExit.planModeEnabled).toBe(false);
+			expect(afterExit.model?.id).toBe("claude-sonnet-4-5");
+			expect(afterExit.thinkingLevel).toBe(ThinkingLevel.Medium);
 
-		const entries = await rpc2.readSessionEntries(afterExit.sessionFile!);
-		const sources = entries.filter(e => e.type === "custom" && e.customType === ORYN_MODEL_SOURCE_ENTRY);
-		expect(sources.at(-1)?.data).toEqual({
-			v: 1,
-			source: "role",
-			model: "anthropic/claude-sonnet-4-5",
-			role: "default",
-		});
-	});
+			const entries = await rpc2.readSessionEntries(afterExit.sessionFile!);
+			const sources = entries.filter(e => e.type === "custom" && e.customType === ORYN_MODEL_SOURCE_ENTRY);
+			expect(sources.at(-1)?.data).toEqual({
+				v: 1,
+				source: "role",
+				model: "anthropic/claude-sonnet-4-5",
+				role: "default",
+			});
+		},
+		MULTI_PROCESS_TIMEOUT_MS,
+	);
 
-	test("open_session with Oryn persistent baseline model A keeps active plan model B and still restores A on exit", async () => {
-		const env = {
-			ORYN_PLAN_ROLE: "anthropic/claude-opus-4-6:high",
-		};
-		const rpc1 = await start(env);
-		const sessionDir = path.join(rpc1.dir, "sessions");
+	test(
+		"open_session with Oryn persistent baseline model A keeps active plan model B and still restores A on exit",
+		async () => {
+			const env = {
+				ORYN_PLAN_ROLE: "anthropic/claude-opus-4-6:high",
+			};
+			const rpc1 = await start(env);
+			const sessionDir = path.join(rpc1.dir, "sessions");
 
-		await rpc1.data({ type: "oryn_select_model", role: "default" });
-		const firstDone = rpc1.waitFor(f => f.type === "agent_end");
-		await rpc1.data({ type: "prompt", message: "hello before plan" });
-		await firstDone;
+			await rpc1.data({ type: "oryn_select_model", role: "default" });
+			const firstDone = rpc1.waitFor(f => f.type === "agent_end");
+			await rpc1.data({ type: "prompt", message: "hello before plan" });
+			await firstDone;
 
-		await rpc1.data({ type: "set_plan_mode", enabled: true });
-		expect((await rpc1.state()).model?.id).toBe("claude-opus-4-6");
-		rpc1.stop();
+			await rpc1.data({ type: "set_plan_mode", enabled: true });
+			expect((await rpc1.state()).model?.id).toBe("claude-opus-4-6");
+			rpc1.stop();
 
-		// 模拟 Oryn 控制面冷重启后带常驻基线 A 调用 open_session
-		const rpc2 = startIn(rpc1.dir, env);
-		await rpc2.data({
-			type: "open_session",
-			sessionDir,
-			provider: "anthropic",
-			modelId: "claude-sonnet-4-5",
-		});
-		const resumed = await rpc2.state();
-		expect(resumed.planModeEnabled).toBe(true);
-		expect(resumed.model?.id).toBe("claude-opus-4-6");
-		expect(resumed.thinkingLevel).toBe(ThinkingLevel.High);
+			// 模拟 Oryn 控制面冷重启后带常驻基线 A 调用 open_session
+			const rpc2 = startIn(rpc1.dir, env);
+			await rpc2.data({
+				type: "open_session",
+				sessionDir,
+				provider: "anthropic",
+				modelId: "claude-sonnet-4-5",
+			});
+			const resumed = await rpc2.state();
+			expect(resumed.planModeEnabled).toBe(true);
+			expect(resumed.model?.id).toBe("claude-opus-4-6");
+			expect(resumed.thinkingLevel).toBe(ThinkingLevel.High);
 
-		// 退出计划模式仍准确恢复 A
-		await rpc2.data({ type: "set_plan_mode", enabled: false });
-		const afterExit = await rpc2.state();
-		expect(afterExit.planModeEnabled).toBe(false);
-		expect(afterExit.model?.id).toBe("claude-sonnet-4-5");
-		expect(afterExit.thinkingLevel).toBe(ThinkingLevel.Medium);
-	});
+			// 退出计划模式仍准确恢复 A
+			await rpc2.data({ type: "set_plan_mode", enabled: false });
+			const afterExit = await rpc2.state();
+			expect(afterExit.planModeEnabled).toBe(false);
+			expect(afterExit.model?.id).toBe("claude-sonnet-4-5");
+			expect(afterExit.thinkingLevel).toBe(ThinkingLevel.Medium);
+		},
+		MULTI_PROCESS_TIMEOUT_MS,
+	);
 
-	test("resumed plan session keeps its persisted baseline (incl. auto thinking) against Oryn's concrete open_session values", async () => {
-		const env = { ORYN_PLAN_ROLE: "anthropic/claude-opus-4-6:high" };
-		const rpc1 = await start(env);
-		const sessionDir = path.join(rpc1.dir, "sessions");
+	test(
+		"resumed plan session keeps its persisted baseline (incl. auto thinking) against Oryn's concrete open_session values",
+		async () => {
+			const env = { ORYN_PLAN_ROLE: "anthropic/claude-opus-4-6:high" };
+			const rpc1 = await start(env);
+			const sessionDir = path.join(rpc1.dir, "sessions");
 
-		await rpc1.data({ type: "oryn_select_model", role: "default" });
-		await rpc1.data({ type: "set_thinking_level", level: "auto" });
-		const before = await rpc1.state();
-		expect(before.thinkingConfigured).toBe("auto");
-		const firstDone = rpc1.waitFor(f => f.type === "agent_end");
-		await rpc1.data({ type: "prompt", message: "hello before plan" });
-		await firstDone;
-		await rpc1.data({ type: "set_plan_mode", enabled: true });
-		expect((await rpc1.state()).model?.id).toBe("claude-opus-4-6");
-		rpc1.stop();
+			await rpc1.data({ type: "oryn_select_model", role: "default" });
+			await rpc1.data({ type: "set_thinking_level", level: "auto" });
+			const before = await rpc1.state();
+			expect(before.thinkingConfigured).toBe("auto");
+			const firstDone = rpc1.waitFor(f => f.type === "agent_end");
+			await rpc1.data({ type: "prompt", message: "hello before plan" });
+			await firstDone;
+			await rpc1.data({ type: "set_plan_mode", enabled: true });
+			expect((await rpc1.state()).model?.id).toBe("claude-opus-4-6");
+			rpc1.stop();
 
-		// Oryn 冷重启：线程行只存了 get_state.thinkingLevel 的实际档位（不是 auto），连同常驻模型发回
-		const rpc2 = startIn(rpc1.dir, env);
-		const opened = await rpc2.data<{ resumed: boolean }>({
-			type: "open_session",
-			sessionDir,
-			provider: "anthropic",
-			modelId: "claude-sonnet-4-5",
-			thinkingLevel: before.thinkingLevel ?? "medium",
-		});
-		expect(opened.resumed).toBe(true);
-		expect((await rpc2.state()).model?.id).toBe("claude-opus-4-6");
+			// Oryn 冷重启：线程行只存了 get_state.thinkingLevel 的实际档位（不是 auto），连同常驻模型发回
+			const rpc2 = startIn(rpc1.dir, env);
+			const opened = await rpc2.data<{ resumed: boolean }>({
+				type: "open_session",
+				sessionDir,
+				provider: "anthropic",
+				modelId: "claude-sonnet-4-5",
+				thinkingLevel: before.thinkingLevel ?? "medium",
+			});
+			expect(opened.resumed).toBe(true);
+			expect((await rpc2.state()).model?.id).toBe("claude-opus-4-6");
 
-		await rpc2.data({ type: "set_plan_mode", enabled: false });
-		const afterExit = await rpc2.state();
-		expect(afterExit.model?.id).toBe("claude-sonnet-4-5");
-		expect(afterExit.thinkingConfigured).toBe("auto");
+			await rpc2.data({ type: "set_plan_mode", enabled: false });
+			const afterExit = await rpc2.state();
+			expect(afterExit.model?.id).toBe("claude-sonnet-4-5");
+			expect(afterExit.thinkingConfigured).toBe("auto");
 
-		// 来源记录也来自持久基线，没有被丢弃
-		const entries = await rpc2.readSessionEntries(afterExit.sessionFile!);
-		const sources = entries.filter(e => e.type === "custom" && e.customType === ORYN_MODEL_SOURCE_ENTRY);
-		expect(sources.at(-1)?.data).toEqual({
-			v: 1,
-			source: "role",
-			model: "anthropic/claude-sonnet-4-5",
-			role: "default",
-		});
-	});
+			// 来源记录也来自持久基线，没有被丢弃
+			const entries = await rpc2.readSessionEntries(afterExit.sessionFile!);
+			const sources = entries.filter(e => e.type === "custom" && e.customType === ORYN_MODEL_SOURCE_ENTRY);
+			expect(sources.at(-1)?.data).toEqual({
+				v: 1,
+				source: "role",
+				model: "anthropic/claude-sonnet-4-5",
+				role: "default",
+			});
+		},
+		MULTI_PROCESS_TIMEOUT_MS,
+	);
 
-	test("writes baseline A before B model_change so crashing right after B lands still restores A on exit", async () => {
-		const env = {
-			ORYN_PLAN_ROLE: "anthropic/claude-opus-4-6:high",
-		};
-		const rpc1 = await start(env);
-		const sessionDir = path.join(rpc1.dir, "sessions");
+	test(
+		"writes baseline A before B model_change so crashing right after B lands still restores A on exit",
+		async () => {
+			const env = {
+				ORYN_PLAN_ROLE: "anthropic/claude-opus-4-6:high",
+			};
+			const rpc1 = await start(env);
+			const sessionDir = path.join(rpc1.dir, "sessions");
 
-		await rpc1.data({ type: "oryn_select_model", role: "default" });
-		const firstDone = rpc1.waitFor(f => f.type === "agent_end");
-		await rpc1.data({ type: "prompt", message: "hello before plan" });
-		await firstDone;
+			await rpc1.data({ type: "oryn_select_model", role: "default" });
+			const firstDone = rpc1.waitFor(f => f.type === "agent_end");
+			await rpc1.data({ type: "prompt", message: "hello before plan" });
+			await firstDone;
 
-		await rpc1.data({ type: "set_plan_mode", enabled: true });
-		const inPlan = await rpc1.state();
-		const sessionFile = inPlan.sessionFile!;
-		rpc1.stop();
+			await rpc1.data({ type: "set_plan_mode", enabled: true });
+			const inPlan = await rpc1.state();
+			const sessionFile = inPlan.sessionFile!;
+			rpc1.stop();
 
-		const rawLines = (await fs.readFile(sessionFile, "utf8")).split("\n").filter(Boolean);
-		const parsed = rawLines.map(line => JSON.parse(line) as Record<string, unknown>);
-		const isObject = (v: unknown): v is Record<string, unknown> => typeof v === "object" && v !== null;
-		const baselineIdx = parsed.findIndex(
-			e =>
-				e.type === "custom" &&
-				e.customType === ORYN_PLAN_BASELINE_ENTRY &&
-				isObject(e.data) &&
-				e.data.active === true,
-		);
-		const modelBIdx = parsed.findIndex(e => e.type === "model_change" && e.model === "anthropic/claude-opus-4-6");
-		const sourceBIdx = parsed.findIndex(
-			e =>
-				e.type === "custom" &&
-				e.customType === ORYN_MODEL_SOURCE_ENTRY &&
-				isObject(e.data) &&
-				e.data.role === "plan",
-		);
-		expect(baselineIdx).toBeGreaterThan(-1);
-		expect(modelBIdx).toBeGreaterThan(-1);
-		expect(sourceBIdx).toBeGreaterThan(-1);
-		expect(baselineIdx).toBeLessThan(modelBIdx);
-		expect(baselineIdx).toBeLessThan(sourceBIdx);
+			const rawLines = (await fs.readFile(sessionFile, "utf8")).split("\n").filter(Boolean);
+			const parsed = rawLines.map(line => JSON.parse(line) as Record<string, unknown>);
+			const isObject = (v: unknown): v is Record<string, unknown> => typeof v === "object" && v !== null;
+			const baselineIdx = parsed.findIndex(
+				e =>
+					e.type === "custom" &&
+					e.customType === ORYN_PLAN_BASELINE_ENTRY &&
+					isObject(e.data) &&
+					e.data.active === true,
+			);
+			const modelBIdx = parsed.findIndex(e => e.type === "model_change" && e.model === "anthropic/claude-opus-4-6");
+			const sourceBIdx = parsed.findIndex(
+				e =>
+					e.type === "custom" &&
+					e.customType === ORYN_MODEL_SOURCE_ENTRY &&
+					isObject(e.data) &&
+					e.data.role === "plan",
+			);
+			expect(baselineIdx).toBeGreaterThan(-1);
+			expect(modelBIdx).toBeGreaterThan(-1);
+			expect(sourceBIdx).toBeGreaterThan(-1);
+			expect(baselineIdx).toBeLessThan(modelBIdx);
+			expect(baselineIdx).toBeLessThan(sourceBIdx);
 
-		// 边界 1：截断到刚写完 baseline A、尚未写入 model_change(B) 之前崩溃
-		const crashBeforeModelB = `${rawLines.slice(0, baselineIdx + 1).join("\n")}\n`;
-		await fs.writeFile(sessionFile, crashBeforeModelB, "utf8");
-		const rpcBefore = startIn(rpc1.dir, env);
-		await rpcBefore.data({ type: "open_session", sessionDir });
-		const resumedBefore = await rpcBefore.state();
-		expect(resumedBefore.planModeEnabled).toBe(true);
-		expect(resumedBefore.model?.id).toBe("claude-opus-4-6");
-		expect(resumedBefore.thinkingLevel).toBe(ThinkingLevel.High);
-		await rpcBefore.data({ type: "set_plan_mode", enabled: false });
-		const exitBefore = await rpcBefore.state();
-		expect(exitBefore.model?.id).toBe("claude-sonnet-4-5");
-		expect(exitBefore.thinkingLevel).toBe(ThinkingLevel.Medium);
-		rpcBefore.stop();
+			// 边界 1：截断到刚写完 baseline A、尚未写入 model_change(B) 之前崩溃
+			const crashBeforeModelB = `${rawLines.slice(0, baselineIdx + 1).join("\n")}\n`;
+			await fs.writeFile(sessionFile, crashBeforeModelB, "utf8");
+			const rpcBefore = startIn(rpc1.dir, env);
+			await rpcBefore.data({ type: "open_session", sessionDir });
+			const resumedBefore = await rpcBefore.state();
+			expect(resumedBefore.planModeEnabled).toBe(true);
+			expect(resumedBefore.model?.id).toBe("claude-opus-4-6");
+			expect(resumedBefore.thinkingLevel).toBe(ThinkingLevel.High);
+			await rpcBefore.data({ type: "set_plan_mode", enabled: false });
+			const exitBefore = await rpcBefore.state();
+			expect(exitBefore.model?.id).toBe("claude-sonnet-4-5");
+			expect(exitBefore.thinkingLevel).toBe(ThinkingLevel.Medium);
+			rpcBefore.stop();
 
-		// 边界 2：截断到刚落盘 model_change(B)（任何后续写入之前），模拟两次持久化之间崩溃
-		const crashAfterModelB = `${rawLines.slice(0, modelBIdx + 1).join("\n")}\n`;
-		await fs.writeFile(sessionFile, crashAfterModelB, "utf8");
+			// 边界 2：截断到刚落盘 model_change(B)（任何后续写入之前），模拟两次持久化之间崩溃
+			const crashAfterModelB = `${rawLines.slice(0, modelBIdx + 1).join("\n")}\n`;
+			await fs.writeFile(sessionFile, crashAfterModelB, "utf8");
 
-		const rpc2 = startIn(rpc1.dir, env);
-		await rpc2.data({ type: "open_session", sessionDir });
-		const resumed = await rpc2.state();
-		expect(resumed.planModeEnabled).toBe(true);
-		expect(resumed.model?.id).toBe("claude-opus-4-6");
+			const rpc2 = startIn(rpc1.dir, env);
+			await rpc2.data({ type: "open_session", sessionDir });
+			const resumed = await rpc2.state();
+			expect(resumed.planModeEnabled).toBe(true);
+			expect(resumed.model?.id).toBe("claude-opus-4-6");
 
-		// 退出计划模式必须仍能恢复 A（不会因为崩溃在 B 之后而永久丢掉基线）
-		await rpc2.data({ type: "set_plan_mode", enabled: false });
-		const afterExit = await rpc2.state();
-		expect(afterExit.planModeEnabled).toBe(false);
-		expect(afterExit.model?.id).toBe("claude-sonnet-4-5");
-		expect(afterExit.thinkingLevel).toBe(ThinkingLevel.Medium);
+			// 退出计划模式必须仍能恢复 A（不会因为崩溃在 B 之后而永久丢掉基线）
+			await rpc2.data({ type: "set_plan_mode", enabled: false });
+			const afterExit = await rpc2.state();
+			expect(afterExit.planModeEnabled).toBe(false);
+			expect(afterExit.model?.id).toBe("claude-sonnet-4-5");
+			expect(afterExit.thinkingLevel).toBe(ThinkingLevel.Medium);
 
-		const entriesAfter = await rpc2.readSessionEntries(afterExit.sessionFile!);
-		const sourcesAfter = entriesAfter.filter(e => e.type === "custom" && e.customType === ORYN_MODEL_SOURCE_ENTRY);
-		expect(sourcesAfter.at(-1)?.data).toEqual({
-			v: 1,
-			source: "role",
-			model: "anthropic/claude-sonnet-4-5",
-			role: "default",
-		});
-	});
+			const entriesAfter = await rpc2.readSessionEntries(afterExit.sessionFile!);
+			const sourcesAfter = entriesAfter.filter(e => e.type === "custom" && e.customType === ORYN_MODEL_SOURCE_ENTRY);
+			expect(sourcesAfter.at(-1)?.data).toEqual({
+				v: 1,
+				source: "role",
+				model: "anthropic/claude-sonnet-4-5",
+				role: "default",
+			});
+		},
+		MULTI_PROCESS_TIMEOUT_MS,
+	);
 });

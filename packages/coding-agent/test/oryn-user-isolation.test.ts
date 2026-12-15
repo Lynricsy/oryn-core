@@ -173,9 +173,12 @@ describe("ORYN_ISOLATE_USER_SOURCES", () => {
 			"-o",
 			`UserKnownHostsFile="${path.join(dir, "known_hosts")}"`,
 		]);
-		expect((await fs.stat(dir)).mode & 0o777).toBe(0o700);
 		const stat = await fs.stat(config);
-		expect(stat.mode & 0o777).toBe(0o600);
+		// Windows 没有 POSIX 权限位（stat 的 mode 恒为 0o666 / 0o777 一类），只在 Unix 上断言。
+		if (process.platform !== "win32") {
+			expect((await fs.stat(dir)).mode & 0o777).toBe(0o700);
+			expect(stat.mode & 0o777).toBe(0o600);
+		}
 		expect(stat.size).toBe(0);
 
 		// 已有内容不被截断
@@ -185,7 +188,8 @@ describe("ORYN_ISOLATE_USER_SOURCES", () => {
 	});
 
 	test("ssh 控制目录：按 ORYN_SSH_KEY 隔离，超预算的回退目录也按密钥区分", () => {
-		const controlBase = "/home/u/.oryn/omp/agent/ssh-control";
+		// path.join 按本平台规整分隔符：实现用 path.join 拼目录，Windows 上得到反斜杠。
+		const controlBase = path.join("/home/u/.oryn/omp/agent/ssh-control");
 		const dirFor = (key: string | undefined) => {
 			if (key === undefined) delete process.env.ORYN_SSH_KEY;
 			else process.env.ORYN_SSH_KEY = key;

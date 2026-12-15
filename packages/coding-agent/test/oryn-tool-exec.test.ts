@@ -106,8 +106,19 @@ class CliRpc {
 		return response.data?.result as ToolResult;
 	}
 
-	stop(): void {
-		this.#child.kill();
+	/**
+	 * 关 stdin 让 omp 自己收尾（连同它拉起的 shell）并等它退出，10 秒内没退再强杀：
+	 * Windows 上活着的进程占着 cwd（`work/`），删临时目录会报 EBUSY。
+	 */
+	async stop(): Promise<void> {
+		const stdin = this.#child.stdin;
+		if (stdin && typeof stdin !== "number") void stdin.end();
+		try {
+			await withTimeout(this.#child.exited, 10_000, "omp did not exit after stdin closed");
+		} catch {
+			this.#child.kill();
+			await this.#child.exited;
+		}
 	}
 }
 
@@ -129,8 +140,15 @@ beforeAll(async () => {
 }, 120_000);
 
 afterAll(async () => {
-	rpc?.stop();
-	if (root) await removeWithRetries(root);
+	await rpc?.stop();
+	if (!root) return;
+	try {
+		await removeWithRetries(root);
+	} catch (err) {
+		// Windows 上强杀 omp 不会结束它的子进程树（被取消的 bash 命令等），它们占着 cwd 时临时目录删不掉；
+		// 只留下系统临时目录里的残留，不算用例失败。
+		if (process.platform !== "win32" || (err as NodeJS.ErrnoException).code !== "EBUSY") throw err;
+	}
 });
 
 describe("oryn tool exec over RPC without a model", () => {
