@@ -251,3 +251,47 @@ describe("auth-gateway openai-chat response_format", () => {
 		expect(upstream[0].body.tools).toBeUndefined();
 	});
 });
+
+describe("auth-gateway relayed models on the deepseek provider", () => {
+	// A `deepseek` provider pointed at a third-party relay lists Claude / Gemini too;
+	// DeepSeek's `thinking` toggle on those is rejected by the relay (HTTP 422).
+	const relayed = (id: string) =>
+		testModel({
+			id,
+			api: "openai-completions",
+			provider: "deepseek",
+			baseUrl: "https://relay.example.com/v1",
+			reasoning: true,
+		});
+
+	async function upstreamBody(model: Model<Api>, reasoningEffort?: string) {
+		const upstream: CapturedRequest[] = [];
+		await using gw = await startGateway({
+			keys: { deepseek: "test-key" },
+			models: [model],
+			fetch: captureFetch(upstream, completionsChunks("ok", model.id)),
+		});
+		const response = await gw.post("/v1/chat/completions", {
+			model: `deepseek/${model.id}`,
+			messages: [{ role: "user", content: "hi" }],
+			...(reasoningEffort ? { reasoning_effort: reasoningEffort } : {}),
+		});
+		expect(response.status).toBe(200);
+		return upstream[0].body;
+	}
+
+	it.each([
+		["claude-sonnet-5-5", ""],
+		["claude-sonnet-5-5", "none"],
+		["claude-sonnet-5-5", "high"],
+		["gemini-3-flash", "none"],
+	])("does not send DeepSeek's thinking toggle for %s (reasoning_effort %p)", async (id, effort) => {
+		const body = await upstreamBody(relayed(id), effort || undefined);
+		expect(body.thinking).toBeUndefined();
+	});
+
+	it("keeps the thinking toggle for a DeepSeek model on the same relay", async () => {
+		expect((await upstreamBody(relayed("deepseek-v4-flash"), "high")).thinking).toEqual({ type: "enabled" });
+		expect((await upstreamBody(relayed("deepseek-v4-flash"), "none")).thinking).toEqual({ type: "disabled" });
+	});
+});
