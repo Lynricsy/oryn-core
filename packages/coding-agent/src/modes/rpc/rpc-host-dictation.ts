@@ -24,7 +24,7 @@ export type RpcHostDictationController = Pick<STTController, "start" | "stop" | 
 
 /** Builds the controller over a host-fed capture; tests substitute a fake. */
 export type RpcHostDictationControllerFactory = (
-	createCapture: (onAudio: AudioSink) => { stop(): void },
+	createCapture: (onAudio: AudioSink) => Promise<{ stop(): void }>,
 	dependencies: STTControllerDependencies,
 ) => RpcHostDictationController;
 
@@ -135,7 +135,7 @@ export class RpcHostDictationBridge {
 		if (this.#controller) return this.#controller;
 		const generation = this.#generation;
 		const controller = this.#createController(
-			onAudio => {
+			async onAudio => {
 				if (generation === this.#generation) this.#sink = onAudio;
 				return {
 					stop: () => {
