@@ -27,7 +27,7 @@ import * as path from "node:path";
 import { logger, prompt, Snowflake, untilAborted } from "@oh-my-pi/pi-utils";
 import type { AsyncJob, AsyncJobManagerApi, AsyncJobRunResult } from "../async/job-manager";
 import { validateAgentAccountPools } from "../config/account-pools";
-import { resolveAgentModelSelection } from "../config/model-resolver";
+import { resolveAgentModelSelectionWithParentThinking } from "../task/oryn-parent-thinking";
 import { sessionLocalProtocolOptions } from "../internal-urls/context";
 import { registerArtifactsDir } from "../internal-urls/registry-helpers";
 import { MCPManager } from "../mcp/manager";
@@ -369,7 +369,7 @@ export class VibeSessionRegistry {
 		// Same contract as the task spawn path: the expansion discards the role
 		// alias (`@task`, `@smol`), so patterns and role identity come from one
 		// call — the child's inherited retry-fallback chain is keyed off the role.
-		const { patterns, role } = resolveAgentModelSelection({
+		const { patterns, role } = resolveAgentModelSelectionWithParentThinking({
 			settingsOverride: agentModelOverrides[agentName],
 			agentModel: agent.model,
 			settings: session.settings,
@@ -1363,6 +1363,7 @@ export class VibeSessionRegistry {
 			modelRole: record.modelRole,
 			parentActiveModelPattern: session.getActiveModelString?.(),
 			thinkingLevel: record.agent.thinkingLevel,
+			parentThinkingLevel: session.getInheritedThinkingLevel?.(),
 			sessionFile,
 			sessionStorage: record.sessionStorage,
 			persistArtifacts: Boolean(sessionFile),

@@ -10,6 +10,7 @@ import type { EffectiveExtensionRoots } from "../capability/types";
 import type { EvalPreludeDefinition } from "../eval/preludes";
 import type { PromptTemplate } from "../config/prompt-templates";
 import type { Settings } from "../config/settings";
+import type { ConfiguredThinkingLevel } from "../utils/render-utils";
 import { EditTool } from "../edit";
 import { checkPythonKernelAvailability } from "../eval/py/kernel";
 import type { ToolPathWithSource } from "../extensibility/custom-tools";
@@ -459,6 +460,11 @@ export interface ToolSession {
 	getActiveModel?: () => Model | undefined;
 	/** Get the session's live per-family service tiers (undefined = none). Source of truth for subagent `tier.subagent: inherit`. */
 	getServiceTierByFamily?: () => ServiceTierByFamily | undefined;
+	/**
+	 * Thinking level a subagent with a `:parent` model selector inherits: the session's configured
+	 * level, or under `auto` the level this turn resolved to.
+	 */
+	getInheritedThinkingLevel?: () => ConfiguredThinkingLevel | undefined;
 	/**
 	 * Fires `before_subagent_spawn` on this session's extensions before a child's
 	 * model resolves. `signal` cancels awaiting handlers. Undefined when the

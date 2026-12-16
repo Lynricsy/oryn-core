@@ -50,6 +50,7 @@ import {
 	resolveModelOverride,
 	resolveModelOverrideWithAuthFallback,
 } from "../config/model-resolver";
+import { inheritedParentThinkingLevel, splitParentThinkingSelection } from "./oryn-parent-thinking";
 import type { PromptTemplate } from "../config/prompt-templates";
 import {
 	isServiceTierForFamily,
@@ -117,6 +118,7 @@ import {
 	AUTO_THINKING,
 	assertModelFitsTaskEffortCeiling,
 	clampThinkingLevelToCeiling,
+	concreteThinkingLevel,
 	effortCeilingFor,
 	prewalkWouldBeNoop,
 	resolveTaskEffortLevel,
@@ -574,6 +576,11 @@ export interface ExecutorOptions {
 	/** The dispatched model pattern is the exact selector the caller supplied, not a spawn-hook replacement. */
 	callerSelectedModel?: boolean;
 	thinkingLevel?: ConfiguredThinkingLevel;
+	/**
+	 * Spawning agent's thinking level, applied when the selected model selector ends in `:parent`
+	 * (`task.agentModelOverrides`, agent `model`, or the role value it expands to).
+	 */
+	parentThinkingLevel?: ConfiguredThinkingLevel;
 	/** Caller-requested coarse effort (`lo`/`med`/`hi`); maps onto the resolved model's supported thinking range and wins over {@link thinkingLevel}. */
 	effort?: TaskEffort;
 	/** Caller's description of how open-ended the work is; rides the initial prompt into the child's `auto` thinking classifier. */
@@ -5705,7 +5712,15 @@ async function runSubprocessOnThisThread(options: ExecutorOptions): Promise<Sing
 		isIrcEnabled(subagentSettings, childDepth) &&
 		(toolNames === undefined || toolNames.includes("write"));
 
-	const modelPatterns = normalizeModelPatterns(modelOverride ?? agent.model);
+	const requestedModelPatterns = normalizeModelPatterns(modelOverride ?? agent.model);
+	// A per-call model is one exact caller selector; `:parent` only rides configured selectors.
+	const parentThinkingSelection = options.perCallModelGrants
+		? undefined
+		: splitParentThinkingSelection(requestedModelPatterns, settings);
+	// Selectors carrying `:parent` resolve through their expansion, which no longer carries it;
+	// every other spawn keeps its selectors untouched.
+	const modelPatterns = parentThinkingSelection?.patterns ?? requestedModelPatterns;
+	const modelRoleSelectors = parentThinkingSelection?.selectors ?? requestedModelPatterns;
 	const sessionFile = subtaskSessionFile ?? null;
 	const spawnsEnv = atMaxDepth
 		? ""
@@ -5849,7 +5864,7 @@ async function runSubprocessOnThisThread(options: ExecutorOptions): Promise<Sing
 					? resolveSubagentInheritedRetryFallbackChain(
 							subagentSettings,
 							modelRegistry,
-							modelRole ?? resolveExplicitModelRole(modelPatterns, subagentSettings),
+							modelRole ?? resolveExplicitModelRole(modelRoleSelectors, subagentSettings),
 						)
 					: undefined;
 			const {
@@ -5963,8 +5978,22 @@ async function runSubprocessOnThisThread(options: ExecutorOptions): Promise<Sing
 				explicitThinkingLevel && resolvedThinkingLevel !== AUTO_THINKING
 					? clampThinkingLevelToCeiling(model, resolvedThinkingLevel, modelEffortCeiling)
 					: resolvedThinkingLevel;
+			// `:parent` replaces the selector's own level, including one its role value names.
+			const parentLevel = inheritedParentThinkingLevel(
+				parentThinkingSelection,
+				model,
+				modelRegistry,
+				settings,
+				options.parentThinkingLevel,
+			);
 			if (model) {
-				const displayLevel = effortLevel ?? (explicitThinkingLevel ? explicitLevel : undefined);
+				const displayLevel =
+					effortLevel ??
+					(parentLevel !== undefined
+						? concreteThinkingLevel(parentLevel)
+						: explicitThinkingLevel
+							? explicitLevel
+							: undefined);
 				progress.resolvedModelIdentity = formatModelStringWithRouting(model);
 				progress.resolvedThinkingLevel = displayLevel;
 				progress.resolvedModel =
@@ -5972,11 +6001,13 @@ async function runSubprocessOnThisThread(options: ExecutorOptions): Promise<Sing
 						? formatModelSelectorValue(progress.resolvedModelIdentity, displayLevel)
 						: progress.resolvedModelIdentity;
 			}
-			// Precedence: per-call `:level` > caller `effort` > explicit `:level`
-			// suffix on the resolved model pattern > agent-definition default
-			// (e.g. task's `auto`) > pattern-derived level.
+			// Precedence: per-call `:level` > caller `effort` > the parent's level for a
+			// `:parent` selector > explicit `:level` suffix on the resolved model pattern >
+			// agent-definition default (e.g. task's `auto`) > pattern-derived level.
 			const effectiveThinkingLevel =
-				effortLevel ?? (explicitThinkingLevel ? explicitLevel : (thinkingLevel ?? resolvedThinkingLevel));
+				effortLevel ??
+				parentLevel ??
+				(explicitThinkingLevel ? explicitLevel : (thinkingLevel ?? resolvedThinkingLevel));
 			resolvedAt = performance.now();
 			const effectiveCwd = worktree ?? cwd;
 			// This launch is a fresh spawn (it passes `expectedAgentRef: null`). Before the transcript opens (opening
@@ -6328,7 +6359,7 @@ async function runSubprocessOnThisThread(options: ExecutorOptions): Promise<Sing
 			// says why): name the agent and the setting to fix instead of letting the
 			// first prompt fail with the generic `/login` error.
 			if (!session.model && modelFallbackMessage) {
-				const role = modelRole ?? resolveExplicitModelRole(modelOverride ?? agent.model, subagentSettings);
+				const role = modelRole ?? resolveExplicitModelRole(modelRoleSelectors, subagentSettings);
 				const configure = [
 					...(role ? [`\`modelRoles.${role}\``] : []),
 					`\`task.agentModelOverrides.${agent.name}\``,
