@@ -23,8 +23,8 @@ export interface ParentThinkingSelection {
 	selectors: string[];
 	/** 经 `modelRoles` 展开且去掉后缀的模式，按解析顺序。 */
 	patterns: string[];
-	/** 以父 agent 思考等级运行的展开模式。 */
-	inheriting: ReadonlySet<string>;
+	/** 与 `patterns` 逐项对应：该位置的模式是否以父 agent 思考等级运行（同一模式可在不同位置各带或不带后缀）。 */
+	inheriting: boolean[];
 	/**
 	 * 每个模式都继承（没有任何展开结果时看每个选择器），子 agent 落到哪个模型都继承，
 	 * 包括鉴权回退到父会话模型的情况。
@@ -42,7 +42,7 @@ export function splitParentThinkingSelection(
 ): ParentThinkingSelection | undefined {
 	const stripped: string[] = [];
 	const patterns: string[] = [];
-	const inheriting = new Set<string>();
+	const inheriting: boolean[] = [];
 	let anySelectorInherits = false;
 	let allSelectorsInherit = selectors.length > 0;
 	for (const raw of selectors) {
@@ -56,11 +56,11 @@ export function splitParentThinkingSelection(
 			const expandedInherits = expanded.endsWith(PARENT_THINKING_SUFFIX);
 			const pattern = expandedInherits ? expanded.slice(0, -PARENT_THINKING_SUFFIX.length) : expanded;
 			patterns.push(pattern);
-			if (selectorInherits || expandedInherits) inheriting.add(pattern);
+			inheriting.push(selectorInherits || expandedInherits);
 		}
 	}
-	if (!anySelectorInherits && inheriting.size === 0) return undefined;
-	const allInherit = patterns.length > 0 ? patterns.every(pattern => inheriting.has(pattern)) : allSelectorsInherit;
+	if (!anySelectorInherits && !inheriting.includes(true)) return undefined;
+	const allInherit = patterns.length > 0 ? !inheriting.includes(false) : allSelectorsInherit;
 	return { selectors: stripped, patterns, inheriting, allInherit };
 }
 
@@ -78,10 +78,10 @@ export function inheritedParentThinkingLevel(
 	if (!selection || parentThinkingLevel === undefined) return undefined;
 	if (selection.allInherit) return parentThinkingLevel;
 	if (!model) return undefined;
-	for (const pattern of selection.patterns) {
+	for (const [index, pattern] of selection.patterns.entries()) {
 		const candidate = resolveModelOverride([pattern], modelRegistry, settings).model;
 		if (candidate && modelsAreEqual(candidate, model)) {
-			return selection.inheriting.has(pattern) ? parentThinkingLevel : undefined;
+			return selection.inheriting[index] ? parentThinkingLevel : undefined;
 		}
 	}
 	return undefined;

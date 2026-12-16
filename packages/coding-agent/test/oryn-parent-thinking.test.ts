@@ -47,6 +47,11 @@ describe("oryn :parent thinking selector", () => {
 		expect(await spawnedThinkingLevel(selector, ["mock/missing:parent", selector])).toBe(AUTO_THINKING);
 	});
 
+	it("decides by the first entry for the same model listed with and without the suffix", async () => {
+		expect(await spawnedThinkingLevel(selector, [selector, `${selector}:parent`])).toBe(AUTO_THINKING);
+		expect(await spawnedThinkingLevel(selector, [`${selector}:parent`, selector])).toBe(ThinkingLevel.High);
+	});
+
 	it("still yields to a caller's effort hint", async () => {
 		expect(await spawnedThinkingLevel(`${selector}:parent`, undefined, "lo")).toBe(
 			await spawnedThinkingLevel(selector, undefined, "lo"),
