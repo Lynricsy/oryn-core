@@ -15,7 +15,6 @@ import { decodeInput } from "@oh-my-pi/pi-tui/driver/input/decoder";
 import { widgetContext, widgetFor } from "@oh-my-pi/pi-tui/term/widgets";
 import { currentTheme } from "@oh-my-pi/pi-tui/theme/runtime";
 import { errorMessage, logger } from "@oh-my-pi/pi-utils";
-import { feedback } from "../view-model/chrome/status-notice";
 import type { CollabUiRequestDraft, CollabUiSelectItem } from "@oh-my-pi/pi-wire";
 import type { CollabHost } from "../../collab/host";
 import type {
@@ -90,6 +89,11 @@ import { formatKeyHint, formatKeyHints } from "../../ui/keys/hints";
 import { type ApprovalChoice, ApprovalDialog } from "../../ui/overlays/panels/approval-dialog";
 import { AskDialog, AskDialogModel } from "../../ui/overlays/panels/ask-dialog";
 import { HookEditor, type HookEditorHandle, HookInput } from "../../ui/overlays/panels/hook-dialogs";
+import {
+	type SecretPasteAnswer,
+	SecretPastePrompt,
+	type SecretPasteQuestion,
+} from "../../ui/overlays/panels/secret-paste-prompt";
 import { HookSelector } from "../../ui/overlays/pickers/hook-selector";
 import { SearchSelector } from "../../ui/overlays/pickers/search-selector";
 import { type OverlayHandle, type OverlayOptions, within } from "../../ui/shell";
@@ -108,7 +112,6 @@ import {
 } from "../view-model/overlays/ask-dialog";
 import { boundPromptTitle, type HookEditorOptions } from "../view-model/overlays/hook-editor";
 import type { HookSelectorSlider } from "../view-model/overlays/hook-selector";
-import { successLineView } from "./command-views";
 import { extensionOverlay } from "./extension-ui-blocks";
 
 /** Footer hint for a guest-rendered ask selector: the host can't know the guest's bindings, so the defaults. */
@@ -438,7 +441,6 @@ export class ExtensionUiController {
 			reload: async () => {
 				await session.reload();
 				await this.#reloadTranscript();
-				this.ctx.showStatus("Reloaded session", feedback.state);
 			},
 			newSession: async options => {
 				await this.ctx.prepareSessionSwitch();
@@ -451,7 +453,6 @@ export class ExtensionUiController {
 				this.ctx.statusLine.resetActiveTime();
 				this.ctx.clearTransientSessionUi({ sessionReplaced: true });
 				this.ctx.resetTranscript();
-				this.ctx.present(() => successLineView("New session started"));
 				await this.ctx.reloadTodos();
 				return { cancelled: false };
 			},
@@ -464,7 +465,6 @@ export class ExtensionUiController {
 				this.ctx.clearTransientSessionUi({ sessionReplaced: true });
 				await this.#reloadTranscript();
 				this.ctx.composer.setDraft(result.selectedText, result.selectedImages);
-				this.ctx.showStatus("Branched to new session", feedback.state);
 				return { cancelled: false };
 			},
 			navigateTree: async (targetId, options) => {
@@ -476,7 +476,6 @@ export class ExtensionUiController {
 				if (result.editorText && !this.ctx.composer.text().trim()) {
 					this.ctx.composer.setDraft(result.editorText, result.editorImages);
 				}
-				this.ctx.showStatus("Navigated to selected point", feedback.state);
 				return { cancelled: false };
 			},
 			compact: async instructionsOrOptions => {
@@ -684,6 +683,7 @@ export class ExtensionUiController {
 									onDeny: () => settle("Deny"),
 									options: {
 										fullPrompt: prompt.full,
+										shellCommand: prompt.shellCommand,
 										strictKeys: cfgToolsApprovalKeys.get(this.ctx.settings) === "strict",
 										timeout: dialogOptions?.timeout,
 										onTimeout: dialogOptions?.onTimeout,
@@ -709,12 +709,15 @@ export class ExtensionUiController {
 								}),
 							)),
 					);
+					// The dialog holds focus, so the draft's terminal caret follows the dialog's focus.
+					const releaseCaretFocus = node ? composer.lendCaretFocus(node) : () => {};
 					if (node) this.ctx.shell.focus(node);
 					// Its submissions steer this (main) session, even from a focused agent's view.
 					this.ctx.approvalOwnsComposer = true;
 					const releaseComposerOwner = node ? this.#claimComposerOwner(node, () => true) : () => {};
 					return () => {
 						this.ctx.approvalOwnsComposer = false;
+						releaseCaretFocus();
 						releaseComposerOwner();
 						slot.clear();
 						this.#focusComposer();
@@ -1315,6 +1318,7 @@ export class ExtensionUiController {
 								externalEditor: this.#editDialogExternally,
 								question: prompt.question,
 								maxHeight: this.#dialogEditorRows(),
+								autocomplete: this.ctx.composer.autocomplete(),
 								...options,
 							},
 							vim: this.ctx.dialogVim(),
@@ -1512,12 +1516,16 @@ export class ExtensionUiController {
 		return this.ctx.showEditorAreaDialog(view, options);
 	}
 
-	/** Show a selector for hooks; it reports a `question` unless `extra.kind` says otherwise. */
+	/**
+	 * Show a selector for hooks; it reports a `question` unless `extra.kind` says otherwise. Tern draws it as
+	 * a card over the composer (`inline`) unless the caller says otherwise; `extra.confirm` asks a yes/no
+	 * question there with the options as buttons.
+	 */
 	showHookSelector(
 		title: string,
 		options: ExtensionUISelectItem[],
 		dialogOptions?: InteractiveSelectorDialogOptions,
-		extra?: { slider?: HookSelectorSlider; kind?: DialogKind },
+		extra?: { slider?: HookSelectorSlider; kind?: DialogKind; confirm?: boolean },
 	): Promise<string | undefined> {
 		return this.#presentDialog({ kind: extra?.kind ?? "question", msg: title }, dialogOptions?.signal, settle => {
 			const maxVisible = Math.max(4, Math.min(15, this.ctx.shell.size().rows - 12));
@@ -1532,6 +1540,8 @@ export class ExtensionUiController {
 				() =>
 					HookSelector({
 						...dialogOptions,
+						inline: dialogOptions?.inline ?? this.ctx.shell.native(),
+						confirm: extra?.confirm,
 						initialIndex: dialogOptions?.initialIndex,
 						title,
 						options,
@@ -1568,6 +1578,7 @@ export class ExtensionUiController {
 						onCancel: () => settle(undefined),
 						maxVisible,
 						helpText: dialogOptions?.helpText,
+						anchor: this.ctx.shell.native() ? "composer" : undefined,
 						windowed: () => this.ctx.shell.native() && this.ctx.shell.host?.feature("window") === true,
 					}),
 				focusKind("picker", "list"),
@@ -1581,14 +1592,16 @@ export class ExtensionUiController {
 		this.ctx.hookSelector = undefined;
 	}
 
-	/** Show a Yes/No confirmation dialog for hooks. */
+	/** Show a Yes/No confirmation dialog for hooks; it reports a `permission` unless `extra.kind` says otherwise. */
 	async showHookConfirm(
 		title: string,
 		message: string,
 		dialogOptions?: InteractiveSelectorDialogOptions,
+		extra?: { kind?: DialogKind },
 	): Promise<boolean> {
 		const result = await this.showHookSelector(`${title}\n${message}`, ["Yes", "No"], dialogOptions, {
-			kind: "permission",
+			kind: extra?.kind ?? "permission",
+			confirm: true,
 		});
 		return result === "Yes";
 	}
@@ -1625,6 +1638,21 @@ export class ExtensionUiController {
 		this.ctx.hookInput = undefined;
 	}
 
+	/**
+	 * Ask how to keep a secret the user pasted (see {@link SecretPastePrompt}); its `validate` refuses a typed
+	 * name in place. The user opened it, so it reports no blocked status. It is the open hook input meanwhile,
+	 * so the paste's input hold lets its keys through.
+	 */
+	showSecretPastePrompt(question: SecretPasteQuestion): Promise<SecretPasteAnswer | undefined> {
+		return this.#presentDialog<SecretPasteAnswer>({ kind: "user", msg: question.title }, undefined, settle => {
+			this.ctx.hookInput = this.#showEditorAreaDialog(
+				() => SecretPastePrompt({ ...question, onAnswer: settle }),
+				focusKind("input"),
+			);
+			return () => this.hideHookInput();
+		});
+	}
+
 	/** Rows a dialog's editor may fill before it scrolls: the terminal's, less the room its chrome and the status rows take. */
 	#dialogEditorRows(): number {
 		return Math.max(3, this.ctx.shell.size().rows - 12);
@@ -1650,6 +1678,7 @@ export class ExtensionUiController {
 							promptStyle: extra?.promptStyle,
 							externalEditor: this.#editDialogExternally,
 							maxHeight: this.#dialogEditorRows(),
+							autocomplete: this.ctx.composer.autocomplete(),
 						},
 						vim: this.ctx.dialogVim(),
 						onSubmit: value => settle(value),

@@ -68,7 +68,12 @@ export class RpcHostDictationBridge {
 		this.#output = output;
 		this.#isBlocked = options.isBlocked ?? (() => undefined);
 		this.#createController =
-			options.createController ?? ((capture, dependencies) => new STTController(capture, dependencies));
+			options.createController ??
+			((capture, dependencies) =>
+				new STTController(async (onAudio, signal) => {
+					if (signal.aborted) throw new Error("Dictation cancelled");
+					return capture(onAudio);
+				}, dependencies));
 		this.#onProgress = options.onProgress ?? (listener => sttClient.onProgress(listener));
 	}
 

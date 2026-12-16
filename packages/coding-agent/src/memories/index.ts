@@ -586,7 +586,7 @@ async function runMemoryStartup(options: MemoryStartupOptions): Promise<void> {
 	);
 	if (!isMemoryStartupActive(options)) return;
 	if (memoryConversationStarted(options.session)) return;
-	await options.session.refreshBaseSystemPrompt?.();
+	await options.session.proposeHeadRefresh?.();
 }
 
 async function runPhase1(options: MemoryStartupOptions, activity: MemoryActivity): Promise<void> {

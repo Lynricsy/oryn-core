@@ -3212,19 +3212,13 @@ export type RpcResponse =
 			data: RpcHandoffResult | null;
 	  }
 	// Live voice
-	| {
-			id?: string;
-			type: "response";
-			command: "live_start";
-			success: true;
-			data: { voice: string };
-	  }
+	| { id?: string; type: "response"; command: "live_start"; success: true; data: { voice?: string } }
 	| {
 			id?: string;
 			type: "response";
 			command: "live_connect";
 			success: true;
-			data: { voice: string; sdpAnswer: string };
+			data: { voice?: string; sdpAnswer: string };
 	  }
 	| { id?: string; type: "response"; command: "live_stop"; success: true }
 	// Host-fed dictation (the host's microphone; see rpc-host-dictation.ts)

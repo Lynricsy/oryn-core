@@ -75,7 +75,7 @@ export async function applyRpcAddDirectory(
 	const resolved = normalizeWorkspaceDirectory(directory, session.sessionManager.getCwd());
 	await requireExistingDirectory(resolved);
 	const added = await session.sessionManager.addWorkspaceDirectory(resolved);
-	if (added !== null) await session.refreshBaseSystemPrompt();
+	if (added !== null) await session.proposeHeadRefresh();
 	return buildRpcWorkspaceDirectories(session);
 }
 
@@ -96,7 +96,7 @@ export async function applyRpcRemoveDirectory(
 		throw new Error("Cannot remove the working directory; use /move to change it.");
 	}
 	const removed = await manager.removeWorkspaceDirectory(resolved);
-	if (removed !== null) await session.refreshBaseSystemPrompt();
+	if (removed !== null) await session.proposeHeadRefresh();
 	return buildRpcWorkspaceDirectories(session);
 }
 
