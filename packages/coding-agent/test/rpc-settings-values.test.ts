@@ -4,7 +4,7 @@ import { lookup as lookupSetting } from "../src/config/registry";
 import { validateRpcSettingValue } from "../src/modes/rpc/rpc-extensions";
 
 test("global saves preserve explicit runtime false and report both configured layers", () => {
-	const settings = Settings.isolated({ "hideThinkingBlock": false });
+	const settings = Settings.isolated({ hideThinkingBlock: false });
 	const hideThinkingBlock = lookupSetting("hideThinkingBlock");
 	if (!hideThinkingBlock) throw new Error("hideThinkingBlock is not registered");
 	hideThinkingBlock.set(settings, true);
