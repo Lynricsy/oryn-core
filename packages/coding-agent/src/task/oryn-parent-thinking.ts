@@ -4,11 +4,23 @@
  * 后缀可以写在选择器本身（`task.agentModelOverrides.task: "@task:parent"`、agent frontmatter 的
  * `model`），也可以写在它展开到的 `modelRoles` 值里（`modelRoles.task: provider/id:parent`）。
  * 写在选择器上的后缀覆盖它展开出的每个模式，并压过角色值自带的 `:level`。
+ *
+ * 派发前先用 {@link resolveAgentModelSelectionWithParentThinking} 去掉选择器上的后缀再走上游的模型选择，
+ * 这样 `@task:parent` 在 `modelRoles.task` 未设置时与 `@task` 一样回退到父会话的模型；选中的模式再带回
+ * `:parent`，由执行器按 {@link splitParentThinkingSelection} 识别。
  */
 import type { Api, Model } from "@oh-my-pi/pi-ai";
 import { modelsAreEqual } from "@oh-my-pi/pi-catalog/models";
 import type { ModelRegistry } from "../config/model-registry";
-import { resolveConfiguredModelPatterns, resolveModelOverride } from "../config/model-resolver";
+import {
+	type AgentModelPatternResolutionOptions,
+	type AgentModelSelection,
+	normalizeModelPatternList,
+	resolveConfiguredModelPatterns,
+	resolveEffectiveAgentModelSelection,
+	resolveExplicitModelRole,
+	resolveModelOverride,
+} from "../config/model-resolver";
 import type { Settings } from "../config/settings";
 import type { ConfiguredThinkingLevel } from "../utils/render-utils";
 
@@ -16,6 +28,58 @@ import type { ConfiguredThinkingLevel } from "../utils/render-utils";
 export const PARENT_THINKING_SELECTOR = "parent";
 
 const PARENT_THINKING_SUFFIX = `:${PARENT_THINKING_SELECTOR}`;
+
+/** 逐项去掉选择器的 `:parent`；`inherits` 与 `selectors` 逐项对应。 */
+function stripSelectorList(value: string | string[] | undefined): { selectors: string[]; inherits: boolean[] } {
+	const selectors: string[] = [];
+	const inherits: boolean[] = [];
+	for (const selector of normalizeModelPatternList(value)) {
+		const inherit = selector.endsWith(PARENT_THINKING_SUFFIX);
+		selectors.push(inherit ? selector.slice(0, -PARENT_THINKING_SUFFIX.length) : selector);
+		inherits.push(inherit);
+	}
+	return { selectors, inherits };
+}
+
+/**
+ * 同上游 `resolveAgentModelSelection`，但先去掉覆盖与 agent `model` 上的 `:parent` 再选：角色别名照常展开、
+ * 照常识别角色，展开为空时照常回退到父会话模型。选中的来源带后缀时，结果模式逐项带回 `:parent`；
+ * 回退到父会话模型时，只要覆盖或 agent `model` 带了后缀就继承。单次调用的 `requestModel` 不认后缀。
+ */
+export function resolveAgentModelSelectionWithParentThinking(
+	options: AgentModelPatternResolutionOptions,
+): AgentModelSelection {
+	const override = stripSelectorList(options.settingsOverride);
+	const agent = stripSelectorList(options.agentModel);
+	const { source, patterns } = resolveEffectiveAgentModelSelection({
+		...options,
+		settingsOverride: override.selectors,
+		agentModel: agent.selectors,
+	});
+	const role = resolveExplicitModelRole(source, options.settings);
+	const chosen = source === override.selectors ? override : source === agent.selectors ? agent : undefined;
+	if (chosen) {
+		if (!chosen.inherits.includes(true)) return { patterns, role };
+		const marked = chosen.selectors.flatMap((selector, index) =>
+			resolveConfiguredModelPatterns(selector, options.settings).map(pattern =>
+				chosen.inherits[index] && !pattern.endsWith(PARENT_THINKING_SUFFIX)
+					? `${pattern}${PARENT_THINKING_SUFFIX}`
+					: pattern,
+			),
+		);
+		return { patterns: marked, role };
+	}
+	const fallbackInherits = source === undefined && [...override.inherits, ...agent.inherits].includes(true);
+	return {
+		patterns: fallbackInherits ? patterns.map(pattern => `${pattern}${PARENT_THINKING_SUFFIX}`) : patterns,
+		role,
+	};
+}
+
+/** 去掉覆盖或 agent `model` 上的 `:parent`，供只关心模型、不关心等级的展示路径使用。 */
+export function withoutParentThinking(value: string | string[] | undefined): string[] {
+	return stripSelectorList(value).selectors;
+}
 
 /** 去掉 `:parent` 后的子 agent 模型选择。 */
 export interface ParentThinkingSelection {

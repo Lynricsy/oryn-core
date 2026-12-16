@@ -4,6 +4,7 @@
 import { afterEach, describe, expect, it, vi } from "bun:test";
 import { ThinkingLevel } from "@oh-my-pi/pi-agent-core";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
+import { resolveAgentModelSelectionWithParentThinking } from "@oh-my-pi/pi-coding-agent/task/oryn-parent-thinking";
 import { AUTO_THINKING } from "@oh-my-pi/pi-coding-agent/thinking/levels";
 import { bundledModel, fakeModelRegistry, selectorOf, spawnWith, taskAgent } from "./helpers/ucodingagen9";
 
@@ -12,6 +13,7 @@ afterEach(() => {
 });
 
 const sonnet = () => bundledModel("anthropic", "claude-sonnet-4-5");
+const sol = () => bundledModel("openai-codex", "gpt-5.6-sol");
 
 async function spawnedThinkingLevel(role: string, modelOverride?: string | string[], effort?: "lo" | "hi") {
 	const settings = Settings.isolated({});
@@ -50,6 +52,31 @@ describe("oryn :parent thinking selector", () => {
 	it("decides by the first entry for the same model listed with and without the suffix", async () => {
 		expect(await spawnedThinkingLevel(selector, [selector, `${selector}:parent`])).toBe(AUTO_THINKING);
 		expect(await spawnedThinkingLevel(selector, [`${selector}:parent`, selector])).toBe(ThinkingLevel.High);
+	});
+
+	it("follows the parent's model and level with only `@task:parent` set and no task role", async () => {
+		// 全局默认是另一个模型：子 agent 必须跟父会话的模型，而不是落到默认模型或解析不出模型。
+		const settings = Settings.isolated({});
+		settings.setModelRole("default", selectorOf(sol()));
+		const parent = selectorOf(sonnet());
+		const { patterns, role } = resolveAgentModelSelectionWithParentThinking({
+			settingsOverride: "@task:parent",
+			agentModel: ["@task"],
+			settings,
+			activeModelPattern: parent,
+		});
+		const { forwarded } = await spawnWith({
+			agent: { ...taskAgent, model: ["@task"] },
+			modelOverride: patterns,
+			modelRole: role,
+			parentActiveModelPattern: parent,
+			settings,
+			modelRegistry: fakeModelRegistry([sol(), sonnet()]),
+			thinkingLevel: AUTO_THINKING,
+			parentThinkingLevel: ThinkingLevel.High,
+		});
+		expect(selectorOf(forwarded!.model!)).toBe(parent);
+		expect(forwarded?.thinkingLevel).toBe(ThinkingLevel.High);
 	});
 
 	it("still yields to a caller's effort hint", async () => {

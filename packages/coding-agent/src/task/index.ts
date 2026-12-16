@@ -27,6 +27,7 @@ import { $env, isRecord, logger, prompt } from "@oh-my-pi/pi-utils";
 import type { ToolSession } from "..";
 import type { EffectiveExtensionRoots } from "../capability/types";
 import { normalizeModelPatternList, resolveEffectiveAgentModelSelection } from "../config/model-resolver";
+import { withoutParentThinking } from "./oryn-parent-thinking";
 import type { Settings } from "../config/settings";
 import taskDescriptionTemplate from "../prompts/tools/task.md" with { type: "text" };
 import taskAsyncContractTemplate from "../prompts/tools/task-async-contract.md" with { type: "text" };
@@ -231,8 +232,8 @@ function configuredAgentModels(
 	settings: Settings,
 ): { models?: string[]; modelRole?: string } {
 	const { source, patterns } = resolveEffectiveAgentModelSelection({
-		settingsOverride: override,
-		agentModel: agent.model,
+		settingsOverride: withoutParentThinking(override),
+		agentModel: withoutParentThinking(agent.model),
 		settings,
 	});
 	if (source === undefined || patterns.length === 0) return {};
