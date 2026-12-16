@@ -957,7 +957,7 @@ export default function (pi) {
 				type: "response",
 				command: "set_ask_dialog",
 				success: true,
-				data: { enabled: true },
+				data: { enabled: true, searchSelect: false },
 			});
 			await rpc.request({ type: "prompt", id: "dialog", message }, "prompt_result");
 			expect(
