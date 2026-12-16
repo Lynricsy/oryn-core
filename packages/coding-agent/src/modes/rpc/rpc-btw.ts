@@ -16,11 +16,12 @@ import {
 	type BtwHistoryRecord,
 	BtwHistoryStore,
 	type BtwHistoryTurn,
+	formatBtwConversation,
 	getBtwLatestTurn,
 	getBtwRecordInject,
 	getBtwTurnKey,
 } from "../../session/btw-history";
-import { beginBtwTurn, patchLatestBtwTurn, runBtwTurn } from "../../session/btw-turn";
+import { beginBtwTurn, patchLatestBtwTurn, renderBtwSteerPrompt, runBtwTurn } from "../../session/btw-turn";
 import { cfgBtwInject } from "../settings";
 import type { RpcBtwDeltaFrame, RpcBtwHistoryRecord, RpcBtwInjectState, RpcBtwRecordFrame } from "./rpc-types";
 
@@ -73,7 +74,8 @@ interface RunningBtw {
 type BtwSession = Pick<
 	AgentSession,
 	"model" | "runEphemeralTurn" | "sessionManager" | "branchFromBtw" | "settings" | "prompt"
->;
+> &
+	Partial<Pick<AgentSession, "hasPendingDeferredExtensions" | "loadDeferredExtensions">>;
 
 const CANCELLED_WHILE_STARTING = "The /btw question was cancelled before it started";
 
@@ -104,6 +106,8 @@ export class RpcBtwController {
 	 * an entry, so history from another process or an earlier run never sends.
 	 */
 	readonly #injects = new Map<string, RpcBtwInjectState>();
+	/** Full-conversation steer state by turn key, preventing double-sends per turn. */
+	readonly #steers = new Map<string, "sending" | "sent">();
 
 	constructor(session: BtwSession, output: (frame: RpcBtwOutputFrame) => void) {
 		this.#session = session;
@@ -219,6 +223,23 @@ export class RpcBtwController {
 			.map(record => this.#toRpc(record));
 	}
 
+	async #awaitDeferredExtensions(): Promise<{ ok: true } | { ok: false; reason?: string }> {
+		if (!this.#session.hasPendingDeferredExtensions || !this.#session.loadDeferredExtensions) {
+			return { ok: true };
+		}
+		const epoch = this.#epoch;
+		const sessionId = this.#session.sessionManager.getSessionId();
+		try {
+			await this.#session.loadDeferredExtensions();
+		} catch (error) {
+			return { ok: false, reason: toError(error).message };
+		}
+		if (epoch !== this.#epoch || sessionId !== this.#session.sessionManager.getSessionId()) {
+			return { ok: false, reason: "Session changed before message could be sent" };
+		}
+		return { ok: true };
+	}
+
 	/**
 	 * Send topic `recordId`'s steering prompt to the main session as a user message: a steer
 	 * while the agent runs, else a new turn, with templates and slash commands left unexpanded
@@ -248,6 +269,11 @@ export class RpcBtwController {
 		};
 		this.#injects.set(key, "sending");
 		this.#output({ type: "btw_record", record: this.#toRpc(record) });
+		const ready = await this.#awaitDeferredExtensions();
+		if (!ready.ok) {
+			settle(false, ready.reason);
+			return outcome.promise;
+		}
 		this.#session
 			.prompt(text, {
 				expandPromptTemplates: false,
@@ -262,6 +288,65 @@ export class RpcBtwController {
 				// A drop while queueing resolves without admission: nothing was sent.
 				() => settle(false),
 				// Already in the steer queue: it was sent, so keep the mark.
+				(error: unknown) => (queued ? settle(true) : settle(false, toError(error).message)),
+			);
+		return outcome.promise;
+	}
+
+	/**
+	 * Send the full /btw side conversation for `recordId` to the main session as a steer
+	 * (or new turn when idle), matching the TUI's "Steer with this" action.
+	 */
+	async steer(recordId: string): Promise<{ sent: boolean; reason?: string }> {
+		const store = await this.#openStore(false);
+		let record =
+			this.#unsaved.get(recordId)?.record ?? store.getRecords().find(candidate => candidate.id === recordId);
+		if (!record) {
+			const refreshed = await this.#openStore(true);
+			record = refreshed.getRecords().find(candidate => candidate.id === recordId);
+		}
+		const key = record ? getBtwTurnKey(record) : undefined;
+		const latest = record ? getBtwLatestTurn(record) : undefined;
+		if (!record || !key || !latest || latest.status === "running") {
+			throw new Error("No completed /btw answer is available to steer with");
+		}
+		const conversation = formatBtwConversation(record, (turn, index) =>
+			index === 0 && record.title ? record.title : turn.question,
+		)?.trim();
+		if (!conversation) throw new Error("This /btw conversation has no completed turns to send");
+		const existing = this.#steers.get(key);
+		if (existing === "sent") return { sent: false, reason: "Already sent to main conversation" };
+		if (existing === "sending") return { sent: false, reason: "Already sending this /btw conversation" };
+
+		const text = renderBtwSteerPrompt(conversation);
+		const outcome = Promise.withResolvers<{ sent: boolean; reason?: string }>();
+		let settled = false;
+		let queued = false;
+		const settle = (sent: boolean, reason?: string): void => {
+			if (settled) return;
+			settled = true;
+			if (sent) this.#steers.set(key, "sent");
+			else this.#steers.delete(key);
+			outcome.resolve(reason ? { sent, reason } : { sent });
+		};
+		this.#steers.set(key, "sending");
+		const ready = await this.#awaitDeferredExtensions();
+		if (!ready.ok) {
+			settle(false, ready.reason);
+			return outcome.promise;
+		}
+		this.#session
+			.prompt(text, {
+				expandPromptTemplates: false,
+				streamingBehavior: "steer",
+				throwOnDrop: true,
+				onPromptQueued: () => {
+					queued = true;
+				},
+				onPromptAdmitted: () => settle(true),
+			})
+			.then(
+				() => settle(false),
 				(error: unknown) => (queued ? settle(true) : settle(false, toError(error).message)),
 			);
 		return outcome.promise;
