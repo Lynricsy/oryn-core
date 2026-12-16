@@ -537,6 +537,7 @@ describe("RpcGoalController continuation gate", () => {
 		const journal: string[] = [];
 		let tools = ["read"];
 		let journaledGoal = false;
+		let vibe = false;
 		let resumed = Promise.withResolvers<void>();
 		resumed.resolve();
 		let threadResumes = 0;
@@ -594,6 +595,7 @@ describe("RpcGoalController continuation gate", () => {
 				settle.set("isRunActive", value);
 			},
 			getPlanModeState: () => undefined,
+			getVibeModeState: () => (vibe ? { enabled: true } : undefined),
 			getPreciseModeState: () => undefined,
 			getGoalModeState: () => state,
 			setGoalModeState: (next: GoalModeState | undefined) => {
@@ -659,6 +661,9 @@ describe("RpcGoalController continuation gate", () => {
 			journalGoal: () => {
 				journaledGoal = true;
 			},
+			setVibe: (enabled: boolean) => {
+				vibe = enabled;
+			},
 			holdResume: () => {
 				resumed = Promise.withResolvers<void>();
 			},
@@ -682,6 +687,25 @@ describe("RpcGoalController continuation gate", () => {
 			},
 		};
 	}
+
+	test("vibe mode blocks creating and resuming a goal until it exits", async () => {
+		const { session, controller, setVibe, goalState: current } = fakeSession();
+		session.setGoalModeState(undefined);
+		setVibe(true);
+		await expect(controller.handle({ op: "create", objective: "blocked" })).rejects.toThrow(
+			"Exit vibe mode before starting a goal.",
+		);
+		expect(current()).toBeUndefined();
+
+		setVibe(false);
+		await controller.handle({ op: "create", objective: "allowed" });
+		await controller.handle({ op: "pause" });
+		expect(current()?.goal.status).toBe("paused");
+
+		setVibe(true);
+		await expect(controller.handle({ op: "resume" })).rejects.toThrow("Exit vibe mode before starting a goal.");
+		expect(current()?.goal.status).toBe("paused");
+	});
 
 	test("a tool enabled during goal mode stays available after pause, resume and drop", async () => {
 		// The RPC client's get_state -> dumpTools path needs the native shellBuiltins export, so this reads

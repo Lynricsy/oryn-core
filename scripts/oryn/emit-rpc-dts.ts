@@ -111,6 +111,8 @@ const RUNTIME_SHIMS = [
 	"\ttype FormDataEntryValue = File | string;",
 	"}",
 	"type Buffer = Uint8Array;",
+	// bun-types 的全局类型，Core 19.7 起 Settings 的模型角色表用到。
+	"type ReadOnlyDict<T> = { readonly [key: string]: T | undefined };",
 ];
 
 /** 在只有 ES + DOM 标准库、没有任何 `@types/*` 的环境里对产物做类型检查，确保自包含。 */

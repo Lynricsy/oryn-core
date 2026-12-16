@@ -4,9 +4,23 @@ import { formatModelSelectorValue, MAX_THINKING_SUFFIX_OPTIONS, parseModelString
 import { roleThinkingLevels } from "../../thinking/levels";
 import type { ConfiguredThinkingLevel } from "../../utils/render-utils";
 import type { ModelBrowserRegistry } from "../view-model/overlays/model-browser";
+import {
+	getModelPreset,
+	getModelPresetNames,
+	sessionModelPresetInEffect,
+	unsavedModelPresetWarning,
+} from "../../config/model-presets";
+import { cfgModelPreset, hasSessionModelPresetEdits } from "../../config/model-settings";
 import { getKnownRoleIds, getRoleInfo, roleCandidatePool } from "../../config/model-roles";
 import type { Settings } from "../../config/settings";
-import type { RpcModelRoleMetadataResult, RpcModelRoleSelection, RpcModelRolesResult } from "./rpc-types";
+import type {
+	RpcActiveModelPreset,
+	RpcModelPresetEntry,
+	RpcModelPresetsResult,
+	RpcModelRoleMetadataResult,
+	RpcModelRoleSelection,
+	RpcModelRolesResult,
+} from "./rpc-types";
 
 /** Both RPC views use canonical role discovery and configured presentation metadata. */
 export function buildRpcModelRoleMetadata(settings: Settings): RpcModelRoleMetadataResult {
@@ -15,6 +29,51 @@ export function buildRpcModelRoleMetadata(settings: Settings): RpcModelRoleMetad
 			const { name, tag, color, hidden, section } = getRoleInfo(id, settings);
 			return { id, name, tag, color, hidden, section };
 		}),
+	};
+}
+
+export function buildRpcActiveModelPreset(settings: Settings): RpcActiveModelPreset | null {
+	const current = sessionModelPresetInEffect(settings);
+	if (!current) return null;
+	const hasUnsavedEdits = hasSessionModelPresetEdits(current);
+	const exists = settings.getOwnedModelPreset(current.preset) !== undefined;
+	const warning = unsavedModelPresetWarning(settings);
+	return {
+		name: current.preset,
+		hasUnsavedEdits,
+		exists,
+		...(warning ? { warning } : {}),
+	};
+}
+
+export function buildRpcModelPresets(settings: Settings): RpcModelPresetsResult {
+	const presets: RpcModelPresetEntry[] = [];
+	for (const name of getModelPresetNames(settings)) {
+		const owned = settings.getOwnedModelPreset(name);
+		if (!owned) continue;
+		const lookup = getModelPreset(settings, name);
+		if (lookup.kind === "found") {
+			presets.push({
+				name,
+				modelRoles: { ...lookup.preset.modelRoles },
+				...(lookup.preset.defaultThinkingLevel !== undefined
+					? { defaultThinkingLevel: lookup.preset.defaultThinkingLevel }
+					: {}),
+				source: owned.source,
+			});
+		} else if (lookup.kind === "invalid") {
+			presets.push({
+				name,
+				modelRoles: {},
+				source: owned.source,
+				invalid: lookup.reason,
+			});
+		}
+	}
+	return {
+		presets,
+		active: buildRpcActiveModelPreset(settings),
+		defaultPreset: cfgModelPreset.get(settings) ?? null,
 	};
 }
 
@@ -38,6 +97,8 @@ export function buildRpcModelRoles(settings: Settings, registry: ModelBrowserReg
 				})),
 			};
 		}),
+		activeModelPreset: buildRpcActiveModelPreset(settings),
+		defaultModelPreset: cfgModelPreset.get(settings) ?? null,
 	};
 }
 

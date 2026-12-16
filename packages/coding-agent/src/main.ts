@@ -1,11 +1,12 @@
 import * as fsSync from "node:fs";
+import * as path from "node:path";
 import * as os from "node:os";
 import * as tty from "node:tty";
 import type { ThinkingLevel } from "@oh-my-pi/pi-agent-core/thinking";
 import type { AudioContent, ImageContent, Model } from "@oh-my-pi/pi-ai";
 import { getModelPricingStatus, modelsAreEqual, routedModelsAreEqual } from "@oh-my-pi/pi-catalog/models";
 import type { ModelKind } from "@oh-my-pi/pi-catalog/types";
-import { ensureSqliteLockShim, errorMessage, isEnoent, isEnotdir } from "@oh-my-pi/pi-utils";
+import { ensureSqliteLockShim, errorMessage, hasFsCode, isEnoent, isEnotdir } from "@oh-my-pi/pi-utils";
 import { bindAgentMesh } from "./irc/mesh";
 import {
 	APP_NAME,
@@ -45,18 +46,17 @@ import type * as AutoUpdate from "./cli/auto-update";
 import type * as UpdateCli from "./cli/update-cli";
 import { applyStartupCwd } from "./cli/startup-cwd";
 import { isSourceCheckout, managedInstallName } from "./cli/managed-install";
-import { findConfigFile } from "./config";
 import { cfgNoJudge, cfgNoSpotlight, cfgOffline } from "./config/auxiliary-model-policy";
 import { type HydrateStartupModelCaches, ModelRegistry } from "./config/model-registry";
 import {
-	applyModelPresetOverrides,
-	applyPresetLaunchThinkingLevel,
-	recordSessionPreset,
-	restoreSessionPreset,
+	getModelPreset,
+	sameSessionModelPreset,
+	startupSessionModelPreset,
+	unsavedModelPresetWarning,
 } from "./config/model-presets";
 import { formatModelSelectorValue, MAX_THINKING_SUFFIX_OPTIONS, splitThinkingSuffix } from "./config/model-selector";
 import { registerDebugSignal } from "./debug/debug-request";
-import { type ConfiguredThinkingLevel, sanitizeDisplayWarnings } from "./utils/render-utils";
+import { sanitizeDisplayWarnings } from "./utils/render-utils";
 import {
 	disabledProviderIds,
 	expandRoleAlias,
@@ -145,12 +145,7 @@ import { sessionDirForCwd } from "./session/session-paths";
 import { forkIfMovedAway } from "./session/session-transfer";
 import { shouldShowStartupSplash } from "./startup-splash";
 import { startParentWatchdog } from "./subprocess/parent-watchdog";
-import {
-	discoverSystemPromptOverride,
-	discoverTitleSystemPromptFile,
-	loadSystemPromptTemplateFile,
-	resolvePromptInput,
-} from "./system-prompt";
+import { discoverTitleSystemPromptFile, resolvePromptInput } from "./system-prompt";
 import type { RestoreOutcome } from "./task/restore";
 import { createTelemetryExportConfig, initTelemetryExport, isTelemetryExportEnabled } from "./telemetry-export";
 import { cfgTelemetryOtlpExportEnabled } from "./telemetry-settings";
@@ -214,13 +209,7 @@ import {
 	cfgSessionWarnCost,
 	cfgSessionWorktreeScope,
 } from "./session/settings";
-import {
-	cfgDisabledProviders,
-	cfgEnabledModels,
-	cfgModelProviderOrder,
-	cfgModelRoles,
-	type ModelPreset,
-} from "./config/model-settings";
+import { cfgDisabledProviders, cfgEnabledModels, cfgModelProviderOrder, cfgModelRoles } from "./config/model-settings";
 import { cfgTaskAgentIdleTtlMs, cfgTaskMaxRecursionDepth } from "./task/settings";
 import { canSpawnAtDepth } from "./task/types";
 import { cfgSkillsIncludeSkills } from "./extensibility/settings";
@@ -626,6 +615,10 @@ export function createAcpSessionFactory(args: AcpSessionFactoryOptions): AcpSess
 		// A long-running ACP server outlives rule and context-file edits; each session/new re-reads them.
 		resetCapabilities();
 		const nextSettings = await args.settings.cloneForCwd(cwd);
+		// The clone carries the launch cwd's preset: put it on this workspace's before its scope and default resolve.
+		nextSettings.setSessionModelPreset(
+			startupSessionModelPreset(nextSettings, undefined, args.baseOptions.modelPreset),
+		);
 		const hydrateStartupModelCaches = args.modelRegistry.createStartupModelCacheHydrator();
 		const nextOptions = { ...args.baseOptions, hydrateStartupModelCaches };
 		if (args.parsedArgs.models === undefined) {
@@ -923,15 +916,12 @@ async function runInteractiveMode(
 	if (startupRestore) {
 		await reportErrors(async () => {
 			const { turn, subagents } = await startupRestore();
+			if (subagents.length === 0) return;
 			const agents = subagents.length === 1 ? "1 subagent" : `${subagents.length} subagents`;
 			mode.showStatus(
-				turn && subagents.length > 0
+				turn
 					? `Restored: going on with the interrupted turn and ${agents}.`
-					: turn
-						? "Restored: going on with the interrupted turn."
-						: subagents.length > 0
-							? `Restored: ${agents} going on with their interrupted turns.`
-							: "Restored: nothing was left unfinished.",
+					: `Restored: ${agents} going on with their interrupted turns.`,
 			);
 		});
 	}
@@ -1528,14 +1518,19 @@ function applyStartupScopedModels(
 	if (first) options.scopedModels = toSessionScopedModels(scopedModels, activeSettings);
 }
 
-/** Apply resolved CLI/discovered prompt files without bypassing system prompt templates. */
-export function applyResolvedSystemPromptInputs(
-	options: CreateAgentSessionOptions,
-	resolvedSystemPrompt: string | undefined,
-	resolvedAppendPrompt: string | undefined,
-): void {
-	if (resolvedSystemPrompt !== undefined) options.customSystemPrompt = resolvedSystemPrompt;
-	if (resolvedAppendPrompt) options.appendSystemPrompt = resolvedAppendPrompt;
+/**
+ * A `--system-prompt`/`--append-system-prompt` value as an absolute path when it names a file at launch,
+ * so later rebuilds survive a cwd change; undefined for literal text.
+ */
+async function promptFileArg(value: string | undefined): Promise<string | undefined> {
+	if (!value || value.includes("\n")) return undefined;
+	const file = path.resolve(value);
+	try {
+		return (await fsSync.promises.stat(file)).isFile() ? file : undefined;
+	} catch (error) {
+		if (isEnoent(error) || isEnotdir(error) || hasFsCode(error, "ENAMETOOLONG")) return undefined;
+		throw error;
+	}
 }
 
 /**
@@ -1566,6 +1561,7 @@ export async function buildSessionOptions(
 		cwd: parsed.cwd ?? getProjectDir(),
 		autoApprove: parsed.autoApprove ?? false,
 		scopedModelsFromSettings: parsed.models === undefined,
+		modelPreset: parsed.preset,
 	};
 	const restoringSession = Boolean(parsed.continue || parsed.resume || isForeignSessionImport(parsed));
 	if (parsed.serviceTier !== undefined) {
@@ -1580,38 +1576,28 @@ export async function buildSessionOptions(
 		options.deadline = Date.now() + parsed.maxTime * 1000;
 	}
 
-	// Explicit prompt inputs win over discovered SYSTEM_TEMPLATE.md/SYSTEM.md.
+	// Explicit prompt inputs win over discovered SYSTEM_TEMPLATE.md/SYSTEM.md/APPEND_SYSTEM.md. Every
+	// prompt rebuild re-reads both kinds, so file edits apply mid-session (`/reload`).
 	if (parsed.systemPrompt !== undefined && parsed.systemPromptTemplate !== undefined) {
 		throw new Error("--system-prompt and --system-prompt-template cannot be combined");
 	}
-	const cwd = options.cwd;
-	const discoveredOverride =
-		parsed.systemPrompt === undefined && parsed.systemPromptTemplate === undefined
-			? await discoverSystemPromptOverride(cwd)
-			: undefined;
-	const systemPromptSource =
-		parsed.systemPrompt ?? (discoveredOverride?.kind === "text" ? discoveredOverride.path : undefined);
-	const templatePath =
-		parsed.systemPromptTemplate ?? (discoveredOverride?.kind === "template" ? discoveredOverride.path : undefined);
-	const appendPromptSource =
-		parsed.appendSystemPrompt ??
-		findConfigFile("APPEND_SYSTEM.md", { user: false }) ??
-		findConfigFile("APPEND_SYSTEM.md", { user: true });
-	const titleSystemPromptSource = discoverTitleSystemPromptFile(cwd);
-	const [resolvedSystemPrompt, resolvedAppendPrompt, titleSystemPrompt, resolvedSystemPromptTemplate] =
-		await Promise.all([
-			discoveredOverride?.kind === "text"
-				? Promise.resolve(discoveredOverride.content)
-				: resolvePromptInput(systemPromptSource, "system prompt"),
-			resolvePromptInput(appendPromptSource, "append system prompt", { expandAtImports: true }),
-			resolvePromptInput(titleSystemPromptSource, "title system prompt"),
-			// Discovered templates arrive pre-loaded; only explicit CLI paths hit the strict file loader.
-			discoveredOverride?.kind === "template" && parsed.systemPromptTemplate === undefined
-				? Promise.resolve(discoveredOverride.content)
-				: templatePath === undefined
-					? Promise.resolve(undefined)
-					: loadSystemPromptTemplateFile(templatePath),
-		]);
+	const [systemPromptFile, appendSystemPromptFile] = await Promise.all([
+		promptFileArg(parsed.systemPrompt),
+		promptFileArg(parsed.appendSystemPrompt),
+	]);
+	options.promptFiles = {
+		systemPromptFile,
+		systemPromptTemplateFile:
+			parsed.systemPromptTemplate === undefined ? undefined : path.resolve(parsed.systemPromptTemplate),
+		appendSystemPromptFile,
+	};
+	if (parsed.systemPrompt !== undefined && !systemPromptFile) options.customSystemPrompt = parsed.systemPrompt;
+	if (parsed.appendSystemPrompt !== undefined && !appendSystemPromptFile)
+		options.appendSystemPrompt = parsed.appendSystemPrompt;
+	const titleSystemPrompt = await resolvePromptInput(
+		discoverTitleSystemPromptFile(options.cwd),
+		"title system prompt",
+	);
 
 	if (sessionManager) options.sessionManager = sessionManager;
 	const agentName = parsed.agentName?.trim();
@@ -1778,9 +1764,7 @@ export async function buildSessionOptions(
 
 	applyStartupScopedModels(options, parsed, scopedModels, activeSettings, restoringSession);
 
-	applyResolvedSystemPromptInputs(options, resolvedSystemPrompt, resolvedAppendPrompt);
-	if (resolvedSystemPromptTemplate !== undefined) options.systemPromptTemplate = resolvedSystemPromptTemplate;
-	// First-input titling and drift title refresh (`AgentSession.#refreshTitle`) both read this one field.
+	// First-input titling and replan-driven title refresh both read this one field.
 	if (titleSystemPrompt) options.titleSystemPrompt = titleSystemPrompt;
 
 	// Chat sessions default to no tools, while an explicit --tools remains an allowlist.
@@ -1996,11 +1980,9 @@ export async function runRootCommand(
 
 		logger.time("initializeWithSettings", initializeWithSettings, settingsInstance);
 
-		let presetThinkingLevel: ConfiguredThinkingLevel | undefined;
-		let desktopPreset: ModelPreset | undefined;
 		if (parsedArgs.preset !== undefined) {
-			const presetResult = applyModelPresetOverrides(settingsInstance, parsedArgs.preset);
-			if (presetResult.kind !== "applied") {
+			const presetResult = getModelPreset(settingsInstance, parsedArgs.preset);
+			if (presetResult.kind !== "found") {
 				const rawMessage =
 					presetResult.kind === "missing"
 						? `Model preset not found: ${parsedArgs.preset}`
@@ -2008,9 +1990,10 @@ export async function runRootCommand(
 				// The flag value and a malformed project role key reach the terminal verbatim: sanitize them.
 				exitWithError(sanitizeDisplayWarnings([rawMessage])[0] ?? rawMessage);
 			}
-			presetThinkingLevel = presetResult.defaultThinkingLevel;
-			if (mode === "rpc-ui") desktopPreset = presetResult.preset;
 		}
+		// Startup resolves role aliases, scopes and the default model before the session exists: bind
+		// its preset first. A resumed session's own preset replaces this once its file is known.
+		settingsInstance.setSessionModelPreset(startupSessionModelPreset(settingsInstance, undefined, parsedArgs.preset));
 
 		const smolModel = parsedArgs.smol ?? $env.PI_SMOL_MODEL;
 		const slowModel = parsedArgs.slow ?? $env.PI_SLOW_MODEL;
@@ -2223,13 +2206,6 @@ export async function runRootCommand(
 			await adoptResumedProject(manager, chosen.cwd || manager.getRecordedCwd() || manager.getCwd());
 		}
 
-		if (mode === "rpc-ui" && sessionManager && !desktopPreset) {
-			desktopPreset = restoreSessionPreset(settingsInstance, sessionManager);
-			if (desktopPreset) {
-				settingsInstance.overrideModelRoles({ smol: smolModel, slow: slowModel, plan: planModel });
-				scopedModels = await resolveStartupScopedModels();
-			}
-		}
 		const startupNotice = (message: string, options?: { plainNewline?: boolean }): void => {
 			if (collectsStartupNotices) notifs.push({ kind: "warn", message });
 			else process.stderr.write(options?.plainNewline ? `${chalk.yellow(message)}\n` : chalk.yellow(`${message}\n`));
@@ -2264,6 +2240,11 @@ export async function runRootCommand(
 			);
 		}
 		const buildStartupSessionOptions = async (manager: SessionManager | undefined) => {
+			const preset = startupSessionModelPreset(settingsInstance, manager?.getModelPreset(), parsedArgs.preset);
+			if (!sameSessionModelPreset(preset, settingsInstance.sessionModelPreset)) {
+				settingsInstance.setSessionModelPreset(preset);
+				scopedModels = await resolveStartupScopedModels();
+			}
 			const options = await logger.time(
 				"buildSessionOptions",
 				buildSessionOptions,
@@ -2559,37 +2540,11 @@ export async function runRootCommand(
 			hydrateDeferredModelCaches,
 			startDeferredInteractiveWork,
 		} = createdSession;
-		if (mode === "rpc-ui") {
-			if (parsedArgs.preset && desktopPreset) recordSessionPreset(session.sessionManager, desktopPreset);
-			const explicitDefault = parsedArgs.model
-				? settingsInstance.grantAuthority().getModelRole("default")
-				: undefined;
-			session.setSessionPresetRestorer(manager => {
-				const previous = desktopPreset;
-				if (previous) {
-					cfgModelRoles.clearOverride(settingsInstance);
-					if (previous.defaultThinkingLevel !== undefined) cfgDefaultThinkingLevel.clearOverride(settingsInstance);
-				}
-				desktopPreset = restoreSessionPreset(settingsInstance, manager);
-				if (!previous && !desktopPreset) return false;
-				settingsInstance.overrideModelRoles({
-					smol: smolModel,
-					slow: slowModel,
-					plan: planModel,
-					default: explicitDefault,
-				});
-				return true;
-			});
-		}
 		// Long-lived hosts join the agent mesh; an RPC client (e.g. a web UI) stands in for the user.
 		if (isInteractive || isRpcMode(mode)) {
 			session.addDisposer(bindAgentMesh(sessionOptions.cwd ?? getProjectDir(), settingsInstance, session));
 		}
 		if (!isInteractive) session.validateRetryFallbackChains();
-		// The preset's thinking level seeds only a fresh session; explicit levels already set `thinkingLevel`.
-		if (presetThinkingLevel !== undefined && !explicitSessionSelection && !autoResumed) {
-			applyPresetLaunchThinkingLevel(session, presetThinkingLevel, sessionOptions.thinkingLevel);
-		}
 
 		const sessionToolNames = session.getAllToolNames();
 		try {
@@ -2704,6 +2659,10 @@ export async function runRootCommand(
 			await rebuildScopedModels(session, parsedArgs, modelRegistry, settingsInstance);
 		});
 		watchScopedModelSettings(session, parsedArgs, modelRegistry, settingsInstance);
+
+		// Only a resumed session can start with unsaved role edits to its preset.
+		const modelPresetWarning = unsavedModelPresetWarning(session.settings);
+		if (modelPresetWarning) notifs.push({ kind: "warn", message: modelPresetWarning });
 
 		if (modelFallbackMessage) {
 			notifs.push({ kind: "warn", message: modelFallbackMessage });

@@ -599,6 +599,7 @@ export class RpcLoopModeController {
 				await this.#deps.session.compact();
 			} else if (action === "reset") {
 				await this.#deps.session.newSession();
+				this.#deps.session.setPreciseModeState(undefined);
 			}
 		} catch (error) {
 			this.#deps.onError(error instanceof Error ? error : new Error(String(error)));

@@ -8,6 +8,7 @@ import { cfgCycleOrder } from "../config/model-settings";
 import { readMCPConfigFile } from "../mcp/config-writer";
 import { collectMcpServerNames } from "../modes/controllers/mcp-command-controller";
 import { InternalUrlRouter } from "../internal-urls";
+import { reloadTargetHoldsChange } from "./helpers/reload-state";
 import { replaceTabs } from "../utils/text-width";
 import { sessionLocalProtocolOptions } from "../internal-urls/context";
 import { encodeLocalPath } from "../modes/local-file-editor";
@@ -125,9 +126,26 @@ export const MCP_DISABLED_ONLY_ELIGIBLE_SUBCOMMANDS: Readonly<Record<string, tru
 };
 
 /**
- * Subcommands that accept configured servers whose `enabled` flag is false.
- * `unauth` can clear persisted credentials without connecting; test,
- * reconnect, and reauth explicitly require an enabled server.
+ * getArgumentCompletions for `/reload` options, each noting whether context changes are held for the
+ * warm prompt cache, so the dropdown shows whether a plain `/reload` would fold anything now.
+ */
+export function buildReloadArgumentCompletions(
+	options: SubcommandDef[],
+	runtime: TuiSlashCommandRuntime,
+): (argumentPrefix: string) => AutocompleteItem[] | null {
+	return argumentPrefix => {
+		const note = reloadTargetHoldsChange(runtime) ? "changes held to fold" : "nothing held to fold";
+		return buildArgumentCompletions(
+			options.map(option => ({ ...option, description: `${option.description} (${note})` })),
+		)(argumentPrefix);
+	};
+}
+
+/**
+ * /mcp subcommands whose argument is a server name, and which disabled servers they accept:
+ * `disabledOnly` names found only in `userConfig.disabledServers`, `disabledConfig` configured
+ * servers whose `enabled` flag is false (`unauth` clears credentials without connecting; test,
+ * reconnect, and reauth require an enabled server).
  */
 export const MCP_DISABLED_CONFIG_ELIGIBLE_SUBCOMMANDS: Readonly<Record<string, true>> = {
 	enable: true,

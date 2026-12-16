@@ -33,6 +33,7 @@ import type {
 	TextContent,
 	ThinkingContent,
 	ToolExample,
+	UsageModelShare,
 } from "@oh-my-pi/pi-ai";
 import type { ModelKind } from "@oh-my-pi/pi-catalog/types";
 import type { GoalStatus } from "../../tools/details/goal";
@@ -52,6 +53,7 @@ import type { MemoryListEditResult } from "../../memories";
 import type { MemoryOverview } from "../../memories/workbench";
 import type { MemoryBackendId } from "../../memory-backend/types";
 import type { AgentSessionEvent, SessionStats } from "../../session/agent-session";
+import type { PendingColdCompaction } from "../../session/compaction/types";
 import type { ScheduledPrompt } from "../../session/scheduled-prompts";
 import type {
 	AsyncJobSnapshotItem,
@@ -162,7 +164,8 @@ export type RpcCommand =
 			objective?: string;
 			token_budget?: number;
 	  }
-	| { id?: string; type: "set_ask_dialog"; enabled: boolean; form?: boolean }
+	| { id?: string; type: "set_ask_dialog"; enabled: boolean; form?: boolean; searchSelect?: boolean }
+	| { id?: string; type: "search_select_query"; requestId: string; query: string; cursor?: string }
 	| { id?: string; type: "get_available_commands" }
 	| { id?: string; type: "get_entries"; since?: string }
 	| { id?: string; type: "get_tree" }
@@ -414,6 +417,11 @@ export type RpcCommand =
 	// Plan mode
 	| { id?: string; type: "set_plan_mode"; enabled: boolean }
 	| { id?: string; type: "get_plan_mode" }
+	// Precise mode
+	| { id?: string; type: "set_precise_mode"; enabled: boolean }
+	| { id?: string; type: "get_precise_mode" }
+	// Pending cold compaction
+	| { id?: string; type: "cancel_pending_cold_compaction" }
 	| {
 			id?: string;
 			type: "plan_approval";
@@ -453,7 +461,7 @@ export type RpcCommand =
 			args?: string;
 	  }
 
-	// Model roles
+	// Model roles & presets
 	| { id?: string; type: "get_model_roles" }
 	| {
 			id?: string;
@@ -463,6 +471,11 @@ export type RpcCommand =
 			/** Stored as `modelId`'s `:level` suffix; must be one of the candidate's `thinkingLevels`. */
 			thinkingLevel?: ConfiguredThinkingLevel;
 	  }
+	| { id?: string; type: "get_model_presets" }
+	| { id?: string; type: "apply_model_preset"; name: string }
+	| { id?: string; type: "save_model_preset"; name: string }
+	| { id?: string; type: "clear_model_preset" }
+	| { id?: string; type: "delete_model_preset"; name: string }
 	| { id?: string; type: "get_model_role_metadata" }
 
 	// Domain inspection (read-only)
@@ -771,7 +784,7 @@ export type RpcCommand =
 	  }
 
 	// Side questions (/btw); answers stream as `btw_delta` / `btw_record` frames
-	| { id?: string; type: "btw"; question: string; recordId?: string; inject?: boolean }
+	| { id?: string; type: "btw"; question: string; recordId?: string; inject?: boolean; images?: ImageContent[] }
 	| { id?: string; type: "btw_cancel"; recordId?: string }
 	| { id?: string; type: "btw_inject"; recordId: string }
 	| { id?: string; type: "get_btw_history" }
@@ -880,6 +893,12 @@ export interface RpcSessionState {
 	planModeEnabled: boolean;
 	/** Oryn：支持精准模式的内核即使关闭也返回 false，旧版没有该字段。 */
 	preciseModeEnabled?: boolean;
+	/** Deferred cold-resume or model-switch compaction queued for the next user turn, if any. */
+	pendingColdCompaction?: PendingColdCompaction | null;
+	/** Active session model preset status, if this session is bound to a preset. */
+	activeModelPreset?: RpcActiveModelPreset | null;
+	/** Configured default preset name for new sessions (`modelPreset`), if set. */
+	defaultModelPreset?: string | null;
 	/** Whether a prewalk model switch is armed and waiting for the first edit/write. */
 	prewalkArmed?: boolean;
 	/** Process-global agent pause state. */
@@ -1410,6 +1429,8 @@ export interface RpcUsageLimit {
 	windowLabel?: string;
 	resetsAt?: number;
 	status?: string;
+	/** Informational per-model share breakdown of a pooled quota (e.g. Google AI Ultra). */
+	modelUsages?: UsageModelShare[];
 	notes?: string[];
 }
 
@@ -1503,6 +1524,8 @@ export interface RpcProviderInfo {
 	disabled: boolean;
 	/** Base URL override, when configured. */
 	baseUrl?: string;
+	/** Provider-declared concurrent request ceiling (auth policy `max-in-flight`), if bounded. */
+	planMaxInFlight?: number;
 	/** Brand logo id from catalog auth policy, when distinct from or matching provider id. */
 	logo?: string;
 	/** Optional vendor login grouping metadata for login pickers. */
@@ -1662,8 +1685,44 @@ export interface RpcModelRoleEntry extends RpcModelRoleMetadata {
 	candidates: RpcModelRoleCandidate[];
 }
 
+export interface RpcActiveModelPreset {
+	name: string;
+	hasUnsavedEdits: boolean;
+	exists: boolean;
+	warning?: string;
+}
+
+export interface RpcModelPresetEntry {
+	name: string;
+	modelRoles: Record<string, string | null>;
+	defaultThinkingLevel?: ConfiguredThinkingLevel;
+	source: "global" | "project" | "overlay" | "runtime";
+	invalid?: string;
+}
+
+export interface RpcModelPresetsResult {
+	presets: RpcModelPresetEntry[];
+	active: RpcActiveModelPreset | null;
+	defaultPreset: string | null;
+}
+
 export interface RpcModelRolesResult {
 	roles: RpcModelRoleEntry[];
+	activeModelPreset?: RpcActiveModelPreset | null;
+	defaultModelPreset?: string | null;
+}
+
+export interface RpcSearchSelectItem {
+	id: string;
+	label: string;
+	description?: string;
+	hint?: string;
+}
+
+export interface RpcSearchSelectQueryResult {
+	direct: RpcSearchSelectItem[];
+	items: RpcSearchSelectItem[];
+	next?: string;
 }
 
 export interface RpcModelRoleMetadata {
@@ -2726,7 +2785,14 @@ export type RpcResponse =
 			type: "response";
 			command: "set_ask_dialog";
 			success: true;
-			data: { enabled: boolean };
+			data: { enabled: boolean; searchSelect?: boolean };
+	  }
+	| {
+			id?: string;
+			type: "response";
+			command: "search_select_query";
+			success: true;
+			data: RpcSearchSelectQueryResult;
 	  }
 	| {
 			id?: string;
@@ -3196,19 +3262,13 @@ export type RpcResponse =
 			data: RpcHandoffResult | null;
 	  }
 	// Live voice
-	| {
-			id?: string;
-			type: "response";
-			command: "live_start";
-			success: true;
-			data: { voice: string };
-	  }
+	| { id?: string; type: "response"; command: "live_start"; success: true; data: { voice?: string } }
 	| {
 			id?: string;
 			type: "response";
 			command: "live_connect";
 			success: true;
-			data: { voice: string; sdpAnswer: string };
+			data: { voice?: string; sdpAnswer: string };
 	  }
 	| { id?: string; type: "response"; command: "live_stop"; success: true }
 	// Host-fed dictation (the host's microphone; see rpc-host-dictation.ts)
@@ -3378,6 +3438,27 @@ export type RpcResponse =
 	| {
 			id?: string;
 			type: "response";
+			command: "set_precise_mode";
+			success: true;
+			data: { enabled: boolean };
+	  }
+	| {
+			id?: string;
+			type: "response";
+			command: "get_precise_mode";
+			success: true;
+			data: { enabled: boolean };
+	  }
+	| {
+			id?: string;
+			type: "response";
+			command: "cancel_pending_cold_compaction";
+			success: true;
+			data: { cancelled: boolean };
+	  }
+	| {
+			id?: string;
+			type: "response";
 			command: "get_plan_mode";
 			success: true;
 			data: RpcPlanModeState;
@@ -3448,7 +3529,62 @@ export type RpcResponse =
 			command: "set_model_role";
 			success: true;
 			/** `modelId` is the stored role value, `:level` suffix included. */
-			data: { role: string; modelId: string | null };
+			data: { role: string; modelId: string | null; savedToPreset?: string };
+	  }
+	| {
+			id?: string;
+			type: "response";
+			command: "get_model_presets";
+			success: true;
+			data: RpcModelPresetsResult;
+	  }
+	| {
+			id?: string;
+			type: "response";
+			command: "apply_model_preset";
+			success: true;
+			data: {
+				kind: "switched" | "missing" | "invalid" | "unavailable" | "failed";
+				message: string;
+				activeModelPreset: RpcActiveModelPreset | null;
+				defaultModelPreset: string | null;
+			};
+	  }
+	| {
+			id?: string;
+			type: "response";
+			command: "save_model_preset";
+			success: true;
+			data: {
+				name: string;
+				message: string;
+				shadowed: boolean;
+				activeModelPreset: RpcActiveModelPreset | null;
+				defaultModelPreset: string | null;
+			};
+	  }
+	| {
+			id?: string;
+			type: "response";
+			command: "clear_model_preset";
+			success: true;
+			data: {
+				kind: "switched" | "missing" | "invalid" | "unavailable" | "failed";
+				message: string;
+				activeModelPreset: RpcActiveModelPreset | null;
+				defaultModelPreset: string | null;
+			};
+	  }
+	| {
+			id?: string;
+			type: "response";
+			command: "delete_model_preset";
+			success: true;
+			data: {
+				result: "deleted" | "missing" | "project";
+				activeModelPreset: RpcActiveModelPreset | null;
+				defaultModelPreset: string | null;
+			};
 	  }
 	| {
 			id?: string;
@@ -4289,6 +4425,17 @@ export type RpcExtensionUIRequest =
 			markableCount?: number;
 			/** The select asks for a permission (such as a tool approval), not an answer. Omitted otherwise. */
 			approval?: boolean;
+			timeout?: number;
+	  }
+	| {
+			type: "extension_ui_request";
+			id: string;
+			method: "searchSelect";
+			title: string;
+			noun?: string;
+			placeholder?: string;
+			minQueryLength?: number;
+			debounceMs?: number;
 			timeout?: number;
 	  }
 	| {

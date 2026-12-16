@@ -157,13 +157,13 @@ describe("applyRpcShakeContext", () => {
 
 	it("reports the images summary for an empty session", async () => {
 		await expect(applyRpcShakeContext(session, "images")).resolves.toEqual({
-			removed: "No images found in this session.",
+			removed: "No images in the model context.",
 		});
 	});
 
 	it("reports the thinking summary for an empty session", async () => {
 		await expect(applyRpcShakeContext(session, "thinking")).resolves.toEqual({
-			removed: "No thinking blocks found in this session.",
+			removed: "No thinking blocks in the model context.",
 		});
 	});
 });

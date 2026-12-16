@@ -7,7 +7,7 @@
  * turn is checkpointed into the session's BTW history sidecar, so the TUI and
  * RPC hosts read and continue the same topics.
  */
-import type { AssistantMessage } from "@oh-my-pi/pi-ai";
+import type { AssistantMessage, ImageContent } from "@oh-my-pi/pi-ai";
 import { logger, toError } from "@oh-my-pi/pi-utils";
 import type { AgentSession } from "../../session/agent-session";
 import { assistantMessageWithReplyText } from "../controllers/btw-controller";
@@ -35,6 +35,31 @@ interface CompletedBtw {
 	assistantMessage: AssistantMessage;
 	leafId: string;
 	sessionId: string;
+	images?: ImageContent[];
+}
+
+function sanitizeBtwImages(raw: unknown): ImageContent[] | undefined {
+	if (raw === undefined) return undefined;
+	if (!Array.isArray(raw)) throw new Error("btw images must be an array");
+	if (raw.length === 0) return undefined;
+	const cleaned: ImageContent[] = [];
+	for (const item of raw) {
+		if (!item || typeof item !== "object" || Array.isArray(item)) {
+			throw new Error("Invalid image attachment in btw");
+		}
+		const rec = item as Record<string, unknown>;
+		if (
+			rec.type !== "image" ||
+			typeof rec.data !== "string" ||
+			rec.data.length === 0 ||
+			typeof rec.mimeType !== "string" ||
+			rec.mimeType.trim().length === 0
+		) {
+			throw new Error("Each btw image must include non-empty type='image', data, and mimeType");
+		}
+		cleaned.push({ type: "image", data: rec.data, mimeType: rec.mimeType.trim() });
+	}
+	return cleaned;
 }
 
 interface RunningBtw {
@@ -100,6 +125,7 @@ export class RpcBtwController {
 			completed.assistantMessage,
 			completed.leafId,
 			completed.sessionId,
+			completed.images,
 		);
 		if (!result.cancelled) this.#completed = undefined;
 		return result;
@@ -111,9 +137,15 @@ export class RpcBtwController {
 	 * With `inject` (default: the `btw.inject` setting), the turn asks for a steering prompt in an
 	 * `<inject>` block, which the completed turn's `btw_record` frame carries parsed.
 	 */
-	async ask(question: string, recordId?: string, inject?: boolean): Promise<RpcBtwHistoryRecord> {
+	async ask(
+		question: string,
+		recordId?: string,
+		inject?: boolean,
+		rawImages?: ImageContent[],
+	): Promise<RpcBtwHistoryRecord> {
 		const trimmed = typeof question === "string" ? question.trim() : "";
 		if (!trimmed) throw new Error("btw requires a non-empty question");
+		const images = sanitizeBtwImages(rawImages);
 		if (this.#startingTopic !== undefined || this.#running) {
 			throw new Error("A /btw question is still running; cancel it first");
 		}
@@ -130,7 +162,7 @@ export class RpcBtwController {
 			const manager = this.#session.sessionManager;
 			await manager.ensureOnDisk();
 			if (epoch !== this.#epoch) throw new Error(CANCELLED_WHILE_STARTING);
-			const { record, history, conversationKey } = beginBtwTurn(trimmed, manager.getLeafId(), previous);
+			const { record, history, conversationKey } = beginBtwTurn(trimmed, manager.getLeafId(), previous, images);
 			try {
 				await store.upsert(record);
 			} catch (error) {
@@ -150,7 +182,7 @@ export class RpcBtwController {
 				throw new Error(CANCELLED_WHILE_STARTING);
 			}
 			// A macrotask: the `btw` response is written first, so it never trails this turn's frames.
-			setTimeout(() => void this.#run(running, trimmed, history, conversationKey), 0);
+			setTimeout(() => void this.#run(running, trimmed, history, conversationKey, images), 0);
 			return toRpcRecord(record);
 		} finally {
 			this.#startingTopic = undefined;
@@ -321,11 +353,13 @@ export class RpcBtwController {
 		question: string,
 		history: readonly BtwHistoryTurn[] | undefined,
 		conversationKey: string,
+		images?: ImageContent[],
 	): Promise<void> {
 		if (this.#running !== running) return;
 		try {
 			const { replyText, assistantMessage } = await runBtwTurn(this.#session, {
 				question,
+				images,
 				history,
 				inject: running.inject,
 				conversationKey,
@@ -363,6 +397,7 @@ export class RpcBtwController {
 							assistantMessage: assistantMessageWithReplyText(assistantMessage, replyText),
 							leafId,
 							sessionId,
+							...(images?.length ? { images } : {}),
 						}
 					: undefined;
 		} catch (error) {

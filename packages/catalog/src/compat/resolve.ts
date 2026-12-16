@@ -28,6 +28,7 @@ import {
 	type ResolvedBedrockCompat,
 	type ResolvedDevinCompat,
 	type ResolvedGoogleCompat,
+	type ResolvedGoogleInteractionsCompat,
 	type ResolvedOllamaCompat,
 	type ResolvedOpenAICompat,
 	type ResolvedOpenAIResponsesCompat,
@@ -809,6 +810,7 @@ function resolveOpenAIResponsesPolicy(
 		supportsConfigurationUpdate: false,
 		supportsSteering: false,
 		uncachedInstructions: false,
+		supportsAdditionalTools: false,
 		requiresReasoningOffJuiceInstruction: false,
 		stripImageInput: false,
 		reasoningEffortMap: {},
@@ -932,6 +934,7 @@ function pickResponsesOnly(compat: ResolvedOpenAIResponsesCompat): ResponsesOnly
 		supportsConfigurationUpdate: compat.supportsConfigurationUpdate,
 		supportsSteering: compat.supportsSteering,
 		uncachedInstructions: compat.uncachedInstructions,
+		supportsAdditionalTools: compat.supportsAdditionalTools,
 		officialEndpoint: compat.officialEndpoint,
 		harmonyLeakMitigation: compat.harmonyLeakMitigation,
 		cacheControlFormat: compat.cacheControlFormat,
@@ -1043,6 +1046,16 @@ function resolveOllamaPolicy(spec: ModelSpec<"ollama-chat">, axes: ResolvedAxes)
 	return compat;
 }
 
+function resolveGoogleInteractionsPolicy(
+	spec: ModelSpec<"google-interactions">,
+	axes: ResolvedAxes,
+): ResolvedGoogleInteractionsCompat {
+	const compat: ResolvedGoogleInteractionsCompat = { streamFunctionCallArguments: false };
+	applyWireAxes(compat, axes.wire, "google-interactions");
+	applyCompatOverrides(compat, spec.compat);
+	return compat;
+}
+
 function resolveDevinPolicy(spec: ModelSpec<"devin-agent">, axes: ResolvedAxes): ResolvedDevinCompat {
 	const compat: ResolvedDevinCompat = {
 		// Rule-owned: `on-api "devin-agent"` in providers/devin.kdl opts in.
@@ -1072,6 +1085,7 @@ function resolveGooglePolicy(
 		maxImagePayloadBytes: undefined,
 		// Unset keeps the bundled catalog rows byte-identical; the key must exist for `compat` overrides to apply.
 		base64SkipThoughtSignature: undefined,
+		streamFunctionCallArguments: undefined,
 		supportsSamplingParams: undefined,
 		samplingParameters: undefined,
 	};
@@ -1587,6 +1601,8 @@ export function resolveModelPolicy(input: ModelSpec<Api>, route?: ResolveRoute):
 		compat = resolveDevinPolicy(spec, axes);
 	} else if (specUsesApi(spec, "google-generative-ai") || specUsesApi(spec, "google-vertex")) {
 		compat = resolveGooglePolicy(spec, axes);
+	} else if (specUsesApi(spec, "google-interactions")) {
+		compat = resolveGoogleInteractionsPolicy(spec, axes);
 	} else {
 		compat = undefined;
 	}

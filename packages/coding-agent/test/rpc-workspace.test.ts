@@ -33,13 +33,13 @@ import { createInMemoryAuthStorage } from "./helpers/agent-session-setup";
  * /add-dir, /remove-dir, /move parity). Runs against a real SessionManager in
  * a temp agent dir so persistence, header rewrites, and on-disk relocation
  * are exercised; AgentSession is stubbed down to the surface the RPC module
- * consumes (isStreaming / settings.flush / refreshBaseSystemPrompt /
+ * consumes (isStreaming / settings.flush / proposeHeadRefresh /
  * moveSession → SessionManager.moveTo, mirroring AgentSession.moveSession).
  */
 
 interface SessionStub {
 	session: AgentSession;
-	refreshBaseSystemPrompt: ReturnType<typeof vi.fn>;
+	proposeHeadRefresh: ReturnType<typeof vi.fn>;
 	flush: ReturnType<typeof vi.fn>;
 	moveSession: ReturnType<typeof vi.fn>;
 }
@@ -48,7 +48,7 @@ function stubSession(
 	manager: SessionManager,
 	options?: { streaming?: boolean; flushError?: Error; moveError?: Error },
 ): SessionStub {
-	const refreshBaseSystemPrompt = vi.fn(async () => {});
+	const proposeHeadRefresh = vi.fn(async () => {});
 	const flush = vi.fn(async () => {
 		if (options?.flushError) throw options.flushError;
 	});
@@ -60,10 +60,10 @@ function stubSession(
 		isStreaming: options?.streaming ?? false,
 		sessionManager: manager,
 		settings: { flush },
-		refreshBaseSystemPrompt,
+		proposeHeadRefresh,
 		moveSession,
 	} as unknown as AgentSession;
-	return { session, refreshBaseSystemPrompt, flush, moveSession };
+	return { session, proposeHeadRefresh, flush, moveSession };
 }
 
 describe("RPC workspace directories", () => {
@@ -124,16 +124,16 @@ describe("RPC workspace directories", () => {
 	});
 
 	describe("add_directory", () => {
-		it("adds an existing directory and refreshes the base system prompt", async () => {
+		it("adds an existing directory and proposes a head refresh", async () => {
 			const cwd = mkdir("project");
 			const extra = mkdir("extra");
-			const { session, refreshBaseSystemPrompt } = stubSession(createManager(cwd));
+			const { session, proposeHeadRefresh } = stubSession(createManager(cwd));
 			const result = await applyRpcAddDirectory(session, extra);
 			expect(result.directories).toEqual([
 				{ path: path.resolve(cwd), primary: true },
 				{ path: path.resolve(extra), primary: false },
 			]);
-			expect(refreshBaseSystemPrompt).toHaveBeenCalledTimes(1);
+			expect(proposeHeadRefresh).toHaveBeenCalledTimes(1);
 		});
 
 		it("resolves relative paths against the session cwd", async () => {
@@ -144,14 +144,14 @@ describe("RPC workspace directories", () => {
 			expect(result.directories[1]).toEqual({ path: path.join(path.resolve(cwd), "sub"), primary: false });
 		});
 
-		it("treats an already-present directory as a no-op without a prompt refresh", async () => {
+		it("treats an already-present directory as a no-op without a head refresh", async () => {
 			const cwd = mkdir("project");
 			const extra = mkdir("extra");
-			const { session, refreshBaseSystemPrompt } = stubSession(createManager(cwd));
+			const { session, proposeHeadRefresh } = stubSession(createManager(cwd));
 			await applyRpcAddDirectory(session, extra);
 			const result = await applyRpcAddDirectory(session, extra);
 			expect(result.directories).toHaveLength(2);
-			expect(refreshBaseSystemPrompt).toHaveBeenCalledTimes(1);
+			expect(proposeHeadRefresh).toHaveBeenCalledTimes(1);
 		});
 
 		it("refuses adding the cwd itself", async () => {
@@ -188,19 +188,19 @@ describe("RPC workspace directories", () => {
 	});
 
 	describe("remove_directory", () => {
-		it("removes an additional root and refreshes the base system prompt", async () => {
+		it("removes an additional root and proposes a head refresh", async () => {
 			const cwd = mkdir("project");
 			const extra = mkdir("extra");
-			const { session, refreshBaseSystemPrompt } = stubSession(createManager(cwd));
+			const { session, proposeHeadRefresh } = stubSession(createManager(cwd));
 			await applyRpcAddDirectory(session, extra);
 			const result = await applyRpcRemoveDirectory(session, extra);
 			expect(result.directories).toEqual([{ path: path.resolve(cwd), primary: true }]);
-			expect(refreshBaseSystemPrompt).toHaveBeenCalledTimes(2);
+			expect(proposeHeadRefresh).toHaveBeenCalledTimes(2);
 		});
 
 		it("refuses removing the primary working directory with the /move pointer", async () => {
 			const cwd = mkdir("project");
-			const { session, refreshBaseSystemPrompt } = stubSession(createManager(cwd));
+			const { session, proposeHeadRefresh } = stubSession(createManager(cwd));
 			await expect(applyRpcRemoveDirectory(session, cwd)).rejects.toThrow(
 				"Cannot remove the working directory; use /move to change it.",
 			);
@@ -208,16 +208,16 @@ describe("RPC workspace directories", () => {
 			await expect(applyRpcRemoveDirectory(session, ".")).rejects.toThrow(
 				"Cannot remove the working directory; use /move to change it.",
 			);
-			expect(refreshBaseSystemPrompt).not.toHaveBeenCalled();
+			expect(proposeHeadRefresh).not.toHaveBeenCalled();
 		});
 
-		it("treats an unknown directory as a no-op without a prompt refresh", async () => {
+		it("treats an unknown directory as a no-op without a head refresh", async () => {
 			const cwd = mkdir("project");
 			const extra = mkdir("extra");
-			const { session, refreshBaseSystemPrompt } = stubSession(createManager(cwd));
+			const { session, proposeHeadRefresh } = stubSession(createManager(cwd));
 			const result = await applyRpcRemoveDirectory(session, extra);
 			expect(result.directories).toEqual([{ path: path.resolve(cwd), primary: true }]);
-			expect(refreshBaseSystemPrompt).not.toHaveBeenCalled();
+			expect(proposeHeadRefresh).not.toHaveBeenCalled();
 		});
 
 		it("refuses while streaming with the busy code", async () => {
