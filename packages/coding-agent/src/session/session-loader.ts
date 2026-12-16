@@ -12,8 +12,8 @@ import {
 	JSONL_PARSE_WINDOW,
 	jsonlWindowEnd,
 	parseJsonlLenient,
-	peekFile,
 	parseJsonlLenientAsync,
+	peekFile,
 } from "@oh-my-pi/pi-utils";
 import * as snapcompact from "@oh-my-pi/snapcompact";
 import { Semaphore } from "../task/parallel";
@@ -27,7 +27,13 @@ import {
 	resolveImageDataUrlSync,
 } from "./blob-store";
 import { buildSessionContext } from "./session-context";
-import { type FileEntry, SESSION_TITLE_SLOT_BYTES, type SessionEntry, type SessionHeader } from "./session-entries";
+import {
+	type FileEntry,
+	type RawFileEntry,
+	SESSION_TITLE_SLOT_BYTES,
+	type SessionEntry,
+	type SessionHeader,
+} from "./session-entries";
 import { migrateToCurrentVersion } from "./session-migrations";
 import { isExternalizableImagePosition, isPersistenceTruncatedString } from "./session-persistence";
 import { customSessionStorage, FileSessionStorage, type SessionStorage } from "./session-storage";

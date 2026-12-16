@@ -510,6 +510,7 @@ import {
 	type OverlayOptions,
 	type Shell,
 	type TranscriptBlock,
+	followFocus,
 	within,
 } from "../ui/shell";
 import type { ExecRun } from "../ui/transcript/exec-run";
@@ -4286,7 +4287,6 @@ export class InteractiveMode implements InteractiveModeContext {
 		if (this.viewSession?.isStreaming) {
 			if (this.streaming) live.add(this.streaming.block);
 			for (const segment of this.#eventController.liveAssistantSegments()) live.add(segment.block);
-			for (const reply of this.#eventController.liveToolReplies()) live.add(reply.block);
 			for (const [id, tool] of this.pendingTools) {
 				livePendingTools.set(id, tool);
 				live.add(tool.block);
@@ -7181,6 +7181,7 @@ export class InteractiveMode implements InteractiveModeContext {
 		const view = mountNode(factory, "An editor-area dialog");
 		const frame = this.#frame;
 		let closed = false;
+		let stopFocus: (() => void) | undefined;
 		const handle: OverlayHandle = {
 			node: view.node,
 			get closed() {
@@ -7189,6 +7190,7 @@ export class InteractiveMode implements InteractiveModeContext {
 			close: () => {
 				if (closed) return;
 				closed = true;
+				stopFocus?.();
 				if (this.#editorAreaDialog === handle) this.#editorAreaDialog = undefined;
 				const focused = this.shell.focused();
 				const held = focused !== null && (focused === view.node || within(focused, view.node));
@@ -7205,7 +7207,8 @@ export class InteractiveMode implements InteractiveModeContext {
 		frame.editorArea.set(view.node);
 		this.shell.setHome(view.node);
 		const focus = options?.focus ?? true;
-		if (focus) this.shell.focus(focus === true ? view.node : focus(view.node));
+		if (focus === true) this.shell.focus(view.node);
+		else if (focus) stopFocus = followFocus(view.node, focus, this.shell);
 		return handle;
 	}
 
@@ -7586,9 +7589,14 @@ export class InteractiveMode implements InteractiveModeContext {
 		this.#applyExtensionLinks();
 		this.#applyTranscriptPresenters();
 		await this.#uiHelpers.renderInitialMessages(options);
+		this.#reconcileWithTranscript();
+	}
+
+	/** Bring transcript-anchored state in line with a transcript just replayed or cut in place. */
+	#reconcileWithTranscript(): void {
 		void this.#btwController.placeNotes();
 		this.syncRetryHintRow();
-		// A switch or tree move that replays the transcript strands a `/compact` queued for the old position.
+		// A switch or tree move that changes the transcript strands a `/compact` queued for the old position.
 		this.#inputController.releaseStaleYieldCompaction();
 	}
 	/** Reconcile the idle "F5 to Retry" row with the transcript tail (turn end and every replay). */
@@ -7597,7 +7605,19 @@ export class InteractiveMode implements InteractiveModeContext {
 	}
 
 	truncateTranscriptFromMessage(message: AgentMessage): boolean {
-		return this.#uiHelpers.truncateTranscriptFromMessage(message);
+		if (!this.#uiHelpers.truncateTranscriptFromMessage(message)) return false;
+		this.#reconcileWithTranscript();
+		return true;
+	}
+
+	transcriptMessages(): readonly AgentMessage[] {
+		return this.#uiHelpers.transcriptMessages();
+	}
+
+	keepTranscriptPrefix(shown: readonly AgentMessage[]): boolean {
+		if (!this.#uiHelpers.keepTranscriptPrefix(shown)) return false;
+		this.#reconcileWithTranscript();
+		return true;
 	}
 
 	findLastAssistantMessage(): AssistantMessage | undefined {
