@@ -3117,6 +3117,7 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 			getActiveModelString,
 			getActiveModel: () => agent?.state.model ?? model,
 			getServiceTierByFamily: () => session?.serviceTierByFamily,
+			getInheritedThinkingLevel: () => session?.autoResolvedThinkingLevel() ?? session?.configuredThinkingLevel(),
 			getImageAttachments: () => session?.getImageAttachments() ?? [],
 			resolveVideoAttachment: videoId => session?.resolveVideoAttachment(videoId),
 			getVideoInlineMediaBytes: () => session?.getVideoInlineMediaBytes() ?? 0,
