@@ -5,6 +5,12 @@
 ### Fixed
 
 - The overview and per-model cache hit rates count cache writes in the total prompt size.
+## [19.7.1] - 2026-12-17
+
+### Added
+
+- Generate a year-in-review report for a calendar year, with stats on time spent, activity streaks, prompting patterns, voice usage, models, agents, and projects. Prompt counts include only prompts typed by people.
+
 ## [19.5.1] - 2026-12-11
 
 ### Fixed
