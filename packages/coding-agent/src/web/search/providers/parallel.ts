@@ -15,6 +15,7 @@ import { formatQuery, parseSearchQuery, scopeConstraints, type StructuredQuery }
 import { clampNumResults, recencyAfterDate } from "../utils";
 import type { SearchParams } from "./base";
 import { SearchProvider } from "./base";
+import { orynSearchBaseUrl, orynSearchEndpoint } from "./oryn-search-base-url";
 import { classifyProviderHttpError, siteHosts, toSearchSources, withHardTimeout } from "./utils";
 
 const DEFAULT_NUM_RESULTS = 10;
@@ -151,6 +152,7 @@ async function searchWithAuthStorage(
 		timeoutMs?: number;
 		fetch?: FetchImpl;
 		mcpQuery: string;
+		baseUrl?: string;
 	},
 	authStorage: AuthStorage,
 	sessionId?: string,
@@ -176,7 +178,7 @@ async function searchWithAuthStorage(
 	return withAuth(
 		keyOrResolver,
 		async key => {
-			const response = await (params.fetch ?? fetch)(PARALLEL_SEARCH_URL, {
+			const response = await (params.fetch ?? fetch)(orynSearchEndpoint(PARALLEL_SEARCH_URL, params.baseUrl), {
 				method: "POST",
 				headers: {
 					Accept: "application/json",
@@ -213,6 +215,8 @@ export async function searchParallel(
 		timeoutMs?: number;
 		fetch?: FetchImpl;
 		parsedQuery?: StructuredQuery;
+		/** Oryn: provider `baseUrl` from models.yml; the REST endpoint path is appended to it. */
+		baseUrl?: string;
 	},
 	authStorage: AuthStorage,
 	sessionId?: string,
@@ -235,6 +239,7 @@ export async function searchParallel(
 				timeoutMs: params.timeoutMs,
 				fetch: params.fetch,
 				mcpQuery,
+				baseUrl: params.baseUrl,
 			},
 			authStorage,
 			sessionId,
@@ -288,6 +293,7 @@ export class ParallelProvider extends SearchProvider {
 				timeoutMs: params.timeoutMs,
 				fetch: params.fetch,
 				parsedQuery: params.parsedQuery,
+				baseUrl: orynSearchBaseUrl(params.modelRegistry, "parallel"),
 			},
 			params.authStorage,
 			params.sessionId,
