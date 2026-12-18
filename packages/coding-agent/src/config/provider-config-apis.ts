@@ -13,5 +13,6 @@ export const PROVIDER_CONFIG_APIS = [
 	"workers-ai-systemone",
 	"liquid-systemone",
 	"nace-systemone",
+	"stencil-systemone",
 	"typesafe",
 ] as const;
