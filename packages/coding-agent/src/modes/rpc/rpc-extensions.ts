@@ -7,8 +7,9 @@ import { resolveUsedFraction, type UsageReport } from "@oh-my-pi/pi-ai";
 import { dedupeUsageReports } from "@oh-my-pi/pi-ai/auth/usage-report";
 import { listProvidersWithEnvKey } from "@oh-my-pi/pi-ai/env-api-key";
 import { getOAuthProviders, isLoginListed } from "@oh-my-pi/pi-ai/oauth";
-import { authPolicyFor, providerLogo } from "@oh-my-pi/pi-catalog/compat/auth";
+import { authPolicyFor, providerDisplayName, providerLogo } from "@oh-my-pi/pi-catalog/compat/auth";
 import { SETTING_TABS, type SettingTab, TAB_GROUPS } from "../../config/settings-defs";
+import { liveDeviceSettingOptions } from "../../live/devices";
 import { collapseSharedUsageReports } from "../../session/usage-display";
 
 const TAB_LABELS: Record<SettingTab, string> = {
@@ -135,6 +136,22 @@ export async function buildRpcUsageResult(session: AgentSession, force = false):
 /** Project the registry into a GUI-consumable settings schema. */
 export function buildRpcSettingsSchema(settings: Settings): RpcSettingsSchemaResult {
 	const entries: RpcSettingEntry[] = [];
+	let runtimeOptions: Map<string, RpcSettingEntry["options"]> | undefined;
+	const getRuntimeOptions = (id: string): RpcSettingEntry["options"] => {
+		if (!runtimeOptions) {
+			runtimeOptions = new Map(
+				liveDeviceSettingOptions().map(([settingId, opts]) => [
+					settingId,
+					opts.map(option => ({
+						value: option.value,
+						label: option.label,
+						description: option.description,
+					})),
+				]),
+			);
+		}
+		return runtimeOptions.get(id);
+	};
 
 	for (const setting of orderedSettings()) {
 		const ui = setting.ui;
@@ -146,6 +163,8 @@ export function buildRpcSettingsSchema(settings: Settings): RpcSettingsSchemaRes
 				label: option.label,
 				description: option.description,
 			}));
+		} else if (ui?.options === "runtime") {
+			options = getRuntimeOptions(setting.id);
 		}
 
 		entries.push({
@@ -233,7 +252,7 @@ export function buildRpcProvidersResult(session: AgentSession): { providers: Rpc
 			authPolicyFor(id)?.maxInFlight ?? (credentialId !== id ? authPolicyFor(credentialId)?.maxInFlight : undefined);
 		providers.push({
 			id,
-			name: loginNameById.get(id) ?? id,
+			name: loginNameById.get(id) ?? providerDisplayName(id),
 			authenticated,
 			authKind,
 			account: identity?.email ?? identity?.accountId,

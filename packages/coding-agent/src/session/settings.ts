@@ -29,6 +29,7 @@ import {
 import { DEFAULT_WEB_SEARCH_TIMEOUT_SECONDS, MAX_WEB_SEARCH_TIMEOUT_SECONDS } from "../web/search/types";
 import { compileModelPatterns } from "../utils/model-patterns";
 import { DEFAULT_USAGE_RESERVE_PCT } from "@oh-my-pi/pi-ai/auth-storage";
+import { configureAgyConversationSweep } from "@oh-my-pi/pi-ai/providers/antigravity-cli/conversation-store";
 import { configureProviderStoreResponses } from "@oh-my-pi/pi-ai/providers/openai-responses-state";
 import { configureCodexAccessPrograms } from "@oh-my-pi/pi-ai/providers/openai-codex/access-programs";
 import { configureProviderMaxInFlightRequests } from "@oh-my-pi/pi-ai/stream";
@@ -1326,6 +1327,20 @@ export const cfgProvidersOpenaiResponsesWebsockets = register({
 	},
 });
 
+/** Whether omp pass (`stencil` provider) session turns go through the WebSocket delta tunnel; a refused upgrade falls back to HTTP. */
+export const cfgProvidersStencilDeltaTunnel = register({
+	id: "providers.stencilDeltaTunnel",
+	type: "boolean",
+	default: true,
+	ui: {
+		tab: "providers",
+		group: "Protocol",
+		label: "Stencil Delta Tunnel",
+		description:
+			"Send omp pass requests over one WebSocket per session, uploading only what changed since the previous request; falls back to HTTP when the server refuses it",
+	},
+});
+
 export const cfgProvidersOpenaiLiveSteering = register({
 	id: "providers.openaiLiveSteering",
 	type: "boolean",
@@ -1368,6 +1383,14 @@ export const cfgProvidersMuseCodeStoreResponses = register({
 // Process-wide too, so side requests that call `completeSimple`/`streamSimple`
 // directly (titles, commit messages, memories) follow the setting.
 effect(cfgProvidersMuseCodeStoreResponses, enabled => configureProviderStoreResponses({ "muse-code": enabled }));
+
+/** Config-file only: daily deletion of agy conversations untouched for 14 days. */
+export const cfgProvidersAntigravityCliConversationSweep = register({
+	id: "providers.antigravity-cli.conversationSweep",
+	type: "boolean",
+	default: true,
+});
+effect(cfgProvidersAntigravityCliConversationSweep, enabled => configureAgyConversationSweep(enabled));
 
 export const cfgProvidersOpenaiCodexDaybreak = register({
 	id: "providers.openai-codex.daybreak",

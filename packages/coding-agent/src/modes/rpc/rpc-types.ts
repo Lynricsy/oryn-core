@@ -518,6 +518,7 @@ export type RpcCommand =
 			mode: "elide" | "images" | "thinking";
 	  }
 	| { id?: string; type: "reload_plugins" }
+	| { id?: string; type: "reload"; keep?: boolean; tree?: boolean }
 	| { id?: string; type: "set_force_tool"; tool?: string; clear?: boolean }
 	| { id?: string; type: "get_force_tool" }
 
@@ -787,6 +788,7 @@ export type RpcCommand =
 	| { id?: string; type: "btw"; question: string; recordId?: string; inject?: boolean; images?: ImageContent[] }
 	| { id?: string; type: "btw_cancel"; recordId?: string }
 	| { id?: string; type: "btw_inject"; recordId: string }
+	| { id?: string; type: "btw_steer"; recordId: string }
 	| { id?: string; type: "get_btw_history" }
 	// Composer predictions; alternatives arrive as `composer_prediction` frames
 	| { id?: string; type: "composer_prediction_request" }
@@ -2550,6 +2552,13 @@ export interface RpcReloadPluginsResult {
 	commands: number;
 }
 
+/** Result of reload (/reload [tree] [keep]): post-reload counts and head-fold status. */
+export interface RpcReloadResult extends RpcReloadPluginsResult {
+	changed: boolean;
+	headChangeHeld: boolean;
+	subagents?: { reloaded: number; changed: number; failed: string[] };
+}
+
 /** Result of set_force_tool / get_force_tool: the pending forced tool, or null. */
 export interface RpcForceToolState {
 	tool: string | null;
@@ -3792,6 +3801,13 @@ export type RpcResponse =
 	| {
 			id?: string;
 			type: "response";
+			command: "reload";
+			success: true;
+			data: RpcReloadResult;
+	  }
+	| {
+			id?: string;
+			type: "response";
 			command: "set_force_tool";
 			success: true;
 			data: RpcForceToolState;
@@ -4197,6 +4213,7 @@ export type RpcResponse =
 	| { id?: string; type: "response"; command: "btw"; success: true; data: { record: RpcBtwHistoryRecord } }
 	| { id?: string; type: "response"; command: "btw_cancel"; success: true; data: { cancelled: boolean } }
 	| { id?: string; type: "response"; command: "btw_inject"; success: true; data: { sent: boolean; reason?: string } }
+	| { id?: string; type: "response"; command: "btw_steer"; success: true; data: { sent: boolean; reason?: string } }
 	| {
 			id?: string;
 			type: "response";
@@ -4365,6 +4382,7 @@ export type RpcSessionEventFrame = RpcAgentSessionEventFrame | RpcSubagentFrame;
 /** Positional presentation metadata for an RPC select option. */
 export interface RpcExtensionUISelectOptionDetail {
 	description?: string;
+	icon?: string;
 }
 
 /** One question of an RPC `ask` dialog. Options never include "Other"; hosts always offer free text. */
@@ -4425,6 +4443,10 @@ export type RpcExtensionUIRequest =
 			markableCount?: number;
 			/** The select asks for a permission (such as a tool approval), not an answer. Omitted otherwise. */
 			approval?: boolean;
+			/** On a tool approval: the id of the tool call it gates. */
+			toolCallId?: string;
+			/** On a tool approval of a call dispatched from an eval cell or `bash` tool command: the id of that enclosing call. */
+			parentToolCallId?: string;
 			timeout?: number;
 	  }
 	| {
