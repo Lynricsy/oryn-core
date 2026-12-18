@@ -827,7 +827,7 @@ function normalizeOptionalNullsForSchema(
 	let nextValue = value as Record<string, unknown>;
 
 	for (const [key, propertySchema] of Object.entries(properties)) {
-		if (!(key in nextValue)) {
+		if (!Object.hasOwn(nextValue, key)) {
 			// Google's request schemas can't offer an empty enum value, so there a
 			// model says "no value" by leaving the field out. Fill in the value
 			// the tool's own schema lists for that, rather than rejecting the call.

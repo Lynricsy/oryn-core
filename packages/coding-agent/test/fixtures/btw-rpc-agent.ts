@@ -69,6 +69,7 @@ session.runEphemeralTurn = async args => {
 			stopReason: "stop" as const,
 			timestamp: Date.now(),
 		},
+		messages: [],
 	});
 	if (args.promptText.includes("steer the main agent")) {
 		const instructed = args.promptText.includes("<inject>");
