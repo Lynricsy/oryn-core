@@ -17,6 +17,7 @@ import { formatQuery, parseSearchQuery, type StructuredQuery } from "../query";
 import { dateToAgeSeconds } from "../utils";
 import type { SearchParams } from "./base";
 import { SearchProvider } from "./base";
+import { orynSearchBaseUrl, orynSearchEndpoint } from "./oryn-search-base-url";
 import { classifyProviderHttpError, withHardTimeout } from "./utils";
 
 import { cfgExaEnabled, cfgExaSearchDelayMs, cfgExaSearchMode } from "../../settings";
@@ -126,6 +127,8 @@ export interface ExaSearchParams {
 	 */
 	authStorage?: AuthStorage;
 	sessionId?: string;
+	/** Oryn: provider `baseUrl` from models.yml; the REST endpoint path is appended to it. */
+	baseUrl?: string;
 }
 
 interface ExaSearchResult {
@@ -267,7 +270,7 @@ async function callExaSearch(apiKey: string, params: ExaSearchParams): Promise<E
 
 	const fetchImpl = params.fetch ?? fetch;
 	await waitForExaSearchSlot(params.signal);
-	const response = await fetchImpl(EXA_API_URL, {
+	const response = await fetchImpl(orynSearchEndpoint(EXA_API_URL, params.baseUrl), {
 		method: "POST",
 		headers: {
 			"Content-Type": "application/json",
@@ -471,6 +474,7 @@ export class ExaProvider extends SearchProvider {
 			authStorage: params.authStorage,
 			sessionId: params.sessionId,
 			fetch: params.fetch,
+			baseUrl: orynSearchBaseUrl(params.modelRegistry, "exa"),
 		});
 	}
 }
