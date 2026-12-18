@@ -66,7 +66,8 @@ function harness(options: { enabled?: boolean; retrying?: boolean } = {}) {
 		runEphemeralTurn(_turn: EphemeralTurnOptions): Promise<EphemeralTurnResult> {
 			const { promise, resolve } = Promise.withResolvers<EphemeralTurnResult>();
 			replies.push(async replyText => {
-				resolve({ replyText, assistantMessage: assistantMessage("stop") });
+				const message = assistantMessage("stop");
+				resolve({ replyText, assistantMessage: message, messages: [message] });
 				// 控制器在自己的 await 之后才给出预测。
 				await promise;
 				await Promise.resolve();

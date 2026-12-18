@@ -47,7 +47,7 @@ function harness(enabled = true) {
 			stopReason: "stop",
 			content: [{ type: "text", text: replyText }],
 		} as unknown as EphemeralTurnResult["assistantMessage"];
-		turns[index]!.resolve({ replyText, assistantMessage });
+		turns[index]!.resolve({ replyText, assistantMessage, messages: [assistantMessage] });
 		await Bun.sleep(0);
 	};
 	return { prediction, frames, turns, messages, reply };
