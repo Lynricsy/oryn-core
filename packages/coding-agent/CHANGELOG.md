@@ -2,10 +2,25 @@
 
 ## [Unreleased]
 
+### Breaking Changes
+
+- `/reload-plugins` is replaced by `/reload keep`, which reloads the same sources without breaking the prompt cache.
+
 ### Added
 
 - Desktop RPC hosts can review inherited configuration, complete unified mentions, and discover a workspace’s launch presets.
 - RPC hosts can inspect background-job output streams, change a child agent's model or effort, render extension panels, and relay model controls to a writable collaboration host.
+- Share your favourite omp Wrapped cards as an animated GIF: press `s` to star a card, then `g` to save the starred cards (or the card shown) to `omp-wrapped-<year>.gif` in your Downloads folder. The GIF leaves out your prompts, session titles, project names and the names of MCP and other non-omp tools; projects appear as Project A, Project B and so on ([#23257](https://github.com/can1357/oh-my-pi/pull/23257) by [@wolfiesch](https://github.com/wolfiesch))
+- RPC hosts support `steeringTarget: aside` mid-run side conversations (`btw_aside` command and `btw_aside` / `btw_aside_delta` / `btw_aside_restore` frames), `steeringTarget` in `get_state`, and provider `metadata.subscriptionPlan` in `get_usage`.
+
+### Changed
+
+- `/refresh` is now `/reload`; `/refresh` still works as an alias.
+- Spotlight `:raw` reads now come back exactly as read. A multi-line `:raw` read over ~12k characters shows its first lines verbatim and names the range to read next, instead of being cut by relevance.
+- Added `tools.textToolCalls` (default on). Turn it off to stop text the model writes from becoming a tool call: DeepSeek, Kimi K2 and Qwen-on-Ollama calls written as text, in-band tool calling for models without tool support (`tools.format`), and inline edit recovery. Such a call is then shown as a failed tool call and nothing runs. This recovery is not sound: a call the model repeats from a file, a web page or an image cannot always be told from one it meant.
+- Set `steeringTarget` to `aside` to have messages you send while the agent works answered right away in the agent's voice instead of interrupting it; requests it must act on are passed to it as a steer, and anything still unanswered when it finishes goes to it as you wrote it.
+- `/btw` can look things up with read-only tools (`read`, `grep`, `glob`) when the conversation cannot answer, without touching the main agent's files or state.
+- A steering prompt sent from a `/btw` answer (`app.btw.inject`, or steering with the side conversation) shows in the transcript as `btw → main` instead of as your own message.
 
 ### Fixed
 
@@ -23,31 +38,7 @@
 - Idle compaction (`compaction.idleEnabled`) runs in desktop sessions.
 - Desktop clients follow a `/tan` run's progress as it works.
 - Dialogs that give their keys to a list or field inside them no longer stop responding when that part is redrawn, e.g. `/mcp add <name>` after picking a transport, or the Agent Hub transcript viewer after its agent goes away ([#22844](https://github.com/can1357/oh-my-pi/pull/22844) by [@JustasMasiulis](https://github.com/JustasMasiulis))
-### Breaking Changes
-
-- `/reload-plugins` is replaced by `/reload keep`, which reloads the same sources without breaking the prompt cache.
-
-### Changed
-
-- `/refresh` is now `/reload`; `/refresh` still works as an alias.
-
-### Added
-
-- Share your favourite omp Wrapped cards as an animated GIF: press `s` to star a card, then `g` to save the starred cards (or the card shown) to `omp-wrapped-<year>.gif` in your Downloads folder. The GIF leaves out your prompts, session titles, project names and the names of MCP and other non-omp tools; projects appear as Project A, Project B and so on ([#23257](https://github.com/can1357/oh-my-pi/pull/23257) by [@wolfiesch](https://github.com/wolfiesch))
-### Changed
-
-- Spotlight `:raw` reads now come back exactly as read. A multi-line `:raw` read over ~12k characters shows its first lines verbatim and names the range to read next, instead of being cut by relevance.
-- Added `tools.textToolCalls` (default on). Turn it off to stop text the model writes from becoming a tool call: DeepSeek, Kimi K2 and Qwen-on-Ollama calls written as text, in-band tool calling for models without tool support (`tools.format`), and inline edit recovery. Such a call is then shown as a failed tool call and nothing runs. This recovery is not sound: a call the model repeats from a file, a web page or an image cannot always be told from one it meant.
-- Set `steeringTarget` to `aside` to have messages you send while the agent works answered right away in the agent's voice instead of interrupting it; requests it must act on are passed to it as a steer, and anything still unanswered when it finishes goes to it as you wrote it.
-- `/btw` can look things up with read-only tools (`read`, `grep`, `glob`) when the conversation cannot answer, without touching the main agent's files or state.
-
-### Fixed
-
 - An edit payload the model only quotes from a file, web page, or message is no longer applied as an edit. Inline edit recovery (`edit.recoverInlineEdits`) now runs only for models that write tool calls as text, and follows `tools.textToolCalls` (reported by [@radkawar](https://github.com/radkawar)).
-
-### Changed
-
-- A steering prompt sent from a `/btw` answer (`app.btw.inject`, or steering with the side conversation) shows in the transcript as `btw → main` instead of as your own message.
 
 ## [19.8.1] - 2026-12-18
 

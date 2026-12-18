@@ -14,7 +14,7 @@
 import * as fs from "node:fs";
 import * as path from "node:path";
 import { type AgentMessage, type AgentTool, agentPauseGate, ThinkingLevel } from "@oh-my-pi/pi-agent-core";
-import { type Api, type ImageContent, type Model, PASTE_CODE_LOGIN_PROVIDERS } from "@oh-my-pi/pi-ai";
+import { type Api, type AudioContent, type ImageContent, type Model, PASTE_CODE_LOGIN_PROVIDERS } from "@oh-my-pi/pi-ai";
 import { LoginCancelledError, OAuthError } from "@oh-my-pi/pi-ai/error";
 import { getOAuthProviders, isLoginListed } from "@oh-my-pi/pi-ai/oauth";
 import { toolWireSchema } from "@oh-my-pi/pi-ai/utils/schema";
@@ -128,7 +128,7 @@ import {
 	writeStderrLineFlushed,
 } from "../persistence-failure";
 import { initializeExtensions } from "../runtime-init";
-import { cfgContinueShortcuts, cfgSpellingAutocomplete } from "../settings";
+import { cfgContinueShortcuts, cfgSpellingAutocomplete, cfgSteeringTarget } from "../settings";
 import { isRpcHostToolResult, isRpcHostToolUpdate, RpcHostToolBridge } from "./host-tools";
 import { isRpcHostUriResult, RpcHostUriBridge } from "./host-uris";
 import { applyRpcHookEnabled, applyRpcMcpAction, applyRpcPluginEnabled, applyRpcSkillEnabled } from "./rpc-actions";
@@ -466,8 +466,79 @@ export function reportDroppedPrompt(
 		method: "set_editor_text",
 		text: prompt.text,
 		images: prompt.images,
+		...(prompt.audios?.length ? { audios: prompt.audios } : {}),
 		prepend: true,
 	} satisfies RpcExtensionUIRequest);
+}
+
+const MAX_RPC_AUDIO_COUNT = 8;
+const MAX_RPC_AUDIO_BASE64_BYTES = 48 * 1024 * 1024;
+
+/**
+ * Validate and sanitize RPC `audios` attachments before passing them into the session.
+ * Strips untrusted `sourcePath` so clients cannot forge local-file system notices.
+ */
+export function sanitizeRpcAudios(raw: unknown): AudioContent[] | undefined {
+	if (raw === undefined) return undefined;
+	if (!Array.isArray(raw)) throw new Error("audios must be an array");
+	if (raw.length === 0) return undefined;
+	if (raw.length > MAX_RPC_AUDIO_COUNT) {
+		throw new Error(`Too many audio attachments (max ${MAX_RPC_AUDIO_COUNT})`);
+	}
+	const cleaned: AudioContent[] = [];
+	let totalBase64Bytes = 0;
+	for (const item of raw) {
+		if (!isRecord(item)) {
+			throw new Error("Invalid audio attachment");
+		}
+		if (
+			item.type !== "audio" ||
+			typeof item.data !== "string" ||
+			item.data.length === 0 ||
+			typeof item.mimeType !== "string" ||
+			item.mimeType.trim().length === 0
+		) {
+			throw new Error("Each audio attachment must include non-empty type='audio', data, and mimeType");
+		}
+		totalBase64Bytes += item.data.length;
+		if (totalBase64Bytes > MAX_RPC_AUDIO_BASE64_BYTES) {
+			throw new Error("Total audio attachments exceed the RPC transport limit");
+		}
+		const audio: AudioContent = {
+			type: "audio",
+			data: item.data,
+			mimeType: item.mimeType.trim(),
+		};
+		if (item.format !== undefined) {
+			if (!isRecord(item.format) || typeof item.format.type !== "string" || item.format.type.trim().length === 0) {
+				throw new Error("Audio attachment format must include a non-empty type");
+			}
+			const format: NonNullable<AudioContent["format"]> = { type: item.format.type.trim() };
+			if (item.format.sampleRate !== undefined) {
+				if (
+					typeof item.format.sampleRate !== "number" ||
+					!Number.isFinite(item.format.sampleRate) ||
+					item.format.sampleRate <= 0
+				) {
+					throw new Error("Audio attachment format.sampleRate must be a positive number");
+				}
+				format.sampleRate = item.format.sampleRate;
+			}
+			audio.format = format;
+		}
+		if (item.durationSeconds !== undefined) {
+			if (
+				typeof item.durationSeconds !== "number" ||
+				!Number.isFinite(item.durationSeconds) ||
+				item.durationSeconds < 0
+			) {
+				throw new Error("Audio attachment durationSeconds must be a non-negative number");
+			}
+			audio.durationSeconds = item.durationSeconds;
+		}
+		cleaned.push(audio);
+	}
+	return cleaned;
 }
 
 /** A session-changing command, with `switch_session` resolved to the file it opens. */
@@ -672,7 +743,7 @@ export function dispatchRpcControlFrame(parsed: unknown, deps: RpcInputFrameDeps
  * A Set, not a Record: `type` is untrusted input and must not hit prototype keys.
  */
 /** omp subcommands `terminal_run_cli` launches; a Set so untrusted input never reaches prototype keys. */
-const TERMINAL_CLI_SUBCOMMANDS: ReadonlySet<string> = new Set<RpcTerminalCliSubcommand>(["git", "cleanse"]);
+const TERMINAL_CLI_SUBCOMMANDS: ReadonlySet<string> = new Set<RpcTerminalCliSubcommand>(["git", "cleanse", "wrapped"]);
 
 const BACKGROUND_COMMANDS: ReadonlySet<string> = new Set<RpcCommand["type"]>([
 	"get_mention_candidates",
@@ -834,6 +905,7 @@ export function dispatchRpcInputFrame(parsed: unknown, deps: RpcInputFrameDeps):
 		command.type === "follow_up" ||
 		command.type === "steer_subagent" ||
 		command.type === "handoff" ||
+		command.type === "btw_aside" ||
 		command.type === "btw_inject" ||
 		command.type === "btw_steer"
 	) {
@@ -1080,16 +1152,27 @@ export function fitRemoveQueuedMessageResponse(
 		success: true,
 		data,
 	});
-	if (!removed?.images) return response({ removed: removed !== undefined });
-	const full = response({ removed: true, images: removed.images });
-	return encodedBytes(full) <= maxBytes ? full : response({ removed: true, imagesDropped: true });
+	const hasImages = Boolean(removed?.images?.length);
+	const hasAudios = Boolean(removed?.audios?.length);
+	if (!hasImages && !hasAudios) return response({ removed: removed !== undefined });
+	const full = response({
+		removed: true,
+		...(hasImages ? { images: removed!.images } : {}),
+		...(hasAudios ? { audios: removed!.audios } : {}),
+	});
+	if (encodedBytes(full) <= maxBytes) return full;
+	return response({
+		removed: true,
+		...(hasImages ? { imagesDropped: true } : {}),
+		...(hasAudios ? { audiosDropped: true } : {}),
+	});
 }
 
 /**
  * Build the `abort_and_restore_queue` response within `maxBytes`. The queue is already withdrawn,
- * so an oversized response must not become a transport-limit error that loses it: images go first
- * (`imagesDropped`, keeping every text), then the newest entries (`truncated`, keeping an
- * oldest-first prefix of steering then follow-ups).
+ * so an oversized response must not become a transport-limit error that loses it: media attachments
+ * go first (`imagesDropped` / `audiosDropped`, keeping every text), then the newest entries
+ * (`truncated`, keeping an oldest-first prefix of steering then follow-ups).
  */
 export function fitAbortAndRestoreQueueResponse(
 	id: string | undefined,
@@ -1106,14 +1189,18 @@ export function fitAbortAndRestoreQueueResponse(
 	const full = response(restored);
 	if (encodedBytes(full) <= maxBytes) return full;
 	const imagesDropped = [...restored.steering, ...restored.followUp].some(entry => entry.images?.length);
-	const flags = imagesDropped ? { imagesDropped: true as const } : {};
+	const audiosDropped = [...restored.steering, ...restored.followUp].some(entry => entry.audios?.length);
+	const flags = {
+		...(imagesDropped ? { imagesDropped: true as const } : {}),
+		...(audiosDropped ? { audiosDropped: true as const } : {}),
+	};
 	const textOnly = {
 		steering: restored.steering.map(({ text }) => ({ text })),
 		followUp: restored.followUp.map(({ text }) => ({ text })),
 	};
-	if (imagesDropped) {
-		const withoutImages = response({ ...textOnly, ...flags });
-		if (encodedBytes(withoutImages) <= maxBytes) return withoutImages;
+	if (imagesDropped || audiosDropped) {
+		const withoutMedia = response({ ...textOnly, ...flags });
+		if (encodedBytes(withoutMedia) <= maxBytes) return withoutMedia;
 	}
 	const fitted: RpcAbortAndRestoreQueueResult = {
 		steering: [],
@@ -2906,7 +2993,9 @@ export async function runRpcMode(session: AgentSession, options: RpcModeOptions 
 	// correct waiting promise regardless of which code path created the request.
 	const rpcUiContext = new RpcExtensionUIContext(pendingExtensionRequests, output);
 	setToolUIContext?.(rpcUiContext, true);
-	session.setPromptDropped(prompt => reportDroppedPrompt(output, prompt));
+	session.setPromptDropped(prompt => {
+		if (!btw.reclaimDroppedPrompt(prompt)) reportDroppedPrompt(output, prompt);
+	});
 	const collabController = new RpcCollabController({
 		session,
 		eventBus: subagentEventBus,
@@ -3071,7 +3160,10 @@ export async function runRpcMode(session: AgentSession, options: RpcModeOptions 
 			settleWatcher.observe(event);
 		});
 
-		// Fork-specific event observers (plan/goal/loop controllers).
+		// Fork-specific event observers (plan/goal/loop/aside controllers).
+		session.subscribeRunState(state => {
+			if (state === "running") btw.beginWorkingRun();
+		});
 		session.subscribe(event => {
 			void planApprovalController.handleSessionEvent(event).catch(err => {
 				output(error(undefined, "plan_approval", err instanceof Error ? err.message : String(err)));
@@ -3079,7 +3171,13 @@ export async function runRpcMode(session: AgentSession, options: RpcModeOptions 
 			void goalModeController.handleSessionEvent(event).catch(err => {
 				output(error(undefined, "goal", err instanceof Error ? err.message : String(err)));
 			});
-			if (event.type === "agent_end") loopModeController.onAgentEnd();
+			if (event.type === "agent_end") {
+				if (!session.isRunActive) {
+					const last = event.messages.findLast(message => message.role === "assistant");
+					btw.endWorkingSpan(last?.stopReason === "aborted" || last?.stopReason === "error" ? "stopped" : "finished");
+				}
+				loopModeController.onAgentEnd();
+			}
 		});
 		// A desktop client keeps the session open between turns, so `compaction.idle*` applies as it does in the TUI.
 		if (setToolUIContext) {
@@ -3269,6 +3367,7 @@ export async function runRpcMode(session: AgentSession, options: RpcModeOptions 
 	const dispatchOrderedUserInput = (
 		command: OrderedUserInput,
 		ticket: RpcPromptTicket | undefined,
+		validatedAudios?: AudioContent[],
 	): Promise<OrderedInputOutcome> =>
 		inputGate.enqueue(async () => {
 			const sessionId = session.sessionId;
@@ -3277,8 +3376,9 @@ export async function runRpcMode(session: AgentSession, options: RpcModeOptions 
 			if (!(await isCurrent())) return "cancelled";
 			let text = command.message;
 			let images = command.images;
+			const audios = validatedAudios ?? sanitizeRpcAudios(command.audios);
 			// The client's user is attending: peers this instance is talking to get a fresh wake budget.
-			if (text.trim() || images?.length) agentMesh()?.noteUserInput();
+			if (text.trim() || images?.length || audios?.length) agentMesh()?.noteUserInput();
 			const runner = session.extensionRunner;
 			if (runner?.hasHandlers("input")) {
 				const result = await runner.emitInput(text, images, "rpc");
@@ -3288,13 +3388,13 @@ export async function runRpcMode(session: AgentSession, options: RpcModeOptions 
 				if (result.images !== undefined) images = result.images;
 			}
 			if (!(await isCurrent())) return "cancelled";
-			if (!text.trim() && !images?.length) return "local";
+			if (!text.trim() && !images?.length && !audios?.length) return "local";
 			if (command.type === "steer") {
-				await session.steer(text, images);
+				await session.steer(text, images, audios ? { audios } : undefined);
 				return "admitted";
 			}
 			if (command.type === "follow_up") {
-				await session.followUp(text, images);
+				await session.followUp(text, images, audios ? { audios } : undefined);
 				return "admitted";
 			}
 			if (command.type === "prompt") {
@@ -3388,6 +3488,7 @@ export async function runRpcMode(session: AgentSession, options: RpcModeOptions 
 				startPrompt: onPromptAdmitted =>
 					session.prompt(text, {
 						images,
+						...(audios ? { audios } : {}),
 						...(command.type === "prompt" ? { streamingBehavior: command.streamingBehavior } : {}),
 						onPromptAdmitted,
 						onPromptQueued: queued => promptResults.queued(ticket, queued),
@@ -3433,9 +3534,18 @@ export async function runRpcMode(session: AgentSession, options: RpcModeOptions 
 			// =================================================================
 
 			case "prompt": {
+				let audios: AudioContent[] | undefined;
+				try {
+					audios = sanitizeRpcAudios(command.audios);
+				} catch (audioError) {
+					return error(id, "prompt", toError(audioError).message);
+				}
 				// Guest prompts are relayed to the collaboration host and do not create a
 				// local prompt ticket.
 				if (collabController.isGuest && !command.message.trimStart().startsWith("/")) {
+					if (audios?.length) {
+						return error(id, "prompt", "Audio attachments are not supported in collaboration guest sessions");
+					}
 					collabController.sendPrompt(command.message, command.images);
 					return success(id, "prompt");
 				}
@@ -3445,7 +3555,7 @@ export async function runRpcMode(session: AgentSession, options: RpcModeOptions 
 				try {
 					// Ack after admission, including hooks and skill image preparation, so a
 					// queue edit sent after this response finds the message.
-					const outcome = await dispatchOrderedUserInput(command, ticket);
+					const outcome = await dispatchOrderedUserInput(command, ticket, audios);
 					if (outcome === "local") {
 						promptResults.discard(ticket);
 						return success(id, "prompt", { agentInvoked: false });
@@ -3461,8 +3571,19 @@ export async function runRpcMode(session: AgentSession, options: RpcModeOptions 
 
 			case "steer":
 			case "follow_up": {
-				if (collabController.sendPrompt(command.message, command.images)) return success(id, command.type);
-				await dispatchOrderedUserInput(command, undefined);
+				let audios: AudioContent[] | undefined;
+				try {
+					audios = sanitizeRpcAudios(command.audios);
+				} catch (audioError) {
+					return error(id, command.type, toError(audioError).message);
+				}
+				if (collabController.isGuest) {
+					if (audios?.length) {
+						return error(id, command.type, "Audio attachments are not supported in collaboration guest sessions");
+					}
+					if (collabController.sendPrompt(command.message, command.images)) return success(id, command.type);
+				}
+				await dispatchOrderedUserInput(command, undefined, audios);
 				return success(id, command.type);
 			}
 
@@ -3548,6 +3669,15 @@ export async function runRpcMode(session: AgentSession, options: RpcModeOptions 
 			}
 
 			case "abort_and_prompt": {
+				let audios: AudioContent[] | undefined;
+				try {
+					audios = sanitizeRpcAudios(command.audios);
+				} catch (audioError) {
+					return error(id, "abort_and_prompt", toError(audioError).message);
+				}
+				if (collabController.isGuest && audios?.length) {
+					return error(id, "abort_and_prompt", "Audio attachments are not supported in collaboration guest sessions");
+				}
 				loopModeController.pause();
 				if (collabController.sendAbort()) {
 					collabController.sendPrompt(command.message, command.images);
@@ -3559,7 +3689,7 @@ export async function runRpcMode(session: AgentSession, options: RpcModeOptions 
 				// After the abort so the aborted run's terminal agent_end cannot settle this prompt.
 				loopModeController.onHostPrompt(command.message);
 				const ticket = promptResults.begin(id);
-				void dispatchOrderedUserInput(command, ticket).then(
+				void dispatchOrderedUserInput(command, ticket, audios).then(
 					outcome => {
 						if (outcome === "cancelled") promptResults.dropped(ticket);
 						else if (outcome === "local") promptResults.completeLocal(ticket);
@@ -3586,6 +3716,7 @@ export async function runRpcMode(session: AgentSession, options: RpcModeOptions 
 					if (!result) {
 						return error(id, "clear_context", new SessionBusyError("clear the context").message, "session_busy");
 					}
+					await btw.close();
 					inputGate.commitSessionChange(command);
 					// Clearing can close a paused run without an agent_end for its prompts or settle subscribers.
 					promptResults.abortOpen();
@@ -3825,6 +3956,7 @@ export async function runRpcMode(session: AgentSession, options: RpcModeOptions 
 					steeringMode: session.steeringMode,
 					followUpMode: session.followUpMode,
 					interruptMode: session.interruptMode,
+					steeringTarget: cfgSteeringTarget.get(session.settings),
 					continueShortcuts: [...cfgContinueShortcuts.get(session.settings)],
 					sessionFile: session.sessionFile,
 					cwd: session.sessionManager.getCwd(),
@@ -4697,6 +4829,7 @@ export async function runRpcMode(session: AgentSession, options: RpcModeOptions 
 				if (!result) {
 					return error(id, "fresh", "Session is busy (streaming or foreground execution in flight)", "busy");
 				}
+				await btw.close();
 				return success(id, "fresh", result);
 			}
 
@@ -4938,6 +5071,7 @@ export async function runRpcMode(session: AgentSession, options: RpcModeOptions 
 					return error(id, "switch_leaf", "Session is busy (streaming)", "busy");
 				}
 				try {
+					await btw.close();
 					const result = await applyRpcSwitchLeaf(session, command, rpcUiContext);
 					askReanswerAwaitingResumeLeafId = result.askReanswerCommitted ? result.activeLeafId : undefined;
 					if (!result.cancelled) {
@@ -5654,6 +5788,14 @@ export async function runRpcMode(session: AgentSession, options: RpcModeOptions 
 			case "btw": {
 				const record = await btw.ask(command.question, command.recordId, command.inject, command.images);
 				return success(id, "btw", { record });
+			}
+
+			case "btw_aside": {
+				if (collabController.isGuest || !session.isStreaming) {
+					return success(id, "btw_aside", { accepted: false });
+				}
+				const result = await btw.askWhileWorking(command.question, command.images);
+				return success(id, "btw_aside", result);
 			}
 
 			case "btw_cancel":

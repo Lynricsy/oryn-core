@@ -27,6 +27,7 @@ import type { RichText } from "@oh-my-pi/pi-wire";
 import type {
 	AssistantMessage,
 	AssistantMessageEvent,
+	AudioContent,
 	Effort,
 	ImageContent,
 	Model,
@@ -100,10 +101,11 @@ export type RpcCommand =
 			type: "prompt";
 			message: string;
 			images?: ImageContent[];
+			audios?: AudioContent[];
 			streamingBehavior?: "steer" | "followUp";
 	  }
-	| { id?: string; type: "steer"; message: string; images?: ImageContent[] }
-	| { id?: string; type: "follow_up"; message: string; images?: ImageContent[] }
+	| { id?: string; type: "steer"; message: string; images?: ImageContent[]; audios?: AudioContent[] }
+	| { id?: string; type: "follow_up"; message: string; images?: ImageContent[]; audios?: AudioContent[] }
 	| {
 			id?: string;
 			type: "remove_queued_message";
@@ -117,6 +119,7 @@ export type RpcCommand =
 			type: "abort_and_prompt";
 			message: string;
 			images?: ImageContent[];
+			audios?: AudioContent[];
 	  }
 	| { id?: string; type: "abort_and_restore_queue" }
 	| { id?: string; type: "abort_and_deliver_queue" }
@@ -768,6 +771,7 @@ export type RpcCommand =
 
 	// Side questions (/btw); answers stream as `btw_delta` / `btw_record` frames
 	| { id?: string; type: "btw"; question: string; recordId?: string; inject?: boolean; images?: ImageContent[] }
+	| { id?: string; type: "btw_aside"; question: string; images?: ImageContent[] }
 	| { id?: string; type: "btw_cancel"; recordId?: string }
 	| { id?: string; type: "btw_inject"; recordId: string }
 	| { id?: string; type: "btw_steer"; recordId: string }
@@ -805,6 +809,8 @@ export interface RpcSessionState {
 	steeringMode: "all" | "one-at-a-time";
 	followUpMode: "all" | "one-at-a-time";
 	interruptMode: "immediate" | "wait";
+	/** Where messages sent while the agent works go: `steer` interrupts main; `aside` answers in a run-scoped side conversation. */
+	steeringTarget?: "steer" | "aside";
 	/** Texts that, submitted alone, are the continue shortcut (`resume`) rather than a prompt. */
 	continueShortcuts: string[];
 	sessionFile?: string;
@@ -1132,7 +1138,7 @@ export interface RpcResetCreditRedeemResult {
 }
 
 /** omp subcommands `terminal_run_cli` may launch: each renders its own full-screen terminal UI. */
-export type RpcTerminalCliSubcommand = "git" | "cleanse";
+export type RpcTerminalCliSubcommand = "git" | "cleanse" | "wrapped";
 
 /** TUI-only screens `tui_open` hosts in a terminal view. */
 export type RpcTuiSurface = "advisor_config";
@@ -1257,8 +1263,12 @@ export interface RpcRemoveQueuedMessageResult {
 	removed: boolean;
 	/** The removed message's images, so the client can restore them with its text. */
 	images?: ImageContent[];
+	/** The removed message's audio attachments, so the client can restore them with its text. */
+	audios?: AudioContent[];
 	/** Set when the images exceeded the transport limit and were omitted; the removal still happened. */
 	imagesDropped?: true;
+	/** Set when the audio attachments exceeded the transport limit and were omitted; the removal still happened. */
+	audiosDropped?: true;
 }
 
 /** `abort_and_restore_queue` result: the user-authored queued input withdrawn before the abort, oldest first. */
@@ -1267,6 +1277,8 @@ export interface RpcAbortAndRestoreQueueResult {
 	followUp: RestoredQueuedMessage[];
 	/** Set when the full result exceeded the transport limit and every entry's `images` was omitted. */
 	imagesDropped?: true;
+	/** Set when the full result exceeded the transport limit and every entry's `audios` was omitted. */
+	audiosDropped?: true;
 	/** Set when even the text-only result exceeded the limit: only an oldest-first prefix is listed. */
 	truncated?: true;
 }
@@ -1411,6 +1423,10 @@ export interface RpcUsageReport {
 	account?: string;
 	/** Saved rate-limit resets available to redeem, when reported. */
 	resetCreditsAvailable?: number;
+	/** Provider-reported plan metadata (e.g. Stencil `omp pass` / `Max` subscription tier). */
+	metadata?: {
+		subscriptionPlan?: string;
+	};
 }
 
 /** Local session token/cost tallies (fallback when no provider usage API). */
@@ -4161,6 +4177,13 @@ export type RpcResponse =
 
 	// Side questions (/btw)
 	| { id?: string; type: "response"; command: "btw"; success: true; data: { record: RpcBtwHistoryRecord } }
+	| {
+			id?: string;
+			type: "response";
+			command: "btw_aside";
+			success: true;
+			data: { accepted: boolean; asideId?: string };
+	  }
 	| { id?: string; type: "response"; command: "btw_cancel"; success: true; data: { cancelled: boolean } }
 	| { id?: string; type: "response"; command: "btw_inject"; success: true; data: { sent: boolean; reason?: string } }
 	| { id?: string; type: "response"; command: "btw_steer"; success: true; data: { sent: boolean; reason?: string } }
@@ -4238,6 +4261,51 @@ export interface RpcBtwRecordFrame {
 	record: RpcBtwHistoryRecord;
 	/** Steering prompt from the `<inject>` block of a completed turn asked with `inject: true`. */
 	inject?: string;
+	/** False when this record belongs to a non-branchable aside span turn. */
+	branchable?: boolean;
+}
+
+/** Lifecycle state of a mid-turn aside card (`steeringTarget: aside`). */
+export type RpcBtwAsideStatus = "running" | "complete" | "cancelled" | "error" | "interrupted";
+
+/** Where an aside turn's `<inject>` request to the main agent stands. */
+export type RpcBtwAsideDelivery = "sending" | "sent" | "failed";
+
+/** What became of an aside message the side answer did not settle. */
+export type RpcBtwAsideHandBack = "agent" | "editor";
+
+/** Snapshot of one mid-turn aside turn streamed into the transcript. */
+export interface RpcBtwAsideState {
+	id: string;
+	recordId?: string;
+	question: string;
+	images?: ImageContent[];
+	answer: string;
+	status: RpcBtwAsideStatus;
+	error?: string;
+	delivery?: RpcBtwAsideDelivery;
+	handBack?: RpcBtwAsideHandBack;
+	/** Steering text passed to main as `btw-inject`, so hosts can avoid duplicating the card. */
+	injectedText?: string;
+}
+
+/** Lifecycle snapshot for one mid-turn aside card (`steeringTarget: aside`). */
+export interface RpcBtwAsideFrame {
+	type: "btw_aside";
+	aside: RpcBtwAsideState;
+}
+
+/** Incremental answer text appended to a streaming aside card. */
+export interface RpcBtwAsideDeltaFrame {
+	type: "btw_aside_delta";
+	asideId: string;
+	delta: string;
+}
+
+/** Unjudged aside messages handed back to the host composer when the main run stopped or errored. */
+export interface RpcBtwAsideRestoreFrame {
+	type: "btw_aside_restore";
+	messages: readonly { text: string; images?: ImageContent[] }[];
 }
 
 /** How the host used the composer prediction it was offered. */
@@ -4518,6 +4586,7 @@ export type RpcExtensionUIRequest =
 			sessionId?: string;
 			text: string;
 			images?: ImageContent[];
+			audios?: AudioContent[];
 			prepend?: boolean;
 	  }
 	| {
