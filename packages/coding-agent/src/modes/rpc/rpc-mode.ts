@@ -746,6 +746,7 @@ const BACKGROUND_COMMANDS: ReadonlySet<string> = new Set<RpcCommand["type"]>([
 	"mcp_action",
 	"mcp_add",
 	"reload_plugins",
+	"reload",
 	"set_api_key",
 	"share_session",
 	// Terminal handlers are synchronous up to the PTY call, so backgrounded
@@ -850,7 +851,9 @@ export function dispatchRpcInputFrame(parsed: unknown, deps: RpcInputFrameDeps):
 		command.type === "dictation_start" ||
 		command.type === "follow_up" ||
 		command.type === "steer_subagent" ||
-		command.type === "handoff"
+		command.type === "handoff" ||
+		command.type === "btw_inject" ||
+		command.type === "btw_steer"
 	) {
 		const task = (async () => {
 			try {
@@ -1564,9 +1567,13 @@ export function requestRpcSelect(
 		labels[index] = getExtensionUISelectOptionLabel(option);
 		if (typeof option === "string") continue;
 		const description = option.description?.trim();
-		if (!description) continue;
+		const icon = option.icon?.trim();
+		if (!description && !icon) continue;
 		optionDetails ??= Array.from({ length: options.length }, () => ({}));
-		optionDetails[index] = { description };
+		optionDetails[index] = {
+			...(description ? { description } : {}),
+			...(icon ? { icon } : {}),
+		};
 	}
 
 	return requestRpcDialog(
@@ -1584,6 +1591,8 @@ export function requestRpcSelect(
 			checkedIndices: dialogOptions?.checkedIndices ? [...dialogOptions.checkedIndices] : undefined,
 			markableCount: dialogOptions?.markableCount,
 			...(dialogOptions?.approval ? { approval: true } : {}),
+			...(dialogOptions?.toolCallId !== undefined && { toolCallId: dialogOptions.toolCallId }),
+			...(dialogOptions?.parentToolCallId !== undefined && { parentToolCallId: dialogOptions.parentToolCallId }),
 			timeout: dialogOptions?.timeout,
 		},
 		response => parseValueDialogResponse(response, dialogOptions),
@@ -2330,7 +2339,7 @@ export async function runRpcMode(session: AgentSession, options: RpcModeOptions 
 		) {
 			return transcriptCache;
 		}
-		const transcript = session.buildTranscriptSessionContext();
+		const transcript = session.buildTranscriptSessionContext({ includeLiveTranscript: true });
 		const messages = attachRpcTranscriptEntryIds(transcript.messages, transcript.messageEntryIds ?? []);
 		transcriptCache = { sessionId, entriesRef, entryCount, leafId, bodyRevision, messages };
 		return transcriptCache;
@@ -3188,18 +3197,19 @@ export async function runRpcMode(session: AgentSession, options: RpcModeOptions 
 		buildAvailableSlashCommands(session, undefined, {
 			includeTuiOnlyBuiltins: true,
 		});
-	// Plugin mutations and `reload_plugins` run off the serial tail; one reload at
-	// a time, in arrival order, so an older reload never lands after a newer one.
+	// Plugin mutations and `reload` / `reload_plugins` run off the serial tail; one
+	// reload at a time, in arrival order, so an older reload never lands after a newer one.
 	let pluginReloadChain: Promise<unknown> = Promise.resolve();
-	const reloadPluginState = (): Promise<RpcReloadPluginsResult> => {
-		const reload = () =>
-			applyRpcReloadPlugins(session, commands => {
-				output({ type: "available_commands_update", commands });
-			});
-		const result = pluginReloadChain.then(reload, reload);
+	const serializePluginReload = <T>(work: () => Promise<T>): Promise<T> => {
+		const result = pluginReloadChain.then(work, work);
 		pluginReloadChain = result.catch(() => {});
 		return result;
 	};
+	const runReloadPluginsNow = (): Promise<RpcReloadPluginsResult> =>
+		applyRpcReloadPlugins(session, commands => {
+			output({ type: "available_commands_update", commands });
+		});
+	const reloadPluginState = (): Promise<RpcReloadPluginsResult> => serializePluginReload(runReloadPluginsNow);
 	const syncPreciseModeFromSession = () => {
 		const restoredMode = session.sessionManager.buildSessionContext().mode;
 		const canEnable =
@@ -4859,6 +4869,32 @@ export async function runRpcMode(session: AgentSession, options: RpcModeOptions 
 				return success(id, "reload_plugins", await reloadPluginState());
 			}
 
+			// /reload [tree] [keep]: reloads context sources (prompt files, rules,
+			// skills, agents, commands, MCP) and folds head unless `keep: true`.
+			case "reload": {
+				const keep = command.keep === true;
+				const tree = command.tree === true;
+				const result = await serializePluginReload(async () => {
+					let counts: RpcReloadPluginsResult = { plugins: 0, skills: 0, commands: 0 };
+					let changed = false;
+					if (!keep) {
+						changed = await session.foldHead(async () => {
+							counts = await runReloadPluginsNow();
+						});
+					} else {
+						counts = await runReloadPluginsNow();
+					}
+					const subagents = tree ? await session.reloadSubagents(keep) : undefined;
+					return {
+						...counts,
+						changed,
+						headChangeHeld: session.headChangeHeld,
+						...(subagents ? { subagents } : {}),
+					};
+				});
+				return success(id, "reload", result);
+			}
+
 			// /force + GUI clear: unknown/inactive tool names land as errors
 			// (the TUI's usage() path); the response reports the post-state.
 			case "set_force_tool": {
@@ -5786,6 +5822,9 @@ export async function runRpcMode(session: AgentSession, options: RpcModeOptions 
 
 			case "btw_inject":
 				return success(id, "btw_inject", await btw.inject(command.recordId));
+
+			case "btw_steer":
+				return success(id, "btw_steer", await btw.steer(command.recordId));
 
 			case "get_btw_history":
 				return success(id, "get_btw_history", { records: await btw.history() });

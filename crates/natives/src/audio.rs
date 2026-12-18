@@ -114,14 +114,14 @@ pub struct AudioDevices {
 /// `AudioCapture.open`'s `deviceId` and `LiveWebRtcPeer`'s `outputDeviceId`.
 #[napi]
 pub fn list_audio_devices() -> Result<AudioDevices> {
-	let list = |devices: omp_voice::VoiceResult<Vec<device::AudioDevice>>| {
+	let list = |devices: omp_voice::VoiceResult<Vec<device::AudioDevice>>| -> Vec<AudioDevice> {
 		devices
 			.map(|devices| devices.into_iter().map(AudioDevice::from).collect())
-			.map_err(Error::from_reason)
+			.unwrap_or_default()
 	};
 	Ok(AudioDevices {
-		inputs:  list(device::list_inputs())?,
-		outputs: list(device::list_outputs())?,
+		inputs:  list(device::list_inputs()),
+		outputs: list(device::list_outputs()),
 	})
 }
 

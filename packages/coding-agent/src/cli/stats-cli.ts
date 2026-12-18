@@ -19,7 +19,7 @@ const REUSED_DASHBOARD_POLL_MS = 2_000;
  * Single-line TTY progress bar. On a non-TTY stream we just stay quiet -
  * the final "Synced ..." summary still prints either way.
  */
-function createSyncProgressReporter(): {
+export function createSyncProgressReporter(): {
 	onProgress: (event: { current: number; total: number; sessionFile: string }) => void;
 	finish: () => void;
 } {

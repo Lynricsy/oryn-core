@@ -14,8 +14,6 @@ import {
 	getBtwTurnKey,
 	getBtwTurns,
 } from "../../session/btw-history";
-import { canonicalKeyId } from "../../config/keybindings/key-id";
-import { actionKey } from "../../ui/keys/hints";
 import {
 	beginBtwTurn,
 	type BtwTurnStart,
@@ -23,6 +21,8 @@ import {
 	renderBtwSteerPrompt,
 	runBtwTurn,
 } from "../../session/btw-turn";
+import { canonicalKeyId } from "../../config/keybindings/key-id";
+import { actionKey } from "../../ui/keys/hints";
 import { BtwHistoryPanel, btwHistorySheet } from "../../ui/overlays/panels/btw-history-panel";
 import { BtwHistoryModel } from "../../ui/overlays/panels/btw-history-panel-model";
 import { btwQuestionText } from "../../ui/overlays/panels/btw-question";

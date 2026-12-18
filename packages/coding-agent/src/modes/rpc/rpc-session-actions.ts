@@ -28,6 +28,7 @@ import { clearPluginRootsAndCaches, resolveActiveProjectRegistryPath } from "../
 import { loadSlashCommands } from "../../extensibility/slash-commands";
 import { MCPManager } from "../../mcp";
 import type { AgentSession } from "../../session/agent-session";
+import { refreshAgentDiscovery } from "../../task";
 import { USER_INTERRUPT_LABEL } from "../../session/messages";
 import { formatShakeSummary, type ShakeMode } from "../../session/compaction";
 import { buildAvailableSlashCommands } from "../../slash-commands/available-commands";
@@ -114,6 +115,7 @@ export async function applyRpcReloadPlugins(
 	const cwd = session.sessionManager.getCwd();
 	const projectPath = await resolveActiveProjectRegistryPath(cwd);
 	clearPluginRootsAndCaches(projectPath ? [projectPath] : undefined);
+	await refreshAgentDiscovery(cwd, session.effectiveExtensionRoots);
 	resetCapabilities();
 	await session.refreshSkills();
 	session.setSlashCommands(await loadSlashCommands({ cwd, extensionRoots: session.effectiveExtensionRoots }));

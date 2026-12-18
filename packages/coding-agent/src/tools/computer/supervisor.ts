@@ -473,7 +473,7 @@ export class ComputerSupervisor implements ComputerController {
 		pending: PendingRun,
 		controller: AbortController,
 	): Promise<ControlVerdict> {
-		const context = pending.context ?? this.#session.getToolContext?.();
+		const context = pending.context;
 		const policy = consentPolicy(
 			{ ...context, settings: context?.settings ?? this.#session.settings },
 			message.operation,
