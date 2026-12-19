@@ -23,8 +23,11 @@ const cwd = process.cwd();
 const authStorage = await AuthStorage.create(path.join(cwd, "auth.db"));
 authStorage.keys.setRuntime("anthropic", "test-key");
 const modelRegistry = new ModelRegistry(authStorage, path.join(cwd, "models.yml"));
-const settings = await Settings.init({ inMemory: true, cwd });
-if (process.env.BTW_INJECT === "1") cfgBtwInject.set(settings, true);
+const settings = await Settings.init({
+	inMemory: true,
+	cwd,
+	overrides: process.env.BTW_INJECT === "1" || process.env.BTW_INJECT_SETTING ? { "btw.inject": true } : {},
+});
 const { session } = await createAgentSession({
 	cwd,
 	agentDir: cwd,

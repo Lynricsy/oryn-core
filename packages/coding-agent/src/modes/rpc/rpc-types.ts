@@ -53,7 +53,7 @@ import type { GoalModeState } from "../../goals/state";
 import type { MemoryListEditResult } from "../../memories";
 import type { MemoryOverview } from "../../memories/workbench";
 import type { MemoryBackendId } from "../../memory-backend/types";
-import type { AgentSessionEvent, SessionStats } from "../../session/agent-session";
+import type { AdvisorStatusOverviewEntry, AgentSessionEvent, SessionStats } from "../../session/agent-session";
 import type { PendingColdCompaction } from "../../session/compaction/types";
 import type { ScheduledPrompt } from "../../session/scheduled-prompts";
 import type {
@@ -361,7 +361,7 @@ export type RpcCommand =
 			sessionPath?: string;
 	  }
 	| { id?: string; type: "set_entry_label"; entryId: string; label?: string }
-	| { id?: string; type: "handoff"; customInstructions?: string }
+	| { id?: string; type: "handoff"; customInstructions?: string; local?: boolean }
 
 	// Messages
 	| { id?: string; type: "get_messages" }
@@ -823,6 +823,16 @@ export interface RpcSessionState {
 	fastModeActive: boolean;
 	/** Fast mode runs at the model's Ultrafast tier; absent from hosts that predate it. */
 	fastModeUltrafast?: boolean;
+	/** Plan mode is on; `/plan on` and `/plan off` switch it. */
+	planModeEnabled: boolean;
+	/** Turning Fast on for the active model changes its requests, otherwise `set_fast_mode` refuses to enable it. An Anthropic-compatible host supports it when its resolved compat marks it first-party (`firstPartyProvider`); a model whose compat forces Fast (`fastMode`) reports no support. Turning Fast off does not depend on it: `fastModeEnabled` can stay true on a model without support. */
+	fastModeSupported?: boolean;
+	/** Larger context windows are on (`/extended-context`). */
+	extendedContextEnabled: boolean;
+	/** Computer use is loaded in this session (`/computer`). */
+	computerActive: boolean;
+	/** `dictation_start` can start: speech-to-text is on (`stt.enabled`) and, in offline mode, a `modelRoles.dictation` model matches the session provider. */
+	dictationAvailable: boolean;
 	/** `/slow` applies to the active model (flex tier on OpenAI/Google, low priority on Claude subscriptions). */
 	slowModeSupported: boolean;
 	/** `/slow` is on for the active model; always `false` when `slowModeSupported` is `false`. */
@@ -836,6 +846,10 @@ export interface RpcSessionState {
 	usageLimit?: UsageLimitState;
 	/** Effective sampling values and session-scoped overrides (`/sampling`). */
 	sampling?: RpcSamplingState;
+	/** The advisor setting is on for this session, even when no advisor model resolved. */
+	advisorEnabled: boolean;
+	/** Every configured advisor, including ones without a live runtime; empty while `advisorEnabled` is false. An entry with `model` has a live runtime attached (it can still report `error` or `quota_exhausted`); without `model` it cannot review. */
+	advisors: Array<Pick<AdvisorStatusOverviewEntry, "name" | "status" | "model">>;
 	tokensPerSecond: number | null;
 	messageCount: number;
 	queuedMessageCount: number;
@@ -866,8 +880,6 @@ export interface RpcSessionState {
 	compactionCount?: number;
 	/** Pending session-scoped scheduled prompts (`/schedule`), soonest first. */
 	scheduledPrompts?: readonly ScheduledPrompt[];
-	/** Whether plan mode is currently enabled. */
-	planModeEnabled: boolean;
 	/** Whether `/precise` mode is currently enabled. */
 	preciseModeEnabled?: boolean;
 	/** Deferred cold-resume or model-switch compaction queued for the next user turn, if any. */
@@ -1138,7 +1150,7 @@ export interface RpcResetCreditRedeemResult {
 }
 
 /** omp subcommands `terminal_run_cli` may launch: each renders its own full-screen terminal UI. */
-export type RpcTerminalCliSubcommand = "git" | "cleanse" | "wrapped";
+export type RpcTerminalCliSubcommand = "git" | "cleanse";
 
 /** TUI-only screens `tui_open` hosts in a terminal view. */
 export type RpcTuiSurface = "advisor_config";
@@ -4460,6 +4472,8 @@ export type RpcExtensionUIRequest =
 			toolCallId?: string;
 			/** On a tool approval of a call dispatched from an eval cell or `bash` tool command: the id of that enclosing call. */
 			parentToolCallId?: string;
+			/** Absolute path of the plan a plan approval asks about; hosts can open it for review. Omitted otherwise. */
+			planFilePath?: string;
 			timeout?: number;
 	  }
 	| {
