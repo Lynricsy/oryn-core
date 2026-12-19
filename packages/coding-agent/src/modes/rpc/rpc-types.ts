@@ -390,6 +390,7 @@ export type RpcCommand =
 	| { id?: string; type: "get_settings_schema" }
 	| { id?: string; type: "review_foreign_config"; choices?: Record<string, "copy" | "symlink" | "skip"> }
 	| { id?: string; type: "get_mention_candidates"; token: string }
+	| { id?: string; type: "get_internal_url_candidates"; token: string }
 	| { id?: string; type: "get_atom_refs" }
 	| { id?: string; type: "get_secrets" }
 	| { id?: string; type: "save_secret"; name?: string; value: string; ephemeral?: boolean; overwrite?: boolean }
@@ -490,6 +491,7 @@ export type RpcCommand =
 	| { id?: string; type: "share_session"; snapshotId?: string }
 	| { id?: string; type: "get_jobs" }
 	| { id?: string; type: "inspect_job_output"; jobId: string; streamId?: string }
+	| { id?: string; type: "cancel_job"; jobId: string }
 
 	// One-shot session actions (TUI /prewalk /fresh /shake /reload-plugins
 	// /force parity). set_force_tool takes exactly one of `tool` (force the
@@ -2656,6 +2658,13 @@ export type RpcResponse =
 	| {
 			id?: string;
 			type: "response";
+			command: "get_internal_url_candidates";
+			success: true;
+			data: { prefix: string; items: { value: string; label: string; description?: string }[] };
+	  }
+	| {
+			id?: string;
+			type: "response";
 			command: "review_foreign_config";
 			success: true;
 			data: {
@@ -3746,6 +3755,7 @@ export type RpcResponse =
 			data: RpcJobsResult;
 	  }
 	| { id?: string; type: "response"; command: "inspect_job_output"; success: true; data: RpcJobOutput }
+	| { id?: string; type: "response"; command: "cancel_job"; success: true; data: { cancelled: boolean } }
 
 	// One-shot session actions
 	| {

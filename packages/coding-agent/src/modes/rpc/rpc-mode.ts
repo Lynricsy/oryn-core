@@ -19,6 +19,7 @@ import { LoginCancelledError, OAuthError } from "@oh-my-pi/pi-ai/error";
 import { getOAuthProviders, isLoginListed } from "@oh-my-pi/pi-ai/oauth";
 import { toolWireSchema } from "@oh-my-pi/pi-ai/utils/schema";
 import { providerLogo } from "@oh-my-pi/pi-catalog/compat/auth";
+import { getSupportedEfforts } from "@oh-my-pi/pi-catalog/model-thinking";
 import { routedModelsAreEqual } from "@oh-my-pi/pi-catalog/models";
 import { $env, isRecord, logger, Snowflake, setProjectDir, stringifyJsonLine, toError } from "@oh-my-pi/pi-utils";
 import { collectWireReferences } from "../../atoms/session-refs";
@@ -145,6 +146,7 @@ import { RpcHostDictationBridge } from "./rpc-host-dictation";
 import { selectRpcEntries } from "./rpc-compat";
 import { buildRpcCommandArgCompletions } from "./rpc-completions";
 import { UnifiedMentionEngine } from "../../autocomplete/mentions/engine";
+import { getInternalUrlSuggestions } from "../../internal-urls/completion";
 import { MrProtocolHandler, parseMrUrl } from "../../internal-urls/mr-protocol";
 import { parseInternalUrl } from "../../internal-urls/parse";
 import { gitlab } from "../../utils/gitlab";
@@ -185,6 +187,7 @@ import { RpcGoalController } from "./rpc-goal";
 import { claimRpcInput, readRpcInputFrames } from "./rpc-input";
 import { RpcPlanApprovalController, RpcPlanController } from "./rpc-plan";
 import { DEFAULT_MODEL_PICKER_LIMIT, RpcModelPicker } from "./rpc-model-picker";
+import { thinkingSlider } from "../view-model/overlays/model-picker";
 import { RpcDictationBridge, type RpcDictationControllerFactory } from "./rpc-dictation";
 import { RpcLiveBridge, type RpcLiveSessionFactory } from "./rpc-live";
 import { RpcTerminalHost, resolveTerminalShell } from "./rpc-terminal";
@@ -752,6 +755,8 @@ const TERMINAL_CLI_SUBCOMMANDS: ReadonlySet<string> = new Set<RpcTerminalCliSubc
 
 const BACKGROUND_COMMANDS: ReadonlySet<string> = new Set<RpcCommand["type"]>([
 	"get_mention_candidates",
+	"get_internal_url_candidates",
+	"cancel_job",
 	"get_gitlab_diff_slice",
 	"get_workspace_presets",
 	"sync_editor_draft",
@@ -2362,6 +2367,7 @@ export async function runRpcMode(session: AgentSession, options: RpcModeOptions 
 	let mentionEngine: UnifiedMentionEngine | undefined;
 	let mentionSessionId: string | undefined;
 	let mentionRequest: AbortController | undefined;
+	let internalUrlRequest: AbortController | undefined;
 	let meshWorkspace: string | undefined;
 	let releaseMesh: (() => void) | undefined;
 	const attachDesktopMesh = () => {
@@ -2374,6 +2380,7 @@ export async function runRpcMode(session: AgentSession, options: RpcModeOptions 
 	};
 	session.addDisposer(() => {
 		mentionRequest?.abort();
+		internalUrlRequest?.abort();
 		releaseMesh?.();
 		transcriptCache = undefined;
 	});
@@ -4054,6 +4061,9 @@ export async function runRpcMode(session: AgentSession, options: RpcModeOptions 
 			}
 
 			case "set_fast_mode": {
+				if (collabController.isGuest) {
+					return error(id, "set_fast_mode", "Only the collaboration host can change fast mode.");
+				}
 				if (
 					typeof command.enabled !== "boolean" ||
 					(command.ultrafast !== undefined && typeof command.ultrafast !== "boolean") ||
@@ -4079,6 +4089,9 @@ export async function runRpcMode(session: AgentSession, options: RpcModeOptions 
 			}
 
 			case "set_slow_mode": {
+				if (collabController.isGuest) {
+					return error(id, "set_slow_mode", "Only the collaboration host can change slow mode.");
+				}
 				// A truthy non-boolean must not flip a persisted global setting.
 				if (typeof command.enabled !== "boolean") {
 					return error(id, "set_slow_mode", "set_slow_mode requires boolean enabled");
@@ -4093,6 +4106,9 @@ export async function runRpcMode(session: AgentSession, options: RpcModeOptions 
 			}
 
 			case "set_sampling_override": {
+				if (collabController.isGuest) {
+					return error(id, "set_sampling_override", "Only the collaboration host can change sampling overrides.");
+				}
 				const { parameter, value } = command;
 				if (parameter !== "temperature" && parameter !== "topP" && parameter !== "topK") {
 					return error(id, "set_sampling_override", "Invalid sampling parameter.");
@@ -4626,6 +4642,35 @@ export async function runRpcMode(session: AgentSession, options: RpcModeOptions 
 						`Invalid direction: ${command.direction}. Expected "forward" or "backward".`,
 					);
 				}
+				if (collabController.isGuest) {
+					if (collabController.state.readOnly) {
+						return error(id, "cycle_model", "Model controls require a writable collaboration link");
+					}
+					const listed = await collabController.modelControl({ action: "list" });
+					if (listed?.action !== "list") {
+						return error(id, "cycle_model", "The collaboration host did not return models");
+					}
+					const models = listed.models;
+					if (models.length < 2) return success(id, "cycle_model", null);
+					const active = collabController.guestState?.model ?? session.model;
+					const currentIndex = active ? models.findIndex(m => routedModelsAreEqual(m, active)) : -1;
+					const delta = command.direction === "backward" ? -1 : 1;
+					const nextIndex = currentIndex < 0 ? 0 : (currentIndex + delta + models.length) % models.length;
+					const nextModel = models[nextIndex]!;
+					const switched = await collabController.modelControl({
+						action: "model",
+						provider: nextModel.provider,
+						modelId: nextModel.id,
+					});
+					if (switched?.action !== "model") {
+						return error(id, "cycle_model", "The collaboration host did not confirm the model change");
+					}
+					return success(id, "cycle_model", {
+						model: switched.model,
+						thinkingLevel: collabController.guestState?.thinkingLevel ?? session.thinkingLevel,
+						isScoped: false,
+					});
+				}
 				const result = await session.cycleModel(command.direction);
 				if (!result) {
 					return success(id, "cycle_model", null);
@@ -4685,6 +4730,40 @@ export async function runRpcMode(session: AgentSession, options: RpcModeOptions 
 				if (!Number.isInteger(limit) || limit < 1) {
 					return error(id, "get_model_picker", "`limit` must be a positive integer.");
 				}
+				if (collabController.isGuest) {
+					if (collabController.state.readOnly) {
+						return success(id, "get_model_picker", { rows: [], recent: 0, total: 0 });
+					}
+					const listed = await collabController.modelControl({ action: "list" });
+					if (listed?.action !== "list") {
+						return error(id, "get_model_picker", "The collaboration host did not return models");
+					}
+					const rawQuery = (command.query ?? "").trim().toLowerCase();
+					const activeModel = collabController.guestState?.model ?? session.model;
+					const activeLevel =
+						collabController.guestState?.thinkingConfigured ??
+						collabController.guestState?.thinkingLevel ??
+						session.configuredThinkingLevel();
+					const tokens = rawQuery.startsWith("@") ? [] : rawQuery.split(/\s+/).filter(Boolean);
+					const matched = listed.models.filter(model => {
+						if (rawQuery.startsWith("@")) return false;
+						if (tokens.length === 0) return true;
+						const hay = `${model.provider}/${model.id} ${model.name}`.toLowerCase();
+						return tokens.every(tok => hay.includes(tok));
+					});
+					const rows = matched.slice(0, limit).map(model => {
+						const slider = thinkingSlider(model, activeLevel);
+						const current = activeModel ? routedModelsAreEqual(model, activeModel) : false;
+						return {
+							provider: model.provider,
+							id: model.id,
+							name: model.name,
+							...(slider.disabled ? {} : { thinking: [...slider.steps], thinkingLevel: slider.value }),
+							...(current ? { current: true } : {}),
+						};
+					});
+					return success(id, "get_model_picker", { rows, recent: 0, total: matched.length });
+				}
 				await session.modelRegistry.awaitBackgroundRefresh();
 				return success(id, "get_model_picker", modelPicker.query(command.query ?? "", limit));
 			}
@@ -4711,6 +4790,23 @@ export async function runRpcMode(session: AgentSession, options: RpcModeOptions 
 			}
 
 			case "cycle_thinking_level": {
+				if (collabController.isGuest) {
+					if (collabController.state.readOnly) {
+						return error(id, "cycle_thinking_level", "Model controls require a writable collaboration link");
+					}
+					const hostModel = collabController.guestState?.model ?? session.model;
+					const efforts = hostModel ? getSupportedEfforts(hostModel) : [];
+					if (efforts.length === 0) return success(id, "cycle_thinking_level", null);
+					const levels: ThinkingLevel[] = [ThinkingLevel.Off, ...efforts];
+					const current = collabController.guestState?.thinkingLevel ?? session.thinkingLevel ?? ThinkingLevel.Off;
+					const currentIndex = levels.indexOf(current);
+					const next = levels[(currentIndex + 1) % levels.length]!;
+					const result = await collabController.modelControl({ action: "effort", level: next });
+					if (result?.action !== "effort") {
+						return error(id, "cycle_thinking_level", "The collaboration host did not confirm the thinking level");
+					}
+					return success(id, "cycle_thinking_level", { level: result.thinkingLevel ?? next });
+				}
 				const level = session.cycleThinkingLevel();
 				if (!level) {
 					return success(id, "cycle_thinking_level", null);
@@ -4719,6 +4815,13 @@ export async function runRpcMode(session: AgentSession, options: RpcModeOptions 
 			}
 
 			case "get_available_thinking_levels": {
+				if (collabController.isGuest) {
+					const hostModel = collabController.guestState?.model ?? session.model;
+					const efforts = hostModel ? getSupportedEfforts(hostModel) : [];
+					return success(id, "get_available_thinking_levels", {
+						levels: efforts.length > 0 ? [ThinkingLevel.Off, ...efforts] : [ThinkingLevel.Off],
+					});
+				}
 				// Pi-compatible discovery: the selectable levels for the live model,
 				// including `off` (which `set_thinking_level` accepts but the
 				// effort-only helper excludes). OMP-only `auto`/`inherit` are
@@ -5969,6 +6072,34 @@ export async function runRpcMode(session: AgentSession, options: RpcModeOptions 
 						})) ?? [],
 				});
 			}
+			case "get_internal_url_candidates": {
+				internalUrlRequest?.abort();
+				const controller = new AbortController();
+				internalUrlRequest = controller;
+				const token = typeof command.token === "string" ? command.token : "";
+				if (!token || token.length > 1024) {
+					return success(id, command.type, { prefix: "", items: [] });
+				}
+				const suggestions = await getInternalUrlSuggestions(
+					token,
+					session.sessionManager.getCwd(),
+					controller.signal,
+					() => ({
+						cwd: session.sessionManager.getCwd(),
+						sessionFile: session.sessionFile,
+						sessionId: session.sessionManager.getSessionId(),
+					}),
+				);
+				return success(id, command.type, {
+					prefix: suggestions?.prefix ?? "",
+					items:
+						suggestions?.items.map(item => ({
+							value: `${item.value} `,
+							label: item.label,
+							...(item.description ? { description: item.description } : {}),
+						})) ?? [],
+				});
+			}
 			case "get_atom_refs": {
 				const secrets = session.describeSecretWireReferences();
 				const refs = collectWireReferences(session.messages, session.modelMentions, secrets);
@@ -6723,6 +6854,12 @@ export async function runRpcMode(session: AgentSession, options: RpcModeOptions 
 				const output = readRpcJobOutput(session, command.jobId, command.streamId);
 				if (!output) return error(id, command.type, "Background job no longer available");
 				return success(id, command.type, output);
+			}
+			case "cancel_job": {
+				if (typeof command.jobId !== "string" || !command.jobId.trim()) {
+					return error(id, command.type, "cancel_job requires a jobId");
+				}
+				return success(id, command.type, { cancelled: session.cancelAsyncJob(command.jobId) });
 			}
 
 			// =================================================================
