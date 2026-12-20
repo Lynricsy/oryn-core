@@ -2606,10 +2606,22 @@ export async function runRpcMode(session: AgentSession, options: RpcModeOptions 
 	const setPlanModeUnified = async (
 		enabled: boolean,
 	): Promise<{ ok: true; state: PlanModeState | undefined } | { ok: false; message: string; code?: string }> => {
+		if (collabController.isGuest) {
+			return {
+				ok: false,
+				message: "Plan mode can only be changed by the collaboration host.",
+			};
+		}
 		if (session.planYoloConfigured) {
 			return {
 				ok: false,
 				message: "Plan mode is managed by --plan-yolo for this session.",
+			};
+		}
+		if (enabled && !cfgPlanEnabled.get(session.settings)) {
+			return {
+				ok: false,
+				message: "Plan mode is disabled in settings.",
 			};
 		}
 		if (enabled && session.restrictToolNames) {
@@ -3919,7 +3931,7 @@ export async function runRpcMode(session: AgentSession, options: RpcModeOptions 
 						);
 					}
 					if (!result.cancelled) {
-						planApprovalController.syncArmed();
+						await planApprovalController.resetForSessionSwitch();
 						syncPreciseModeFromSession();
 					}
 					return success(id, "navigate_tree", {
@@ -4715,9 +4727,11 @@ export async function runRpcMode(session: AgentSession, options: RpcModeOptions 
 					}
 					return success(id, "cycle_model", {
 						model: switched.model,
-						thinkingLevel: collabController.guestState
-							? (collabController.guestState.thinkingLevel ?? ThinkingLevel.Off)
-							: session.thinkingLevel,
+						thinkingLevel:
+							switched.thinkingLevel ??
+							(collabController.guestState
+								? (collabController.guestState.thinkingLevel ?? ThinkingLevel.Off)
+								: session.thinkingLevel),
 						isScoped: false,
 					});
 				}
@@ -5276,7 +5290,7 @@ export async function runRpcMode(session: AgentSession, options: RpcModeOptions 
 					const result = await applyRpcSwitchLeaf(session, command, rpcUiContext);
 					askReanswerAwaitingResumeLeafId = result.askReanswerCommitted ? result.activeLeafId : undefined;
 					if (!result.cancelled) {
-						planApprovalController.syncArmed();
+						await planApprovalController.resetForSessionSwitch();
 						syncPreciseModeFromSession();
 					}
 					return success(id, "switch_leaf", result);
@@ -5695,7 +5709,7 @@ export async function runRpcMode(session: AgentSession, options: RpcModeOptions 
 					return success(id, "handoff", savedPath ? { savedPath } : null);
 				}
 				await session.compact(command.customInstructions, { mode: "handoff" });
-				planApprovalController.syncArmed();
+				await planApprovalController.resetForSessionSwitch();
 				return success(id, "handoff", {});
 			}
 
@@ -6379,6 +6393,9 @@ export async function runRpcMode(session: AgentSession, options: RpcModeOptions 
 			}
 
 			case "set_plan_mode": {
+				if (typeof command.enabled !== "boolean") {
+					return error(id, "set_plan_mode", "enabled must be a boolean");
+				}
 				if (collabController.isGuest) {
 					return error(id, "set_plan_mode", "Plan mode can only be changed by the collaboration host.");
 				}

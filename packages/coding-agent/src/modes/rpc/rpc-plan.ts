@@ -158,8 +158,17 @@ export class RpcPlanApprovalController {
 	 * unapproved `#pending` proposal from the old session never leak into the next one.
 	 */
 	async resetForSessionSwitch(): Promise<void> {
-		await this.#resetInternal(true);
 		const session = this.#deps.session;
+		// A collab guest mirrors the host's replica transcript: clear local proposal/handler
+		// state without appending a local `mode_change` entry into the replica journal.
+		if (session.isCollabReplica) {
+			this.#epoch++;
+			this.#pending = undefined;
+			this.#disarm();
+			this.#previousTools = undefined;
+			return;
+		}
+		await this.#resetInternal(true);
 		if (!session.planYoloConfigured) {
 			const last = session.sessionManager.getBranch().findLast(entry => entry.type === "mode_change");
 			if (last?.type === "mode_change" && last.mode === "plan") {
@@ -197,9 +206,9 @@ export class RpcPlanApprovalController {
 						reentry: false,
 					});
 					session.sessionManager.appendModeChange("plan", { planFilePath: DEFAULT_PLAN_FILE_URL });
-					this.#previousTools = { ...previous, sessionId };
-					this.#arm();
 				}
+				this.#previousTools = { ...previous, sessionId };
+				this.#arm();
 			} else {
 				this.#previousTools = previous;
 				this.#arm();

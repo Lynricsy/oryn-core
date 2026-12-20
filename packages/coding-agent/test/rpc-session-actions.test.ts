@@ -237,6 +237,24 @@ describe("RpcPlanApprovalController", () => {
 		expect(controller.pending).toBeUndefined();
 		expect(controller.armed).toBe(false);
 	});
+
+	it("does not append mode_change entries into a collab replica during resetForSessionSwitch", async () => {
+		const planPath = path.join(tempDir.path(), "replica-plan.md");
+		await Bun.write(planPath, "# Replica plan\n");
+		const controller = new RpcPlanApprovalController({ session, output: () => {}, onError: () => {} });
+		await controller.enter({ planFilePath: planPath, workflow: "parallel", steerIfStreaming: false });
+		const entriesBefore = session.sessionManager.getEntries().length;
+
+		session.setCollabReplica(true);
+		try {
+			await controller.resetForSessionSwitch();
+		} finally {
+			session.setCollabReplica(false);
+		}
+		expect(controller.armed).toBe(false);
+		expect(controller.pending).toBeUndefined();
+		expect(session.sessionManager.getEntries().length).toBe(entriesBefore);
+	});
 });
 
 describe("applyRpcReloadPlugins", () => {
