@@ -799,6 +799,7 @@ import {
 	cfgTierGoogle,
 	cfgTierOpenai,
 	cfgTiers,
+	configuredCacheRetention,
 	resetWindowModes,
 	resetWindowSettings,
 } from "./settings";
@@ -7950,10 +7951,9 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		// A copy: `/clear` truncates the live array in place, which an alias would follow.
 		const armMessages = this.messages.slice();
 		const armRevision = historyRevision(armMessages, armMessages.length);
-		const retentionSetting = cfgProvidersCacheRetention.get(this.settings);
 		const warmingOptions = {
 			...options,
-			cacheRetention: options.cacheRetention ?? (retentionSetting === "auto" ? undefined : retentionSetting),
+			cacheRetention: options.cacheRetention ?? configuredCacheRetention(this.settings),
 		};
 		const armShape = this.#promptCacheShape(model);
 		const dispatched = warmer.start({ model, context, options: warmingOptions }, () =>
@@ -8072,11 +8072,10 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			fallback?.type === "fallback" ? fallback.from.model : reply.model,
 		);
 		if (!model) return undefined;
-		const retention = cfgProvidersCacheRetention.get(this.settings);
 		const isOAuth = model.api === "anthropic-messages" && this.#modelRegistry.isUsingOAuth(model);
 		const requestedTier = resolvePromptCacheTier(
 			model,
-			{ cacheRetention: retention === "auto" ? undefined : retention },
+			{ cacheRetention: configuredCacheRetention(this.settings) },
 			isOAuth,
 		);
 		// A reply that used the cache wrote some tier even when the next request asks for none; a provider
