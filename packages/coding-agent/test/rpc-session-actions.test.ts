@@ -215,6 +215,28 @@ describe("RpcPlanApprovalController", () => {
 		expect(await Bun.file(savePath).text()).toBe("# Saved plan\n");
 		expect(session.getPlanModeState()).toBeUndefined();
 	});
+
+	it("clears plan mode state and pending proposals across session transitions via reconciler", async () => {
+		const planPath = path.join(tempDir.path(), "plan.md");
+		await Bun.write(planPath, "# Reconciled plan\n");
+		const controller = new RpcPlanApprovalController({ session, output: () => {}, onError: () => {} });
+		session.setSessionSwitchReconciler(() => controller.resetForSessionSwitch());
+
+		await controller.enter({ planFilePath: planPath, workflow: "parallel", steerIfStreaming: false });
+		expect(session.getPlanModeState()?.enabled).toBe(true);
+		expect(controller.armed).toBe(true);
+
+		const proposalHandler = session.peekPlanProposalHandler();
+		if (!proposalHandler) throw new Error("expected plan proposal handler");
+		await proposalHandler("Reconciled plan");
+		expect(controller.pending).toBeDefined();
+
+		const started = await session.newSession();
+		expect(started).toBe(true);
+		expect(session.getPlanModeState()).toBeUndefined();
+		expect(controller.pending).toBeUndefined();
+		expect(controller.armed).toBe(false);
+	});
 });
 
 describe("applyRpcReloadPlugins", () => {

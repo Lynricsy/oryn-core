@@ -1,10 +1,11 @@
 /**
  * Plan mode and structured plan approval for RPC mode.
  *
- * - {@link RpcPlanApprovalController}: dedicated `plan_proposal` / `plan_approval` wire frames
- *   for GUI hosts (supports execute/compact/keep_context/save/refine).
- * - {@link RpcPlanController}: `/plan` slash-command controller using approval-flagged selects
- *   for general RPC hosts (`--mode rpc` and `--mode rpc-ui`).
+ * - {@link RpcPlanApprovalController}: owns RPC plan-mode lifecycle (tool roster swap,
+ *   session-switch reconciliation, `mode_change` journaling, and structured `plan_proposal` /
+ *   `plan_approval` frames for GUI/RPC hosts).
+ * - {@link RpcPlanController}: standalone dialog-based plan controller retained for
+ *   non-`plan_approval` unit test coverage (`test/rpc-plan.test.ts`).
  */
 import * as fs from "node:fs/promises";
 import * as path from "node:path";
@@ -54,6 +55,12 @@ export class RpcPlanApprovalController {
 	 * ownership is decided against the stored wrapper, never the function passed in.
 	 */
 	#installed: PlanProposalHandler | undefined;
+	/** Tool presentation saved before entering plan mode so exit restores the exact prior roster. */
+	#previousTools: ToolPresentation | undefined;
+	/** Bumped on every exit/reset so an overlapping enter/reconcile detects superseding transitions. */
+	#epoch = 0;
+	/** In-flight tool restore promise; a subsequent enter waits for it before snapshotting tools. */
+	#restoring: Promise<void> | undefined;
 
 	constructor(deps: RpcPlanApprovalControllerDeps) {
 		this.#deps = deps;
@@ -78,6 +85,129 @@ export class RpcPlanApprovalController {
 		const enabled = this.#deps.session.getPlanModeState()?.enabled === true;
 		if (enabled) this.#arm();
 		else this.#disarm();
+	}
+
+	/**
+	 * Enter plan mode: snapshot current tools, apply plan mode state and plan tools
+	 * (`propose` / `write`), arm the proposal handler, optionally steer an active turn,
+	 * and append `mode_change: "plan"` to the session journal.
+	 */
+	async enter(options?: {
+		planFilePath?: string;
+		workflow?: "parallel" | "iterative";
+		steerIfStreaming?: boolean;
+	}): Promise<void> {
+		const session = this.#deps.session;
+		const epoch = this.#epoch;
+		const sessionId = session.sessionManager.getSessionId();
+		const superseded = () => epoch !== this.#epoch || session.sessionManager.getSessionId() !== sessionId;
+		await this.#restoring?.catch(() => {});
+		if (superseded()) return;
+		const previous = session.getPlanModeState();
+		if (previous?.enabled) {
+			this.#arm();
+			return;
+		}
+
+		const planFilePath = options?.planFilePath ?? previous?.planFilePath ?? DEFAULT_PLAN_FILE_URL;
+		const workflow = options?.workflow ?? previous?.workflow ?? "parallel";
+		const presentation: ToolPresentation = { ...snapshotPlanTools(session), sessionId };
+		this.#previousTools = presentation;
+		try {
+			await enterPlanTools(
+				session,
+				{
+					enabled: true,
+					planFilePath,
+					workflow,
+					reentry: previous !== undefined,
+				},
+				presentation,
+			);
+		} catch (error) {
+			if (epoch === this.#epoch) this.#previousTools = undefined;
+			throw error;
+		}
+		if (superseded()) return;
+		this.#arm();
+		if (options?.steerIfStreaming && session.isStreaming) {
+			await session.sendPlanModeContext({ deliverAs: "steer" });
+			if (superseded()) return;
+		}
+		session.sessionManager.appendModeChange("plan", { planFilePath });
+	}
+
+	/**
+	 * Exit plan mode cleanly: disarm, clear pending proposal, restore the prior tool
+	 * presentation (if saved by this controller), and append `mode_change: "none"`.
+	 */
+	async leave(approvedPlanFilePath?: string): Promise<void> {
+		const session = this.#deps.session;
+		const wasPlanning = session.getPlanModeState()?.enabled === true;
+		const sessionId = session.sessionManager.getSessionId();
+		await this.#resetInternal(false);
+		if (session.sessionManager.getSessionId() !== sessionId) return;
+		if (wasPlanning) {
+			session.sessionManager.appendModeChange("none", approvedPlanFilePath ? { approvedPlanFilePath } : undefined);
+		}
+	}
+
+	/**
+	 * Reconcile plan state after a session transition (`newSession`, `switchSession`,
+	 * `branch`, `fork`, `navigateTree`, `switch_leaf`, `handoff`) so plan mode and any
+	 * unapproved `#pending` proposal from the old session never leak into the next one.
+	 */
+	async resetForSessionSwitch(): Promise<void> {
+		await this.#resetInternal(true);
+		const session = this.#deps.session;
+		if (!session.planYoloConfigured) {
+			const last = session.sessionManager.getBranch().findLast(entry => entry.type === "mode_change");
+			if (last?.type === "mode_change" && last.mode === "plan") {
+				session.sessionManager.appendModeChange("none");
+			}
+		}
+	}
+
+	async #resetInternal(forSessionSwitch: boolean): Promise<void> {
+		const session = this.#deps.session;
+		const previous = this.#previousTools;
+		const state = session.getPlanModeState();
+		this.#epoch++;
+		this.#pending = undefined;
+		this.#disarm();
+		if (!previous) {
+			if (!session.planYoloConfigured) {
+				session.setPlanModeState(undefined);
+			}
+			return;
+		}
+		this.#previousTools = undefined;
+		const restoring = leavePlanTools(session, previous);
+		this.#restoring = restoring;
+		try {
+			await restoring;
+		} catch (error) {
+			if (forSessionSwitch) {
+				const sessionId = session.sessionManager.getSessionId();
+				if (sessionId !== previous.sessionId) {
+					session.setPlanModeState({
+						enabled: true,
+						planFilePath: DEFAULT_PLAN_FILE_URL,
+						workflow: state?.workflow ?? "parallel",
+						reentry: false,
+					});
+					session.sessionManager.appendModeChange("plan", { planFilePath: DEFAULT_PLAN_FILE_URL });
+					this.#previousTools = { ...previous, sessionId };
+					this.#arm();
+				}
+			} else {
+				this.#previousTools = previous;
+				this.#arm();
+			}
+			throw error;
+		} finally {
+			if (this.#restoring === restoring) this.#restoring = undefined;
+		}
 	}
 
 	#arm(): void {
@@ -238,11 +368,8 @@ export class RpcPlanApprovalController {
 				throw new Error("Saving a plan requires an absolute savePath");
 			}
 			await fs.writeFile(savePath, planContent);
-			this.#pending = undefined;
-			session.setPlanModeState(undefined);
-			this.#disarm();
+			await this.leave();
 			try {
-				session.sessionManager.appendModeChange("none");
 				const freshSessionStarted = await session.newSession();
 				return {
 					approved: true,
@@ -262,11 +389,8 @@ export class RpcPlanApprovalController {
 			}
 		}
 
-		// Exit plan mode (session-level subset of TUI #exitPlanMode — see deltas).
-		this.#pending = undefined;
-		session.setPlanModeState(undefined);
-		this.#disarm();
-		session.sessionManager.appendModeChange("none");
+		// Exit plan mode, restoring any swapped tools and journaling `mode_change: "none"`.
+		await this.leave(planFilePath);
 
 		if (option === "execute") {
 			// Fresh session carrying the session-local artifacts forward, mirroring

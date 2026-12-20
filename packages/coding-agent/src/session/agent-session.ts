@@ -410,6 +410,7 @@ import {
 	asyncJobSnapshot,
 	asyncJobTree,
 	cancelOwnedAsyncJob,
+	cancelTreeAsyncJob,
 	inspectAsyncJob,
 	requestJobTreeCaptions,
 	runningJobWidgets,
@@ -4692,6 +4693,12 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	cancelAsyncJob(id: string): boolean {
 		const manager = this.#asyncJobManager;
 		return manager !== undefined && cancelOwnedAsyncJob(manager, this.#agentId, id);
+	}
+
+	/** Cancel a running async job in this session's job tree (including descendant subagents). */
+	cancelTreeAsyncJob(id: string): boolean {
+		const manager = this.#asyncJobManager;
+		return manager !== undefined && cancelTreeAsyncJob(manager, this.#agentId, id);
 	}
 
 	/**

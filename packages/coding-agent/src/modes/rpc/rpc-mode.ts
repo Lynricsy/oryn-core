@@ -14,7 +14,13 @@
 import * as fs from "node:fs";
 import * as path from "node:path";
 import { type AgentMessage, type AgentTool, agentPauseGate, ThinkingLevel } from "@oh-my-pi/pi-agent-core";
-import { type Api, type AudioContent, type ImageContent, type Model, PASTE_CODE_LOGIN_PROVIDERS } from "@oh-my-pi/pi-ai";
+import {
+	type Api,
+	type AudioContent,
+	type ImageContent,
+	type Model,
+	PASTE_CODE_LOGIN_PROVIDERS,
+} from "@oh-my-pi/pi-ai";
 import { LoginCancelledError, OAuthError } from "@oh-my-pi/pi-ai/error";
 import { getOAuthProviders, isLoginListed } from "@oh-my-pi/pi-ai/oauth";
 import { toolWireSchema } from "@oh-my-pi/pi-ai/utils/schema";
@@ -29,7 +35,6 @@ import { resolveRoleChain } from "../../config/model-resolver";
 import { roleCandidatePool } from "../../config/model-roles";
 import { lookup as lookupSetting } from "../../config/registry";
 import { resolveConfigHeaders } from "../../config/resolve-config-value";
-import { clearPluginRootsAndCaches, resolveActiveProjectRegistryPath } from "../../discovery/helpers";
 import { COMPUTER_PRELUDE } from "../../eval/mentionable-preludes";
 import { isUnsafeSecretName } from "../../secrets/detect";
 import { generateEphemeralSecretId, normalizeSecretId } from "../../secrets/id";
@@ -2597,9 +2602,16 @@ export async function runRpcMode(session: AgentSession, options: RpcModeOptions 
 		output,
 		onError: err => output(error(undefined, "plan_approval", err.message)),
 	});
-	const setPlanModeUnified = (
+	session.setSessionSwitchReconciler(() => planApprovalController.resetForSessionSwitch());
+	const setPlanModeUnified = async (
 		enabled: boolean,
-	): { ok: true; state: PlanModeState | undefined } | { ok: false; message: string; code?: string } => {
+	): Promise<{ ok: true; state: PlanModeState | undefined } | { ok: false; message: string; code?: string }> => {
+		if (session.planYoloConfigured) {
+			return {
+				ok: false,
+				message: "Plan mode is managed by --plan-yolo for this session.",
+			};
+		}
 		if (enabled && session.restrictToolNames) {
 			return {
 				ok: false,
@@ -2617,14 +2629,10 @@ export async function runRpcMode(session: AgentSession, options: RpcModeOptions 
 			if (goalModeController.state.enabled || goalModeController.state.status === "paused") {
 				return { ok: false, message: "Exit goal mode first." };
 			}
-			session.setPlanModeState({
-				enabled: true,
-				planFilePath: session.getPlanModeState()?.planFilePath ?? "local://PLAN.md",
-			});
+			await planApprovalController.enter({ steerIfStreaming: true });
 		} else {
-			session.setPlanModeState(undefined);
+			await planApprovalController.leave();
 		}
-		planApprovalController.syncArmed();
 		return { ok: true, state: session.getPlanModeState() };
 	};
 	const vibeModeController = new RpcVibeModeController(session);
@@ -3217,7 +3225,9 @@ export async function runRpcMode(session: AgentSession, options: RpcModeOptions 
 			if (event.type === "agent_end") {
 				if (!session.isRunActive) {
 					const last = event.messages.findLast(message => message.role === "assistant");
-					btw.endWorkingSpan(last?.stopReason === "aborted" || last?.stopReason === "error" ? "stopped" : "finished");
+					btw.endWorkingSpan(
+						last?.stopReason === "aborted" || last?.stopReason === "error" ? "stopped" : "finished",
+					);
 				}
 				loopModeController.onAgentEnd();
 			}
@@ -3243,22 +3253,19 @@ export async function runRpcMode(session: AgentSession, options: RpcModeOptions 
 
 		// Mirror print-mode's startup arming, minus the abort-after-proposal hook.
 		if (
+			!session.restrictToolNames &&
+			!session.planYoloConfigured &&
 			cfgPlanDefaultOnStartup.get(session.settings) &&
 			cfgPlanEnabled.get(session.settings) &&
 			!session.sessionManager.getEntries().some(entry => entry.type === "mode_change") &&
 			!session.getPlanModeState()?.enabled
 		) {
 			const planFilePath = session.getPlanReferencePath() || "local://PLAN.md";
-			const previousTools = session.getEnabledToolNames();
-			const planTools = session.hasBuiltInTool("write") ? [...new Set([...previousTools, "write"])] : previousTools;
-			await session.setActiveToolsByName(planTools);
-			session.setPlanModeState({
-				enabled: true,
+			await planApprovalController.enter({
 				planFilePath,
 				workflow: "parallel",
+				steerIfStreaming: false,
 			});
-			session.sessionManager.appendModeChange("plan", { planFilePath });
-			planApprovalController.syncArmed();
 		}
 		session.subscribeCommandMetadataChanged(() => {
 			void emitAvailableCommandsUpdate();
@@ -3492,7 +3499,7 @@ export async function runRpcMode(session: AgentSession, options: RpcModeOptions 
 						setPlanMode: options.headless
 							? undefined
 							: async enabled => {
-									const result = setPlanModeUnified(enabled);
+									const result = await setPlanModeUnified(enabled);
 									if (!result.ok) throw new Error(result.message);
 								},
 						runCommandInBackground: task => {
@@ -3727,7 +3734,11 @@ export async function runRpcMode(session: AgentSession, options: RpcModeOptions 
 					return error(id, "abort_and_prompt", toError(audioError).message);
 				}
 				if (collabController.isGuest && audios?.length) {
-					return error(id, "abort_and_prompt", "Audio attachments are not supported in collaboration guest sessions");
+					return error(
+						id,
+						"abort_and_prompt",
+						"Audio attachments are not supported in collaboration guest sessions",
+					);
 				}
 				loopModeController.pause();
 				if (collabController.sendAbort()) {
@@ -3908,6 +3919,7 @@ export async function runRpcMode(session: AgentSession, options: RpcModeOptions 
 						);
 					}
 					if (!result.cancelled) {
+						planApprovalController.syncArmed();
 						syncPreciseModeFromSession();
 					}
 					return success(id, "navigate_tree", {
@@ -4168,6 +4180,9 @@ export async function runRpcMode(session: AgentSession, options: RpcModeOptions 
 			}
 
 			case "get_session_oauth_accounts": {
+				if (collabController.isGuest) {
+					return success(id, "get_session_oauth_accounts", null);
+				}
 				try {
 					const list = await session.listCurrentProviderOAuthAccounts();
 					if (!list) return success(id, "get_session_oauth_accounts", null);
@@ -4193,6 +4208,13 @@ export async function runRpcMode(session: AgentSession, options: RpcModeOptions 
 			}
 
 			case "set_session_oauth_account": {
+				if (collabController.isGuest) {
+					return error(
+						id,
+						"set_session_oauth_account",
+						"OAuth account pinning is only available on the collaboration host.",
+					);
+				}
 				if (session.isStreaming) {
 					return error(id, "set_session_oauth_account", "Cannot change account pin while streaming.");
 				}
@@ -4693,7 +4715,9 @@ export async function runRpcMode(session: AgentSession, options: RpcModeOptions 
 					}
 					return success(id, "cycle_model", {
 						model: switched.model,
-						thinkingLevel: collabController.guestState?.thinkingLevel ?? session.thinkingLevel,
+						thinkingLevel: collabController.guestState
+							? (collabController.guestState.thinkingLevel ?? ThinkingLevel.Off)
+							: session.thinkingLevel,
 						isScoped: false,
 					});
 				}
@@ -4760,20 +4784,23 @@ export async function runRpcMode(session: AgentSession, options: RpcModeOptions 
 					if (collabController.state.readOnly) {
 						return success(id, "get_model_picker", { rows: [], recent: 0, total: 0 });
 					}
+					const rawQuery = typeof command.query === "string" ? command.query.trim().toLowerCase() : "";
+					if (rawQuery.startsWith("@")) {
+						return success(id, "get_model_picker", { rows: [], recent: 0, total: 0 });
+					}
 					const listed = await collabController.modelControl({ action: "list" });
 					if (listed?.action !== "list") {
 						return error(id, "get_model_picker", "The collaboration host did not return models");
 					}
-					const rawQuery = typeof command.query === "string" ? command.query.trim().toLowerCase() : "";
 					const activeModel = collabController.guestState?.model ?? session.model;
-					const activeLevel =
-						collabController.guestState?.thinkingConfigured ??
-						collabController.guestState?.thinkingLevel ??
-						session.configuredThinkingLevel();
+					const activeLevel = collabController.guestState
+						? (collabController.guestState.thinkingConfigured ??
+							collabController.guestState.thinkingLevel ??
+							ThinkingLevel.Off)
+						: session.configuredThinkingLevel();
 					const contextTokens = collabController.guestState?.contextUsage?.tokens ?? 0;
-					const tokens = rawQuery.startsWith("@") ? [] : rawQuery.split(/\s+/).filter(Boolean);
+					const tokens = rawQuery.split(/\s+/).filter(Boolean);
 					const matched = listed.models.filter(model => {
-						if (rawQuery.startsWith("@")) return false;
 						if (tokens.length === 0) return true;
 						const hay = `${model.provider}/${model.id} ${model.name}`.toLowerCase();
 						return tokens.every(tok => hay.includes(tok));
@@ -4829,15 +4856,22 @@ export async function runRpcMode(session: AgentSession, options: RpcModeOptions 
 					const hostModel = collabController.guestState?.model ?? session.model;
 					const efforts = hostModel ? getSupportedEfforts(hostModel) : [];
 					if (efforts.length === 0) return success(id, "cycle_thinking_level", null);
-					const levels: ThinkingLevel[] = [ThinkingLevel.Off, ...efforts];
-					const current = collabController.guestState?.thinkingLevel ?? session.thinkingLevel ?? ThinkingLevel.Off;
+					const levels: Array<ThinkingLevel | "auto"> = [ThinkingLevel.Off, "auto", ...efforts];
+					const rawCurrent = collabController.guestState
+						? (collabController.guestState.thinkingConfigured ??
+							collabController.guestState.thinkingLevel ??
+							ThinkingLevel.Off)
+						: (session.configuredThinkingLevel() ?? ThinkingLevel.Off);
+					const current = rawCurrent === ThinkingLevel.Inherit ? ThinkingLevel.Off : rawCurrent;
 					const currentIndex = levels.indexOf(current);
 					const next = levels[(currentIndex + 1) % levels.length]!;
 					const result = await collabController.modelControl({ action: "effort", level: next });
 					if (result?.action !== "effort") {
 						return error(id, "cycle_thinking_level", "The collaboration host did not confirm the thinking level");
 					}
-					return success(id, "cycle_thinking_level", { level: result.thinkingLevel ?? next });
+					return success(id, "cycle_thinking_level", {
+						level: result.thinkingConfigured ?? result.thinkingLevel ?? next,
+					});
 				}
 				const level = session.cycleThinkingLevel();
 				if (!level) {
@@ -5242,6 +5276,7 @@ export async function runRpcMode(session: AgentSession, options: RpcModeOptions 
 					const result = await applyRpcSwitchLeaf(session, command, rpcUiContext);
 					askReanswerAwaitingResumeLeafId = result.askReanswerCommitted ? result.activeLeafId : undefined;
 					if (!result.cancelled) {
+						planApprovalController.syncArmed();
 						syncPreciseModeFromSession();
 					}
 					return success(id, "switch_leaf", result);
@@ -5660,6 +5695,7 @@ export async function runRpcMode(session: AgentSession, options: RpcModeOptions 
 					return success(id, "handoff", savedPath ? { savedPath } : null);
 				}
 				await session.compact(command.customInstructions, { mode: "handoff" });
+				planApprovalController.syncArmed();
 				return success(id, "handoff", {});
 			}
 
@@ -6109,12 +6145,13 @@ export async function runRpcMode(session: AgentSession, options: RpcModeOptions 
 					return success(id, command.type, { prefix: "", items: [] });
 				}
 				internalUrlRequest?.abort();
-				const controller = new AbortController();
-				internalUrlRequest = controller;
+				internalUrlRequest = undefined;
 				const token = typeof command.token === "string" ? command.token : "";
 				if (!token || token.length > 1024) {
 					return success(id, command.type, { prefix: "", items: [] });
 				}
+				const controller = new AbortController();
+				internalUrlRequest = controller;
 				try {
 					const suggestions = await getInternalUrlSuggestions(
 						token,
@@ -6127,6 +6164,9 @@ export async function runRpcMode(session: AgentSession, options: RpcModeOptions 
 							activeRepoRoot: session.activeRepoRoot,
 						}),
 					);
+					if (controller.signal.aborted) {
+						return success(id, command.type, { prefix: "", items: [] });
+					}
 					return success(id, command.type, {
 						prefix: suggestions?.prefix ?? "",
 						items:
@@ -6136,6 +6176,11 @@ export async function runRpcMode(session: AgentSession, options: RpcModeOptions 
 								...(item.description ? { description: item.description } : {}),
 							})) ?? [],
 					});
+				} catch (err: unknown) {
+					if (controller.signal.aborted) {
+						return success(id, command.type, { prefix: "", items: [] });
+					}
+					throw err;
 				} finally {
 					if (internalUrlRequest === controller) internalUrlRequest = undefined;
 				}
@@ -6334,7 +6379,10 @@ export async function runRpcMode(session: AgentSession, options: RpcModeOptions 
 			}
 
 			case "set_plan_mode": {
-				const result = setPlanModeUnified(command.enabled);
+				if (collabController.isGuest) {
+					return error(id, "set_plan_mode", "Plan mode can only be changed by the collaboration host.");
+				}
+				const result = await setPlanModeUnified(command.enabled);
 				if (!result.ok) {
 					return error(id, "set_plan_mode", result.message, result.code);
 				}
@@ -6345,6 +6393,9 @@ export async function runRpcMode(session: AgentSession, options: RpcModeOptions 
 			}
 
 			case "plan_approval": {
+				if (collabController.isGuest) {
+					return error(id, "plan_approval", "Plan approval can only be submitted by the collaboration host.");
+				}
 				try {
 					const result = await planApprovalController.resolve(command);
 					return success(id, "plan_approval", result);
@@ -6590,6 +6641,9 @@ export async function runRpcMode(session: AgentSession, options: RpcModeOptions 
 			}
 
 			case "apply_model_preset": {
+				if (collabController.isGuest) {
+					return error(id, "apply_model_preset", "Model presets can only be changed by the collaboration host.");
+				}
 				if (typeof command.name !== "string" || !command.name.trim()) {
 					return error(id, "apply_model_preset", "Preset name must be a non-empty string");
 				}
@@ -6639,6 +6693,9 @@ export async function runRpcMode(session: AgentSession, options: RpcModeOptions 
 			}
 
 			case "clear_model_preset": {
+				if (collabController.isGuest) {
+					return error(id, "clear_model_preset", "Model presets can only be changed by the collaboration host.");
+				}
 				try {
 					const result = await applyModelPreset(session.settings, session, undefined);
 					if (result.kind === "switched" || result.kind === "failed") {
@@ -6876,7 +6933,7 @@ export async function runRpcMode(session: AgentSession, options: RpcModeOptions 
 				if (typeof command.jobId !== "string" || !command.jobId.trim()) {
 					return error(id, command.type, "cancel_job requires a jobId");
 				}
-				return success(id, command.type, { cancelled: session.cancelAsyncJob(command.jobId) });
+				return success(id, command.type, { cancelled: session.cancelTreeAsyncJob(command.jobId) });
 			}
 
 			// =================================================================
