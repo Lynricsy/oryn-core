@@ -51,6 +51,12 @@ export const rpcCommands: readonly RpcCommandSpec[] = [
 		result: { items: "MentionCandidate[]" },
 	},
 	{
+		name: "get_internal_url_candidates",
+		doc: "Complete an internal-URL token (scheme://...) in the current session.",
+		params: { token: "string" },
+		result: { prefix: "string", items: "InternalUrlCandidate[]" },
+	},
+	{
 		name: "review_foreign_config",
 		doc: "Inspect previously inherited configuration, or apply one explicit choice per detected tool.",
 		params: { "choices?": "Record<string, MigrationChoice>" },
@@ -232,6 +238,13 @@ export const rpcCommands: readonly RpcCommandSpec[] = [
 			"text?": "string",
 			truncated: "boolean",
 		},
+	},
+	{
+		name: "cancel_job",
+		doc: "Cancel a running background job by id; returns whether it was cancelled.",
+		params: { jobId: "string" },
+		result: { cancelled: "boolean" },
+		unwrap: "cancelled",
 	},
 	{
 		name: "set_subagent_selection",

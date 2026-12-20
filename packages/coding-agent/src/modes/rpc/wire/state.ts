@@ -14,6 +14,7 @@ export const stateDefs = {
 	MigrationItem: { name: "string", kind: "string" },
 	MigrationSource: { name: "string", items: "MigrationItem[]", notes: "string[]" },
 	MentionCandidate: { value: "string", label: "string", "description?": "string", group: "string" },
+	InternalUrlCandidate: { value: "string", label: "string", "description?": "string" },
 	QueueMode: "'all' | 'one-at-a-time'",
 	InterruptMode: "'immediate' | 'wait'",
 	StreamingBehavior: "'steer' | 'followUp'",

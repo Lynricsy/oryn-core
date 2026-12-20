@@ -419,6 +419,12 @@ export interface MentionCandidate {
 	description?: string;
 }
 
+export interface InternalUrlCandidate {
+	value: string;
+	label: string;
+	description?: string;
+}
+
 export type QueueMode = "all" | "one-at-a-time";
 
 export type InterruptMode = "immediate" | "wait";
@@ -1997,6 +2003,15 @@ export interface GetMentionCandidatesResult {
 	items: MentionCandidate[];
 }
 
+export interface GetInternalUrlCandidatesParams {
+	token: string;
+}
+
+export interface GetInternalUrlCandidatesResult {
+	prefix: string;
+	items: InternalUrlCandidate[];
+}
+
 export interface ReviewForeignConfigParams {
 	choices?: Record<string, MigrationChoice>;
 }
@@ -2175,6 +2190,14 @@ export interface InspectJobOutputResult {
 	streams: JobOutputStream[];
 	truncated: boolean;
 	text?: string;
+}
+
+export interface CancelJobParams {
+	jobId: string;
+}
+
+export interface CancelJobResult {
+	cancelled: boolean;
 }
 
 export interface SetSubagentSelectionParams {
@@ -2487,6 +2510,7 @@ export interface RpcWireCommands {
 	get_gitlab_diff_slice: { params: GetGitlabDiffSliceParams; result: GetGitlabDiffSliceResult };
 	get_workspace_presets: { params: GetWorkspacePresetsParams; result: GetWorkspacePresetsResult };
 	get_mention_candidates: { params: GetMentionCandidatesParams; result: GetMentionCandidatesResult };
+	get_internal_url_candidates: { params: GetInternalUrlCandidatesParams; result: GetInternalUrlCandidatesResult };
 	review_foreign_config: { params: ReviewForeignConfigParams; result: ReviewForeignConfigResult };
 	negotiate_protocol: { params: NegotiateProtocolParams; result: NegotiateProtocolResult };
 	prompt: { params: PromptParams; result: PromptAck };
@@ -2519,6 +2543,7 @@ export interface RpcWireCommands {
 	get_subagent_messages: { params: GetSubagentMessagesParams; result: SubagentMessages };
 	cancel_subagent: { params: CancelSubagentParams; result: CancelSubagentResult };
 	inspect_job_output: { params: InspectJobOutputParams; result: InspectJobOutputResult };
+	cancel_job: { params: CancelJobParams; result: CancelJobResult };
 	set_subagent_selection: { params: SetSubagentSelectionParams; result: SetSubagentSelectionResult };
 	steer_subagent: { params: SteerSubagentParams; result: undefined };
 	live_start: { params: LiveStartParams; result: LiveStartResult };

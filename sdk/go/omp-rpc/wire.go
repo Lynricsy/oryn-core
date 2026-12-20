@@ -2040,6 +2040,29 @@ func (v *MentionCandidate) decodeFrom(raw map[string]json.RawMessage) error {
 	return nil
 }
 
+type InternalUrlCandidate struct {
+	Value       string  `json:"value"`
+	Label       string  `json:"label"`
+	Description *string `json:"description,omitempty"`
+}
+
+func (v *InternalUrlCandidate) UnmarshalJSON(data []byte) error {
+	return decodeWith(data, "InternalUrlCandidate", v.decodeFrom)
+}
+
+func (v *InternalUrlCandidate) decodeFrom(raw map[string]json.RawMessage) error {
+	var out InternalUrlCandidate
+	d := fieldDecoder{raw: raw, owner: "InternalUrlCandidate"}
+	d.required("value", &out.Value)
+	d.required("label", &out.Label)
+	d.optional("description", &out.Description)
+	if d.err != nil {
+		return d.err
+	}
+	*v = out
+	return nil
+}
+
 type QueueMode string
 
 const (
@@ -8905,6 +8928,27 @@ func (v *GetMentionCandidatesResult) decodeFrom(raw map[string]json.RawMessage) 
 	return nil
 }
 
+type GetInternalUrlCandidatesResult struct {
+	Prefix string                 `json:"prefix"`
+	Items  []InternalUrlCandidate `json:"items"`
+}
+
+func (v *GetInternalUrlCandidatesResult) UnmarshalJSON(data []byte) error {
+	return decodeWith(data, "GetInternalUrlCandidatesResult", v.decodeFrom)
+}
+
+func (v *GetInternalUrlCandidatesResult) decodeFrom(raw map[string]json.RawMessage) error {
+	var out GetInternalUrlCandidatesResult
+	d := fieldDecoder{raw: raw, owner: "GetInternalUrlCandidatesResult"}
+	d.required("prefix", &out.Prefix)
+	d.required("items", &out.Items)
+	if d.err != nil {
+		return d.err
+	}
+	*v = out
+	return nil
+}
+
 type ReviewForeignConfigResult struct {
 	Sources []MigrationSource `json:"sources"`
 	Kept    int64             `json:"kept"`
@@ -9193,6 +9237,25 @@ func (v *InspectJobOutputResult) decodeFrom(raw map[string]json.RawMessage) erro
 	d.required("streams", &out.Streams)
 	d.required("truncated", &out.Truncated)
 	d.optional("text", &out.Text)
+	if d.err != nil {
+		return d.err
+	}
+	*v = out
+	return nil
+}
+
+type CancelJobResult struct {
+	Cancelled bool `json:"cancelled"`
+}
+
+func (v *CancelJobResult) UnmarshalJSON(data []byte) error {
+	return decodeWith(data, "CancelJobResult", v.decodeFrom)
+}
+
+func (v *CancelJobResult) decodeFrom(raw map[string]json.RawMessage) error {
+	var out CancelJobResult
+	d := fieldDecoder{raw: raw, owner: "CancelJobResult"}
+	d.required("cancelled", &out.Cancelled)
 	if d.err != nil {
 		return d.err
 	}
@@ -9719,6 +9782,18 @@ func (c Commands) GetMentionCandidates(ctx context.Context, p GetMentionCandidat
 	return out, err
 }
 
+// GetInternalURLCandidatesCommand holds the parameters of "get_internal_url_candidates".
+type GetInternalURLCandidatesCommand struct {
+	Token string `json:"token"`
+}
+
+// GetInternalURLCandidates sends "get_internal_url_candidates": Complete an internal-URL token (scheme://...) in the current session.
+func (c Commands) GetInternalURLCandidates(ctx context.Context, p GetInternalURLCandidatesCommand) (GetInternalUrlCandidatesResult, error) {
+	var out GetInternalUrlCandidatesResult
+	err := c.call(ctx, "get_internal_url_candidates", p, 0, &out)
+	return out, err
+}
+
 // ReviewForeignConfigCommand holds the parameters of "review_foreign_config".
 type ReviewForeignConfigCommand struct {
 	Choices map[string]MigrationChoice `json:"choices,omitempty"`
@@ -10070,6 +10145,18 @@ func (c Commands) InspectJobOutput(ctx context.Context, p InspectJobOutputComman
 	var out InspectJobOutputResult
 	err := c.call(ctx, "inspect_job_output", p, 0, &out)
 	return out, err
+}
+
+// CancelJobCommand holds the parameters of "cancel_job".
+type CancelJobCommand struct {
+	JobID string `json:"jobId"`
+}
+
+// CancelJob sends "cancel_job": Cancel a running background job by id; returns whether it was cancelled.
+func (c Commands) CancelJob(ctx context.Context, p CancelJobCommand) (bool, error) {
+	var out CancelJobResult
+	err := c.call(ctx, "cancel_job", p, 0, &out)
+	return out.Cancelled, err
 }
 
 // SetSubagentSelectionCommand holds the parameters of "set_subagent_selection".

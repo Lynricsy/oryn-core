@@ -43,6 +43,17 @@
 				"clientOmit": []
 			},
 			{
+				"name": "get_internal_url_candidates",
+				"doc": "Complete an internal-URL token (scheme://...) in the current session.",
+				"params": "GetInternalUrlCandidatesParams",
+				"result": "GetInternalUrlCandidatesResult",
+				"nullable": false,
+				"unwrap": null,
+				"timeoutMs": null,
+				"completion": null,
+				"clientOmit": []
+			},
+			{
 				"name": "review_foreign_config",
 				"doc": "Inspect previously inherited configuration, or apply one explicit choice per detected tool.",
 				"params": "ReviewForeignConfigParams",
@@ -392,6 +403,17 @@
 				"result": "InspectJobOutputResult",
 				"nullable": false,
 				"unwrap": null,
+				"timeoutMs": null,
+				"completion": null,
+				"clientOmit": []
+			},
+			{
+				"name": "cancel_job",
+				"doc": "Cancel a running background job by id; returns whether it was cancelled.",
+				"params": "CancelJobParams",
+				"result": "CancelJobResult",
+				"nullable": false,
+				"unwrap": "cancelled",
 				"timeoutMs": null,
 				"completion": null,
 				"clientOmit": []
@@ -2568,6 +2590,24 @@
 				"value",
 				"label",
 				"group"
+			]
+		},
+		"InternalUrlCandidate": {
+			"type": "object",
+			"properties": {
+				"value": {
+					"type": "string"
+				},
+				"label": {
+					"type": "string"
+				},
+				"description": {
+					"type": "string"
+				}
+			},
+			"required": [
+				"value",
+				"label"
 			]
 		},
 		"QueueMode": {
@@ -7748,6 +7788,35 @@
 				"items"
 			]
 		},
+		"GetInternalUrlCandidatesParams": {
+			"type": "object",
+			"properties": {
+				"token": {
+					"type": "string"
+				}
+			},
+			"required": [
+				"token"
+			]
+		},
+		"GetInternalUrlCandidatesResult": {
+			"type": "object",
+			"properties": {
+				"prefix": {
+					"type": "string"
+				},
+				"items": {
+					"type": "array",
+					"items": {
+						"$ref": "#/$defs/InternalUrlCandidate"
+					}
+				}
+			},
+			"required": [
+				"prefix",
+				"items"
+			]
+		},
 		"ReviewForeignConfigParams": {
 			"type": "object",
 			"properties": {
@@ -8296,6 +8365,28 @@
 			"required": [
 				"streams",
 				"truncated"
+			]
+		},
+		"CancelJobParams": {
+			"type": "object",
+			"properties": {
+				"jobId": {
+					"type": "string"
+				}
+			},
+			"required": [
+				"jobId"
+			]
+		},
+		"CancelJobResult": {
+			"type": "object",
+			"properties": {
+				"cancelled": {
+					"type": "boolean"
+				}
+			},
+			"required": [
+				"cancelled"
 			]
 		},
 		"SetSubagentSelectionParams": {

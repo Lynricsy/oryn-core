@@ -185,7 +185,8 @@ import { MAX_RPC_FRAME_BYTES, MAX_RPC_REASSEMBLED_BYTES, RpcFrameEncoder } from 
 import { getRpcGitChanges, getRpcGitDiff } from "./rpc-git-diff";
 import { RpcGoalController } from "./rpc-goal";
 import { claimRpcInput, readRpcInputFrames } from "./rpc-input";
-import { RpcPlanApprovalController, RpcPlanController } from "./rpc-plan";
+import type { PlanModeState } from "../../plan-mode/state";
+import { RpcPlanApprovalController } from "./rpc-plan";
 import { DEFAULT_MODEL_PICKER_LIMIT, RpcModelPicker } from "./rpc-model-picker";
 import { thinkingSlider } from "../view-model/overlays/model-picker";
 import { RpcDictationBridge, type RpcDictationControllerFactory } from "./rpc-dictation";
@@ -2510,17 +2511,6 @@ export async function runRpcMode(session: AgentSession, options: RpcModeOptions 
 				response => parseValueDialogResponse(response, undefined),
 			),
 	};
-	// Plan approvals are approval-flagged selects that name the plan file, so the host can open it.
-	const planController = new RpcPlanController(session, (request, signal) =>
-		requestRpcDialog(
-			pendingExtensionRequests,
-			output,
-			{ signal },
-			undefined,
-			{ method: "select", approval: true, ...request },
-			response => parseValueDialogResponse(response, undefined),
-		),
-	);
 	const hostToolBridge = new RpcHostToolBridge(output);
 	const hostUriBridge = new RpcHostUriBridge(output);
 	// Live frames go straight to `output`, so `set_event_filter` (session events only) never drops them.
@@ -2607,6 +2597,36 @@ export async function runRpcMode(session: AgentSession, options: RpcModeOptions 
 		output,
 		onError: err => output(error(undefined, "plan_approval", err.message)),
 	});
+	const setPlanModeUnified = (
+		enabled: boolean,
+	): { ok: true; state: PlanModeState | undefined } | { ok: false; message: string; code?: string } => {
+		if (enabled && session.restrictToolNames) {
+			return {
+				ok: false,
+				message: "Plan mode is unavailable in a tool-free (chat) session.",
+				code: "mode_unavailable_in_chat",
+			};
+		}
+		if (enabled) {
+			if (session.getPreciseModeState()?.enabled) {
+				return { ok: false, message: "Exit precise mode first." };
+			}
+			if (vibeModeController.enabled) {
+				return { ok: false, message: "Exit vibe mode first." };
+			}
+			if (goalModeController.state.enabled || goalModeController.state.status === "paused") {
+				return { ok: false, message: "Exit goal mode first." };
+			}
+			session.setPlanModeState({
+				enabled: true,
+				planFilePath: session.getPlanModeState()?.planFilePath ?? "local://PLAN.md",
+			});
+		} else {
+			session.setPlanModeState(undefined);
+		}
+		planApprovalController.syncArmed();
+		return { ok: true, state: session.getPlanModeState() };
+	};
 	const vibeModeController = new RpcVibeModeController(session);
 	const goalModeController = new RpcGoalModeController({
 		session,
@@ -3238,6 +3258,7 @@ export async function runRpcMode(session: AgentSession, options: RpcModeOptions 
 				workflow: "parallel",
 			});
 			session.sessionManager.appendModeChange("plan", { planFilePath });
+			planApprovalController.syncArmed();
 		}
 		session.subscribeCommandMetadataChanged(() => {
 			void emitAvailableCommandsUpdate();
@@ -3468,7 +3489,12 @@ export async function runRpcMode(session: AgentSession, options: RpcModeOptions 
 							: undefined,
 						signal: builtinAbort.signal,
 						// `--no-ui` hosts show no dialogs, so they cannot approve a plan.
-						setPlanMode: options.headless ? undefined : enabled => planController.setEnabled(enabled),
+						setPlanMode: options.headless
+							? undefined
+							: async enabled => {
+									const result = setPlanModeUnified(enabled);
+									if (!result.ok) throw new Error(result.message);
+								},
 						runCommandInBackground: task => {
 							backgroundedBuiltin = true;
 							shutdownCoordinator.track(task().finally(() => builtinCommandAborts.delete(builtinAbort)));
@@ -4738,12 +4764,13 @@ export async function runRpcMode(session: AgentSession, options: RpcModeOptions 
 					if (listed?.action !== "list") {
 						return error(id, "get_model_picker", "The collaboration host did not return models");
 					}
-					const rawQuery = (command.query ?? "").trim().toLowerCase();
+					const rawQuery = typeof command.query === "string" ? command.query.trim().toLowerCase() : "";
 					const activeModel = collabController.guestState?.model ?? session.model;
 					const activeLevel =
 						collabController.guestState?.thinkingConfigured ??
 						collabController.guestState?.thinkingLevel ??
 						session.configuredThinkingLevel();
+					const contextTokens = collabController.guestState?.contextUsage?.tokens ?? 0;
 					const tokens = rawQuery.startsWith("@") ? [] : rawQuery.split(/\s+/).filter(Boolean);
 					const matched = listed.models.filter(model => {
 						if (rawQuery.startsWith("@")) return false;
@@ -4754,12 +4781,17 @@ export async function runRpcMode(session: AgentSession, options: RpcModeOptions 
 					const rows = matched.slice(0, limit).map(model => {
 						const slider = thinkingSlider(model, activeLevel);
 						const current = activeModel ? routedModelsAreEqual(model, activeModel) : false;
+						const overContext =
+							contextTokens > 0 && typeof model.contextWindow === "number" && model.contextWindow > 0
+								? contextTokens > model.contextWindow
+								: false;
 						return {
 							provider: model.provider,
 							id: model.id,
 							name: model.name,
 							...(slider.disabled ? {} : { thinking: [...slider.steps], thinkingLevel: slider.value }),
 							...(current ? { current: true } : {}),
+							...(overContext ? { overContext: true } : {}),
 						};
 					});
 					return success(id, "get_model_picker", { rows, recent: 0, total: matched.length });
@@ -6073,6 +6105,9 @@ export async function runRpcMode(session: AgentSession, options: RpcModeOptions 
 				});
 			}
 			case "get_internal_url_candidates": {
+				if (collabController.isGuest) {
+					return success(id, command.type, { prefix: "", items: [] });
+				}
 				internalUrlRequest?.abort();
 				const controller = new AbortController();
 				internalUrlRequest = controller;
@@ -6080,25 +6115,30 @@ export async function runRpcMode(session: AgentSession, options: RpcModeOptions 
 				if (!token || token.length > 1024) {
 					return success(id, command.type, { prefix: "", items: [] });
 				}
-				const suggestions = await getInternalUrlSuggestions(
-					token,
-					session.sessionManager.getCwd(),
-					controller.signal,
-					() => ({
-						cwd: session.sessionManager.getCwd(),
-						sessionFile: session.sessionFile,
-						sessionId: session.sessionManager.getSessionId(),
-					}),
-				);
-				return success(id, command.type, {
-					prefix: suggestions?.prefix ?? "",
-					items:
-						suggestions?.items.map(item => ({
-							value: `${item.value} `,
-							label: item.label,
-							...(item.description ? { description: item.description } : {}),
-						})) ?? [],
-				});
+				try {
+					const suggestions = await getInternalUrlSuggestions(
+						token,
+						session.sessionManager.getCwd(),
+						controller.signal,
+						() => ({
+							cwd: session.sessionManager.getCwd(),
+							sessionFile: session.sessionFile,
+							sessionId: session.sessionManager.getSessionId(),
+							activeRepoRoot: session.activeRepoRoot,
+						}),
+					);
+					return success(id, command.type, {
+						prefix: suggestions?.prefix ?? "",
+						items:
+							suggestions?.items.map(item => ({
+								value: `${item.value} `,
+								label: item.label,
+								...(item.description ? { description: item.description } : {}),
+							})) ?? [],
+					});
+				} finally {
+					if (internalUrlRequest === controller) internalUrlRequest = undefined;
+				}
 			}
 			case "get_atom_refs": {
 				const secrets = session.describeSecretWireReferences();
@@ -6294,39 +6334,13 @@ export async function runRpcMode(session: AgentSession, options: RpcModeOptions 
 			}
 
 			case "set_plan_mode": {
-				// Mode arming needs tools the restricted (chat) session does not
-				// have — refuse rather than create a contradictory "plan rules +
-				// no tools" context (I3). Disarming stays allowed.
-				if (command.enabled && session.restrictToolNames) {
-					return error(
-						id,
-						"set_plan_mode",
-						"Plan mode is unavailable in a tool-free (chat) session.",
-						"mode_unavailable_in_chat",
-					);
+				const result = setPlanModeUnified(command.enabled);
+				if (!result.ok) {
+					return error(id, "set_plan_mode", result.message, result.code);
 				}
-				if (command.enabled) {
-					if (session.getPreciseModeState()?.enabled) {
-						return error(id, "set_plan_mode", "Exit precise mode first.");
-					}
-					if (vibeModeController.enabled) {
-						return error(id, "set_plan_mode", "Exit vibe mode first.");
-					}
-					if (goalModeController.state.enabled || goalModeController.state.status === "paused") {
-						return error(id, "set_plan_mode", "Exit goal mode first.");
-					}
-					session.setPlanModeState({
-						enabled: true,
-						planFilePath: "local://PLAN.md",
-					});
-				} else {
-					session.setPlanModeState(undefined);
-				}
-				planApprovalController.syncArmed();
-				const state = session.getPlanModeState();
 				return success(id, "set_plan_mode", {
-					enabled: state?.enabled ?? false,
-					planFilePath: state?.planFilePath,
+					enabled: result.state?.enabled ?? false,
+					planFilePath: result.state?.planFilePath,
 				});
 			}
 
@@ -6856,6 +6870,9 @@ export async function runRpcMode(session: AgentSession, options: RpcModeOptions 
 				return success(id, command.type, output);
 			}
 			case "cancel_job": {
+				if (collabController.isGuest) {
+					return error(id, command.type, "Only the collaboration host can cancel background jobs.");
+				}
 				if (typeof command.jobId !== "string" || !command.jobId.trim()) {
 					return error(id, command.type, "cancel_job requires a jobId");
 				}

@@ -613,6 +613,13 @@ class MentionCandidate:
 
 
 @dataclass(slots=True, frozen=True, kw_only=True)
+class InternalUrlCandidate:
+    value: str
+    label: str
+    description: str | None = None
+
+
+@dataclass(slots=True, frozen=True, kw_only=True)
 class TodoItem:
     content: str
     status: TodoStatus
@@ -2162,6 +2169,12 @@ class GetMentionCandidatesResult:
 
 
 @dataclass(slots=True, frozen=True, kw_only=True)
+class GetInternalUrlCandidatesResult:
+    prefix: str
+    items: tuple[InternalUrlCandidate, ...]
+
+
+@dataclass(slots=True, frozen=True, kw_only=True)
 class ReviewForeignConfigResult:
     sources: tuple[MigrationSource, ...]
     kept: int
@@ -2494,6 +2507,15 @@ def parse_mention_candidate(value: object, path: str = "MentionCandidate") -> Me
         value=required(payload, "value", decode_str, path),
         label=required(payload, "label", decode_str, path),
         group=required(payload, "group", decode_str, path),
+        description=optional(payload, "description", decode_str, path),
+    )
+
+
+def parse_internal_url_candidate(value: object, path: str = "InternalUrlCandidate") -> InternalUrlCandidate:
+    payload = expect_object(value, path)
+    return InternalUrlCandidate(
+        value=required(payload, "value", decode_str, path),
+        label=required(payload, "label", decode_str, path),
         description=optional(payload, "description", decode_str, path),
     )
 
@@ -4153,6 +4175,14 @@ def parse_get_mention_candidates_result(value: object, path: str = "GetMentionCa
     )
 
 
+def parse_get_internal_url_candidates_result(value: object, path: str = "GetInternalUrlCandidatesResult") -> GetInternalUrlCandidatesResult:
+    payload = expect_object(value, path)
+    return GetInternalUrlCandidatesResult(
+        prefix=required(payload, "prefix", decode_str, path),
+        items=required(payload, "items", array(parse_internal_url_candidate), path),
+    )
+
+
 def parse_review_foreign_config_result(value: object, path: str = "ReviewForeignConfigResult") -> ReviewForeignConfigResult:
     payload = expect_object(value, path)
     return ReviewForeignConfigResult(
@@ -4416,6 +4446,12 @@ class WireClient:
         params["token"] = token
         return parse_get_mention_candidates_result(self._command("get_mention_candidates", params), "get_mention_candidates")
 
+    def get_internal_url_candidates(self, token: str) -> GetInternalUrlCandidatesResult:
+        """Complete an internal-URL token (scheme://...) in the current session."""
+        params: dict[str, object] = {}
+        params["token"] = token
+        return parse_get_internal_url_candidates_result(self._command("get_internal_url_candidates", params), "get_internal_url_candidates")
+
     def review_foreign_config(self, choices: dict[str, MigrationChoice] | None = None) -> ReviewForeignConfigResult:
         """Inspect previously inherited configuration, or apply one explicit choice per detected tool."""
         params: dict[str, object] = {}
@@ -4594,6 +4630,12 @@ class WireClient:
         if stream_id is not None:
             params["streamId"] = stream_id
         return parse_inspect_job_output_result(self._command("inspect_job_output", params), "inspect_job_output")
+
+    def cancel_job(self, job_id: str) -> bool:
+        """Cancel a running background job by id; returns whether it was cancelled."""
+        params: dict[str, object] = {}
+        params["jobId"] = job_id
+        return required(expect_object(self._command("cancel_job", params), "cancel_job"), "cancelled", decode_bool, "cancel_job")
 
     def set_subagent_selection(self, subagent_id: str, field: Literal["model", "effort"], value: str) -> SetSubagentSelectionResult:
         """Change a live child agent's model via a permitted agent kind, or set its effort."""
@@ -5320,6 +5362,7 @@ __all__ = [
     "FormTextField",
     "FormUiRequest",
     "GetGitlabDiffSliceResult",
+    "GetInternalUrlCandidatesResult",
     "GetMentionCandidatesResult",
     "GetSessionLeaseResult",
     "GetWorkspacePresetsResult",
@@ -5336,6 +5379,7 @@ __all__ = [
     "ImageContent",
     "InputUiRequest",
     "InspectJobOutputResult",
+    "InternalUrlCandidate",
     "InterruptMode",
     "IrcMessageEvent",
     "JobOutputStream",
@@ -5561,6 +5605,7 @@ __all__ = [
     "parse_form_text_field",
     "parse_form_ui_request",
     "parse_get_gitlab_diff_slice_result",
+    "parse_get_internal_url_candidates_result",
     "parse_get_mention_candidates_result",
     "parse_get_session_lease_result",
     "parse_get_workspace_presets_result",
@@ -5575,6 +5620,7 @@ __all__ = [
     "parse_image_content",
     "parse_input_ui_request",
     "parse_inspect_job_output_result",
+    "parse_internal_url_candidate",
     "parse_irc_message_event",
     "parse_job_output_stream",
     "parse_line_range",

@@ -2815,6 +2815,14 @@ pub struct MentionCandidate {
 	pub description: Option<String>,
 }
 
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct InternalUrlCandidate {
+	pub value: String,
+	pub label: String,
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	pub description: Option<String>,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum QueueMode {
 	#[serde(rename = "all")]
@@ -6094,6 +6102,17 @@ pub struct GetMentionCandidatesResult {
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct GetInternalUrlCandidatesParams {
+	pub token: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct GetInternalUrlCandidatesResult {
+	pub prefix: String,
+	pub items: Vec<InternalUrlCandidate>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ReviewForeignConfigParams {
 	#[serde(default, skip_serializing_if = "Option::is_none")]
 	pub choices: Option<BTreeMap<String, MigrationChoice>>,
@@ -6342,6 +6361,17 @@ pub struct InspectJobOutputResult {
 	pub truncated: bool,
 	#[serde(default, skip_serializing_if = "Option::is_none")]
 	pub text: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct CancelJobParams {
+	#[serde(rename = "jobId")]
+	pub job_id: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct CancelJobResult {
+	pub cancelled: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -7582,6 +7612,22 @@ impl Command for GetMentionCandidatesCommand {
 	}
 }
 
+/// Complete an internal-URL token (scheme://...) in the current session.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct GetInternalUrlCandidatesCommand {
+	pub token: String,
+}
+
+impl Command for GetInternalUrlCandidatesCommand {
+	const NAME: &'static str = "get_internal_url_candidates";
+	const TIMEOUT_MS: Option<u64> = None;
+	type Output = GetInternalUrlCandidatesResult;
+
+	fn decode(data: Option<Value>) -> Result<Self::Output, serde_json::Error> {
+		serde_json::from_value::<GetInternalUrlCandidatesResult>(data.unwrap_or_else(|| Value::Object(Map::new())))
+	}
+}
+
 /// Inspect previously inherited configuration, or apply one explicit choice per detected tool.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
 pub struct ReviewForeignConfigCommand {
@@ -8131,6 +8177,23 @@ impl Command for InspectJobOutputCommand {
 
 	fn decode(data: Option<Value>) -> Result<Self::Output, serde_json::Error> {
 		serde_json::from_value::<InspectJobOutputResult>(data.unwrap_or_else(|| Value::Object(Map::new())))
+	}
+}
+
+/// Cancel a running background job by id; returns whether it was cancelled.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct CancelJobCommand {
+	#[serde(rename = "jobId")]
+	pub job_id: String,
+}
+
+impl Command for CancelJobCommand {
+	const NAME: &'static str = "cancel_job";
+	const TIMEOUT_MS: Option<u64> = None;
+	type Output = bool;
+
+	fn decode(data: Option<Value>) -> Result<Self::Output, serde_json::Error> {
+		serde_json::from_value::<CancelJobResult>(data.unwrap_or_else(|| Value::Object(Map::new()))).map(|result| result.cancelled)
 	}
 }
 
