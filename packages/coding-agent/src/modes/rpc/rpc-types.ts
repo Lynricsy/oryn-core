@@ -27,6 +27,7 @@ import type { RichText } from "@oh-my-pi/pi-wire";
 import type {
 	AssistantMessage,
 	AssistantMessageEvent,
+	AudioContent,
 	Effort,
 	ImageContent,
 	Model,
@@ -52,7 +53,7 @@ import type { GoalModeState } from "../../goals/state";
 import type { MemoryListEditResult } from "../../memories";
 import type { MemoryOverview } from "../../memories/workbench";
 import type { MemoryBackendId } from "../../memory-backend/types";
-import type { AgentSessionEvent, SessionStats } from "../../session/agent-session";
+import type { AdvisorStatusOverviewEntry, AgentSessionEvent, SessionStats } from "../../session/agent-session";
 import type { PendingColdCompaction } from "../../session/compaction/types";
 import type { ScheduledPrompt } from "../../session/scheduled-prompts";
 import type {
@@ -112,10 +113,11 @@ export type RpcCommand =
 			type: "prompt";
 			message: string;
 			images?: ImageContent[];
+			audios?: AudioContent[];
 			streamingBehavior?: "steer" | "followUp";
 	  }
-	| { id?: string; type: "steer"; message: string; images?: ImageContent[] }
-	| { id?: string; type: "follow_up"; message: string; images?: ImageContent[] }
+	| { id?: string; type: "steer"; message: string; images?: ImageContent[]; audios?: AudioContent[] }
+	| { id?: string; type: "follow_up"; message: string; images?: ImageContent[]; audios?: AudioContent[] }
 	| {
 			id?: string;
 			type: "remove_queued_message";
@@ -129,6 +131,7 @@ export type RpcCommand =
 			type: "abort_and_prompt";
 			message: string;
 			images?: ImageContent[];
+			audios?: AudioContent[];
 	  }
 	| { id?: string; type: "abort_and_restore_queue" }
 	| { id?: string; type: "abort_and_deliver_queue" }
@@ -196,7 +199,7 @@ export type RpcCommand =
 			fromByte?: number;
 	  }
 	| { id?: string; type: "cancel_subagent"; subagentId: string }
-	| { id?: string; type: "steer_subagent"; subagentId: string; message: string }
+	| { id?: string; type: "steer_subagent"; subagentId: string; message: string; images?: ImageContent[] }
 	| { id?: string; type: "set_subagent_selection"; subagentId: string; field: "model" | "effort"; value: string }
 	// Live voice (GPT live bound to this session)
 	| { id?: string; type: "live_start"; voice?: string; instructions?: string }
@@ -373,7 +376,7 @@ export type RpcCommand =
 			sessionPath?: string;
 	  }
 	| { id?: string; type: "set_entry_label"; entryId: string; label?: string }
-	| { id?: string; type: "handoff"; customInstructions?: string }
+	| { id?: string; type: "handoff"; customInstructions?: string; local?: boolean }
 
 	// Messages
 	| { id?: string; type: "get_messages" }
@@ -402,6 +405,7 @@ export type RpcCommand =
 	| { id?: string; type: "get_settings_schema" }
 	| { id?: string; type: "review_foreign_config"; choices?: Record<string, "copy" | "symlink" | "skip"> }
 	| { id?: string; type: "get_mention_candidates"; token: string; lock?: OrynMentionLock }
+	| { id?: string; type: "get_internal_url_candidates"; token: string }
 	| { id?: string; type: "get_atom_refs" }
 	| { id?: string; type: "get_secrets" }
 	| { id?: string; type: "save_secret"; name?: string; value: string; ephemeral?: boolean; overwrite?: boolean }
@@ -505,6 +509,7 @@ export type RpcCommand =
 	| { id?: string; type: "share_session"; snapshotId?: string }
 	| { id?: string; type: "get_jobs" }
 	| { id?: string; type: "inspect_job_output"; jobId: string; streamId?: string }
+	| { id?: string; type: "cancel_job"; jobId: string }
 
 	// One-shot session actions (TUI /prewalk /fresh /shake /reload-plugins
 	// /force parity). set_force_tool takes exactly one of `tool` (force the
@@ -786,6 +791,7 @@ export type RpcCommand =
 
 	// Side questions (/btw); answers stream as `btw_delta` / `btw_record` frames
 	| { id?: string; type: "btw"; question: string; recordId?: string; inject?: boolean; images?: ImageContent[] }
+	| { id?: string; type: "btw_aside"; question: string; images?: ImageContent[] }
 	| { id?: string; type: "btw_cancel"; recordId?: string }
 	| { id?: string; type: "btw_inject"; recordId: string }
 	| { id?: string; type: "btw_steer"; recordId: string }
@@ -828,6 +834,8 @@ export interface RpcSessionState {
 	steeringMode: "all" | "one-at-a-time";
 	followUpMode: "all" | "one-at-a-time";
 	interruptMode: "immediate" | "wait";
+	/** Where messages sent while the agent works go: `steer` interrupts main; `aside` answers in a run-scoped side conversation. */
+	steeringTarget?: "steer" | "aside";
 	/** Texts that, submitted alone, are the continue shortcut (`resume`) rather than a prompt. */
 	continueShortcuts: string[];
 	sessionFile?: string;
@@ -838,14 +846,22 @@ export interface RpcSessionState {
 	autoRetryEnabled: boolean;
 	fastModeEnabled: boolean;
 	fastModeActive: boolean;
-	/** 当前模型能开启 `/fast`（priority 档位）。 */
-	fastModeSupported: boolean;
 	/** 当前模型能开启 `/fast ultra`（OpenAI `ultrafast` 档位）。 */
 	ultrafastSupported: boolean;
 	/** `/fast ultra` 对当前模型已开启。 */
 	ultrafastEnabled: boolean;
 	/** Fast mode runs at the model's Ultrafast tier; absent from hosts that predate it. */
 	fastModeUltrafast?: boolean;
+	/** Plan mode is on; `/plan on` and `/plan off` switch it. */
+	planModeEnabled: boolean;
+	/** Turning Fast on for the active model changes its requests, otherwise `set_fast_mode` refuses to enable it. An Anthropic-compatible host supports it when its resolved compat marks it first-party (`firstPartyProvider`); a model whose compat forces Fast (`fastMode`) reports no support. Turning Fast off does not depend on it: `fastModeEnabled` can stay true on a model without support. */
+	fastModeSupported?: boolean;
+	/** Larger context windows are on (`/extended-context`). */
+	extendedContextEnabled: boolean;
+	/** Computer use is loaded in this session (`/computer`). */
+	computerActive: boolean;
+	/** `dictation_start` can start: speech-to-text is on (`stt.enabled`) and, in offline mode, a `modelRoles.dictation` model matches the session provider. */
+	dictationAvailable: boolean;
 	/** `/slow` applies to the active model (flex tier on OpenAI/Google, low priority on Claude subscriptions). */
 	slowModeSupported: boolean;
 	/** `/slow` is on for the active model; always `false` when `slowModeSupported` is `false`. */
@@ -859,6 +875,10 @@ export interface RpcSessionState {
 	usageLimit?: UsageLimitState;
 	/** Effective sampling values and session-scoped overrides (`/sampling`). */
 	sampling?: RpcSamplingState;
+	/** The advisor setting is on for this session, even when no advisor model resolved. */
+	advisorEnabled: boolean;
+	/** Every configured advisor, including ones without a live runtime; empty while `advisorEnabled` is false. An entry with `model` has a live runtime attached (it can still report `error` or `quota_exhausted`); without `model` it cannot review. */
+	advisors: Array<Pick<AdvisorStatusOverviewEntry, "name" | "status" | "model">>;
 	tokensPerSecond: number | null;
 	messageCount: number;
 	queuedMessageCount: number;
@@ -891,8 +911,6 @@ export interface RpcSessionState {
 	compactionCount?: number;
 	/** Pending session-scoped scheduled prompts (`/schedule`), soonest first. */
 	scheduledPrompts?: readonly ScheduledPrompt[];
-	/** Whether plan mode is currently enabled. */
-	planModeEnabled: boolean;
 	/** Oryn：支持精准模式的内核即使关闭也返回 false，旧版没有该字段。 */
 	preciseModeEnabled?: boolean;
 	/** Deferred cold-resume or model-switch compaction queued for the next user turn, if any. */
@@ -1292,8 +1310,12 @@ export interface RpcRemoveQueuedMessageResult {
 	removed: boolean;
 	/** The removed message's images, so the client can restore them with its text. */
 	images?: ImageContent[];
+	/** The removed message's audio attachments, so the client can restore them with its text. */
+	audios?: AudioContent[];
 	/** Set when the images exceeded the transport limit and were omitted; the removal still happened. */
 	imagesDropped?: true;
+	/** Set when the audio attachments exceeded the transport limit and were omitted; the removal still happened. */
+	audiosDropped?: true;
 }
 
 /** `abort_and_restore_queue` result: the user-authored queued input withdrawn before the abort, oldest first. */
@@ -1302,6 +1324,8 @@ export interface RpcAbortAndRestoreQueueResult {
 	followUp: RestoredQueuedMessage[];
 	/** Set when the full result exceeded the transport limit and every entry's `images` was omitted. */
 	imagesDropped?: true;
+	/** Set when the full result exceeded the transport limit and every entry's `audios` was omitted. */
+	audiosDropped?: true;
 	/** Set when even the text-only result exceeded the limit: only an oldest-first prefix is listed. */
 	truncated?: true;
 }
@@ -1446,6 +1470,10 @@ export interface RpcUsageReport {
 	account?: string;
 	/** Saved rate-limit resets available to redeem, when reported. */
 	resetCreditsAvailable?: number;
+	/** Provider-reported plan metadata (e.g. Stencil `omp pass` / `Max` subscription tier). */
+	metadata?: {
+		subscriptionPlan?: string;
+	};
 }
 
 /** Local session token/cost tallies (fallback when no provider usage API). */
@@ -2671,6 +2699,13 @@ export type RpcResponse =
 	| {
 			id?: string;
 			type: "response";
+			command: "get_internal_url_candidates";
+			success: true;
+			data: { prefix: string; items: { value: string; label: string; description?: string }[] };
+	  }
+	| {
+			id?: string;
+			type: "response";
 			command: "review_foreign_config";
 			success: true;
 			data: {
@@ -3768,6 +3803,7 @@ export type RpcResponse =
 			data: RpcJobsResult;
 	  }
 	| { id?: string; type: "response"; command: "inspect_job_output"; success: true; data: RpcJobOutput }
+	| { id?: string; type: "response"; command: "cancel_job"; success: true; data: { cancelled: boolean } }
 
 	// One-shot session actions
 	| {
@@ -4211,6 +4247,13 @@ export type RpcResponse =
 
 	// Side questions (/btw)
 	| { id?: string; type: "response"; command: "btw"; success: true; data: { record: RpcBtwHistoryRecord } }
+	| {
+			id?: string;
+			type: "response";
+			command: "btw_aside";
+			success: true;
+			data: { accepted: boolean; asideId?: string };
+	  }
 	| { id?: string; type: "response"; command: "btw_cancel"; success: true; data: { cancelled: boolean } }
 	| { id?: string; type: "response"; command: "btw_inject"; success: true; data: { sent: boolean; reason?: string } }
 	| { id?: string; type: "response"; command: "btw_steer"; success: true; data: { sent: boolean; reason?: string } }
@@ -4293,6 +4336,51 @@ export interface RpcBtwRecordFrame {
 	record: RpcBtwHistoryRecord;
 	/** Steering prompt from the `<inject>` block of a completed turn asked with `inject: true`. */
 	inject?: string;
+	/** False when this record belongs to a non-branchable aside span turn. */
+	branchable?: boolean;
+}
+
+/** Lifecycle state of a mid-turn aside card (`steeringTarget: aside`). */
+export type RpcBtwAsideStatus = "running" | "complete" | "cancelled" | "error" | "interrupted";
+
+/** Where an aside turn's `<inject>` request to the main agent stands. */
+export type RpcBtwAsideDelivery = "sending" | "sent" | "failed";
+
+/** What became of an aside message the side answer did not settle. */
+export type RpcBtwAsideHandBack = "agent" | "editor";
+
+/** Snapshot of one mid-turn aside turn streamed into the transcript. */
+export interface RpcBtwAsideState {
+	id: string;
+	recordId?: string;
+	question: string;
+	images?: ImageContent[];
+	answer: string;
+	status: RpcBtwAsideStatus;
+	error?: string;
+	delivery?: RpcBtwAsideDelivery;
+	handBack?: RpcBtwAsideHandBack;
+	/** Steering text passed to main as `btw-inject`, so hosts can avoid duplicating the card. */
+	injectedText?: string;
+}
+
+/** Lifecycle snapshot for one mid-turn aside card (`steeringTarget: aside`). */
+export interface RpcBtwAsideFrame {
+	type: "btw_aside";
+	aside: RpcBtwAsideState;
+}
+
+/** Incremental answer text appended to a streaming aside card. */
+export interface RpcBtwAsideDeltaFrame {
+	type: "btw_aside_delta";
+	asideId: string;
+	delta: string;
+}
+
+/** Unjudged aside messages handed back to the host composer when the main run stopped or errored. */
+export interface RpcBtwAsideRestoreFrame {
+	type: "btw_aside_restore";
+	messages: readonly { text: string; images?: ImageContent[] }[];
 }
 
 /** How the host used the composer prediction it was offered. */
@@ -4447,6 +4535,8 @@ export type RpcExtensionUIRequest =
 			toolCallId?: string;
 			/** On a tool approval of a call dispatched from an eval cell or `bash` tool command: the id of that enclosing call. */
 			parentToolCallId?: string;
+			/** Absolute path of the plan a plan approval asks about; hosts can open it for review. Omitted otherwise. */
+			planFilePath?: string;
 			timeout?: number;
 	  }
 	| {
@@ -4573,6 +4663,7 @@ export type RpcExtensionUIRequest =
 			sessionId?: string;
 			text: string;
 			images?: ImageContent[];
+			audios?: AudioContent[];
 			prepend?: boolean;
 	  }
 	| {

@@ -43,6 +43,17 @@
 				"clientOmit": []
 			},
 			{
+				"name": "get_internal_url_candidates",
+				"doc": "Complete an internal-URL token (scheme://...) in the current session.",
+				"params": "GetInternalUrlCandidatesParams",
+				"result": "GetInternalUrlCandidatesResult",
+				"nullable": false,
+				"unwrap": null,
+				"timeoutMs": null,
+				"completion": null,
+				"clientOmit": []
+			},
+			{
 				"name": "review_foreign_config",
 				"doc": "Inspect previously inherited configuration, or apply one explicit choice per detected tool.",
 				"params": "ReviewForeignConfigParams",
@@ -491,6 +502,17 @@
 				"result": "InspectJobOutputResult",
 				"nullable": false,
 				"unwrap": null,
+				"timeoutMs": null,
+				"completion": null,
+				"clientOmit": []
+			},
+			{
+				"name": "cancel_job",
+				"doc": "Cancel a running background job by id; returns whether it was cancelled.",
+				"params": "CancelJobParams",
+				"result": "CancelJobResult",
+				"nullable": false,
+				"unwrap": "cancelled",
 				"timeoutMs": null,
 				"completion": null,
 				"clientOmit": []
@@ -959,7 +981,7 @@
 			},
 			{
 				"name": "handoff",
-				"doc": "Hand the conversation off to a fresh session; null when no handoff was produced.",
+				"doc": "Hand the conversation off to a fresh session, or with `local` save a model-free brief and keep the session; null when no handoff was produced.",
 				"params": "HandoffParams",
 				"result": "HandoffResult",
 				"nullable": true,
@@ -2697,6 +2719,24 @@
 				"group"
 			]
 		},
+		"InternalUrlCandidate": {
+			"type": "object",
+			"properties": {
+				"value": {
+					"type": "string"
+				},
+				"label": {
+					"type": "string"
+				},
+				"description": {
+					"type": "string"
+				}
+			},
+			"required": [
+				"value",
+				"label"
+			]
+		},
 		"QueueMode": {
 			"enum": [
 				"all",
@@ -3090,6 +3130,53 @@
 			],
 			"description": "Oryn (rpc-ui): idle-compaction plan, so a host can hold off suspending the process until it is done."
 		},
+		"AdvisorStatus": {
+			"enum": [
+				"running",
+				"paused",
+				"quota_exhausted",
+				"error",
+				"no_model"
+			],
+			"type": "string",
+			"description": "`paused`: turned off in the advisor roster (`enabled: false`). The process-wide `/pause` gate is not an advisor status."
+		},
+		"AdvisorModel": {
+			"type": "object",
+			"properties": {
+				"provider": {
+					"type": "string"
+				},
+				"id": {
+					"type": "string"
+				}
+			},
+			"required": [
+				"provider",
+				"id"
+			],
+			"description": "The model an advisor runs on, by provider and id only; transport fields such as headers are never sent."
+		},
+		"AdvisorInfo": {
+			"type": "object",
+			"properties": {
+				"name": {
+					"type": "string"
+				},
+				"status": {
+					"$ref": "#/$defs/AdvisorStatus"
+				},
+				"model": {
+					"$ref": "#/$defs/AdvisorModel",
+					"description": "The model that reviews the turns. Present exactly when a live runtime is attached, including while `status` is `error` or `quota_exhausted`, where the advisor cannot review; absent when no runtime is attached."
+				}
+			},
+			"required": [
+				"name",
+				"status"
+			],
+			"description": "One configured advisor: its name, runtime status, and resolved model."
+		},
 		"SessionState": {
 			"type": "object",
 			"properties": {
@@ -3162,11 +3249,6 @@
 					"type": "boolean",
 					"default": false
 				},
-				"fastModeSupported": {
-					"type": "boolean",
-					"description": "`/fast` (the `priority` tier) applies to the active model.",
-					"default": false
-				},
 				"ultrafastSupported": {
 					"type": "boolean",
 					"description": "`/fast ultra` (the OpenAI `ultrafast` tier) applies to the active model.",
@@ -3179,6 +3261,30 @@
 				},
 				"fastModeUltrafast": {
 					"type": "boolean",
+					"default": false
+				},
+				"planModeEnabled": {
+					"type": "boolean",
+					"description": "Plan mode is on; `/plan on` and `/plan off` switch it.",
+					"default": false
+				},
+				"fastModeSupported": {
+					"type": "boolean",
+					"description": "Turning Fast on for the active model changes its requests, otherwise `set_fast_mode` refuses to enable it. An Anthropic-compatible host supports it when its resolved compat marks it first-party (`firstPartyProvider`); a model whose compat forces Fast (`fastMode`) sends it on every request, so it reports no support. Turning Fast off does not depend on it: `fastModeEnabled` can stay true on a model without support. Absent from hosts that predate it, where support is unknown."
+				},
+				"extendedContextEnabled": {
+					"type": "boolean",
+					"description": "Larger context windows are on (`/extended-context`).",
+					"default": false
+				},
+				"computerActive": {
+					"type": "boolean",
+					"description": "Computer use is loaded in this session (`/computer`).",
+					"default": false
+				},
+				"dictationAvailable": {
+					"type": "boolean",
+					"description": "`dictation_start` can start: speech-to-text is on (`stt.enabled`) and, in offline mode, a `modelRoles.dictation` model matches the session provider.",
 					"default": false
 				},
 				"slowModeSupported": {
@@ -3198,6 +3304,19 @@
 				"usageLimit": {
 					"$ref": "#/$defs/UsageLimitState",
 					"description": "Usage-limit stage of the active model's account; absent outside wrap-up and low priority."
+				},
+				"advisorEnabled": {
+					"type": "boolean",
+					"description": "The advisor setting is on for this session, even when no advisor model resolved.",
+					"default": false
+				},
+				"advisors": {
+					"type": "array",
+					"items": {
+						"$ref": "#/$defs/AdvisorInfo"
+					},
+					"description": "Every configured advisor, including ones without a live runtime; empty while `advisorEnabled` is false.",
+					"default": []
 				},
 				"tokensPerSecond": {
 					"anyOf": [
@@ -6263,6 +6382,10 @@
 					"type": "string",
 					"description": "On a tool approval of a call dispatched from an eval cell or `bash` tool command: the id of that enclosing call."
 				},
+				"planFilePath": {
+					"type": "string",
+					"description": "Absolute path of the plan a plan approval asks about; hosts can open it for review. Omitted otherwise."
+				},
 				"timeout": {
 					"type": "integer"
 				}
@@ -7843,6 +7966,35 @@
 				"items"
 			]
 		},
+		"GetInternalUrlCandidatesParams": {
+			"type": "object",
+			"properties": {
+				"token": {
+					"type": "string"
+				}
+			},
+			"required": [
+				"token"
+			]
+		},
+		"GetInternalUrlCandidatesResult": {
+			"type": "object",
+			"properties": {
+				"prefix": {
+					"type": "string"
+				},
+				"items": {
+					"type": "array",
+					"items": {
+						"$ref": "#/$defs/InternalUrlCandidate"
+					}
+				}
+			},
+			"required": [
+				"prefix",
+				"items"
+			]
+		},
 		"ReviewForeignConfigParams": {
 			"type": "object",
 			"properties": {
@@ -8594,6 +8746,28 @@
 				"truncated"
 			]
 		},
+		"CancelJobParams": {
+			"type": "object",
+			"properties": {
+				"jobId": {
+					"type": "string"
+				}
+			},
+			"required": [
+				"jobId"
+			]
+		},
+		"CancelJobResult": {
+			"type": "object",
+			"properties": {
+				"cancelled": {
+					"type": "boolean"
+				}
+			},
+			"required": [
+				"cancelled"
+			]
+		},
 		"SetSubagentSelectionParams": {
 			"type": "object",
 			"properties": {
@@ -8639,6 +8813,13 @@
 				},
 				"message": {
 					"type": "string"
+				},
+				"images": {
+					"type": "array",
+					"items": {
+						"$ref": "#/$defs/ImageContent"
+					},
+					"description": "Images attached to the message."
 				}
 			},
 			"required": [
@@ -9261,6 +9442,9 @@
 			"properties": {
 				"customInstructions": {
 					"type": "string"
+				},
+				"local": {
+					"type": "boolean"
 				}
 			}
 		},
@@ -9476,7 +9660,7 @@
 				},
 				"inject": {
 					"type": "boolean",
-					"description": "Ask for a steering prompt for the main session in an `<inject>` block (the TUI's `btw.inject`); applies to this turn. Omitted: the `btw.inject` setting decides."
+					"description": "Ask for a steering prompt for the main session in an `<inject>` block (the TUI's `btw.inject`); applies to this turn. Defaults to the `btw.inject` setting."
 				}
 			},
 			"required": [

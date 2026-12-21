@@ -140,6 +140,12 @@ _SLOW_MODE_SCOPE_VALUES: Final[frozenset[str]] = frozenset({"session", "global"}
 _decode_slow_mode_scope = cast("Decoder[SlowModeScope]", literal(_SLOW_MODE_SCOPE_VALUES))
 
 
+AdvisorStatus: TypeAlias = Literal["running", "paused", "quota_exhausted", "error", "no_model"]
+"""`paused`: turned off in the advisor roster (`enabled: false`). The process-wide `/pause` gate is not an advisor status."""
+_ADVISOR_STATUS_VALUES: Final[frozenset[str]] = frozenset({"running", "paused", "quota_exhausted", "error", "no_model"})
+_decode_advisor_status = cast("Decoder[AdvisorStatus]", literal(_ADVISOR_STATUS_VALUES))
+
+
 BtwStatus: TypeAlias = Literal["running", "complete", "cancelled", "error", "interrupted"]
 """Side-question turn lifecycle; `interrupted` marks a turn whose process died while it ran."""
 _BTW_STATUS_VALUES: Final[frozenset[str]] = frozenset({"running", "complete", "cancelled", "error", "interrupted"})
@@ -609,6 +615,13 @@ class MentionCandidate:
 
 
 @dataclass(slots=True, frozen=True, kw_only=True)
+class InternalUrlCandidate:
+    value: str
+    label: str
+    description: str | None = None
+
+
+@dataclass(slots=True, frozen=True, kw_only=True)
 class TodoItem:
     content: str
     status: TodoStatus
@@ -705,6 +718,22 @@ class IdleMaintenancePlan:
 
 
 @dataclass(slots=True, frozen=True, kw_only=True)
+class AdvisorModel:
+    """The model an advisor runs on, by provider and id only; transport fields such as headers are never sent."""
+    provider: str
+    id: str
+
+
+@dataclass(slots=True, frozen=True, kw_only=True)
+class AdvisorInfo:
+    """One configured advisor: its name, runtime status, and resolved model."""
+    name: str
+    status: AdvisorStatus
+    model: AdvisorModel | None = None
+    """The model that reviews the turns. Present exactly when a live runtime is attached, including while `status` is `error` or `quota_exhausted`, where the advisor cannot review; absent when no runtime is attached."""
+
+
+@dataclass(slots=True, frozen=True, kw_only=True)
 class SessionState:
     session_id: str
     model: ModelInfo | None = None
@@ -726,13 +755,21 @@ class SessionState:
     auto_compaction_enabled: bool = False
     fast_mode_enabled: bool = False
     fast_mode_active: bool = False
-    fast_mode_supported: bool = False
-    """`/fast` (the `priority` tier) applies to the active model."""
     ultrafast_supported: bool = False
     """`/fast ultra` (the OpenAI `ultrafast` tier) applies to the active model."""
     ultrafast_enabled: bool = False
     """`/fast ultra` is on for the active model."""
     fast_mode_ultrafast: bool = False
+    plan_mode_enabled: bool = False
+    """Plan mode is on; `/plan on` and `/plan off` switch it."""
+    fast_mode_supported: bool | None = None
+    """Turning Fast on for the active model changes its requests, otherwise `set_fast_mode` refuses to enable it. An Anthropic-compatible host supports it when its resolved compat marks it first-party (`firstPartyProvider`); a model whose compat forces Fast (`fastMode`) sends it on every request, so it reports no support. Turning Fast off does not depend on it: `fastModeEnabled` can stay true on a model without support. Absent from hosts that predate it, where support is unknown."""
+    extended_context_enabled: bool = False
+    """Larger context windows are on (`/extended-context`)."""
+    computer_active: bool = False
+    """Computer use is loaded in this session (`/computer`)."""
+    dictation_available: bool = False
+    """`dictation_start` can start: speech-to-text is on (`stt.enabled`) and, in offline mode, a `modelRoles.dictation` model matches the session provider."""
     slow_mode_supported: bool = False
     """`/slow` applies to the active model."""
     slow_mode_enabled: bool = False
@@ -741,6 +778,10 @@ class SessionState:
     """Where the active model's `/slow` lives; absent when unsupported."""
     usage_limit: UsageLimitState | None = None
     """Usage-limit stage of the active model's account; absent outside wrap-up and low priority."""
+    advisor_enabled: bool = False
+    """The advisor setting is on for this session, even when no advisor model resolved."""
+    advisors: tuple[AdvisorInfo, ...] = ()
+    """Every configured advisor, including ones without a live runtime; empty while `advisorEnabled` is false."""
     tokens_per_second: float | None = None
     message_count: int = 0
     queued_message_count: int = 0
@@ -1792,6 +1833,8 @@ class SelectUiRequest:
     """On a tool approval: the id of the tool call it gates."""
     parent_tool_call_id: str | None = None
     """On a tool approval of a call dispatched from an eval cell or `bash` tool command: the id of that enclosing call."""
+    plan_file_path: str | None = None
+    """Absolute path of the plan a plan approval asks about; hosts can open it for review. Omitted otherwise."""
     timeout: int | None = None
 
 
@@ -2068,6 +2111,8 @@ class ExtensionUiRequest(ExtensionUiRequestMixin):
     """On a tool approval: the id of the tool call it gates."""
     parent_tool_call_id: str | None = None
     """On a tool approval of a call dispatched from an eval cell or `bash` tool command: the id of that enclosing call."""
+    plan_file_path: str | None = None
+    """Absolute path of the plan a plan approval asks about; hosts can open it for review. Omitted otherwise."""
     timeout: int | None = None
     message: str | None = None
     placeholder: str | None = None
@@ -2153,6 +2198,12 @@ class GetWorkspacePresetsResult:
 @dataclass(slots=True, frozen=True, kw_only=True)
 class GetMentionCandidatesResult:
     items: tuple[MentionCandidate, ...]
+
+
+@dataclass(slots=True, frozen=True, kw_only=True)
+class GetInternalUrlCandidatesResult:
+    prefix: str
+    items: tuple[InternalUrlCandidate, ...]
 
 
 @dataclass(slots=True, frozen=True, kw_only=True)
@@ -2517,6 +2568,15 @@ def parse_mention_candidate(value: object, path: str = "MentionCandidate") -> Me
     )
 
 
+def parse_internal_url_candidate(value: object, path: str = "InternalUrlCandidate") -> InternalUrlCandidate:
+    payload = expect_object(value, path)
+    return InternalUrlCandidate(
+        value=required(payload, "value", decode_str, path),
+        label=required(payload, "label", decode_str, path),
+        description=optional(payload, "description", decode_str, path),
+    )
+
+
 def parse_todo_item(value: object, path: str = "TodoItem") -> TodoItem:
     payload = expect_object(value, path)
     return TodoItem(
@@ -2621,6 +2681,23 @@ def parse_idle_maintenance_plan(value: object, path: str = "IdleMaintenancePlan"
     )
 
 
+def parse_advisor_model(value: object, path: str = "AdvisorModel") -> AdvisorModel:
+    payload = expect_object(value, path)
+    return AdvisorModel(
+        provider=required(payload, "provider", decode_str, path),
+        id=required(payload, "id", decode_str, path),
+    )
+
+
+def parse_advisor_info(value: object, path: str = "AdvisorInfo") -> AdvisorInfo:
+    payload = expect_object(value, path)
+    return AdvisorInfo(
+        name=required(payload, "name", decode_str, path),
+        status=required(payload, "status", _decode_advisor_status, path),
+        model=optional(payload, "model", parse_advisor_model, path),
+    )
+
+
 def parse_session_state(value: object, path: str = "SessionState") -> SessionState:
     payload = expect_object(value, path)
     return SessionState(
@@ -2641,14 +2718,20 @@ def parse_session_state(value: object, path: str = "SessionState") -> SessionSta
         auto_compaction_enabled=defaulted(payload, "autoCompactionEnabled", decode_bool, path, False),
         fast_mode_enabled=defaulted(payload, "fastModeEnabled", decode_bool, path, False),
         fast_mode_active=defaulted(payload, "fastModeActive", decode_bool, path, False),
-        fast_mode_supported=defaulted(payload, "fastModeSupported", decode_bool, path, False),
         ultrafast_supported=defaulted(payload, "ultrafastSupported", decode_bool, path, False),
         ultrafast_enabled=defaulted(payload, "ultrafastEnabled", decode_bool, path, False),
         fast_mode_ultrafast=defaulted(payload, "fastModeUltrafast", decode_bool, path, False),
+        plan_mode_enabled=defaulted(payload, "planModeEnabled", decode_bool, path, False),
+        fast_mode_supported=optional(payload, "fastModeSupported", decode_bool, path),
+        extended_context_enabled=defaulted(payload, "extendedContextEnabled", decode_bool, path, False),
+        computer_active=defaulted(payload, "computerActive", decode_bool, path, False),
+        dictation_available=defaulted(payload, "dictationAvailable", decode_bool, path, False),
         slow_mode_supported=defaulted(payload, "slowModeSupported", decode_bool, path, False),
         slow_mode_enabled=defaulted(payload, "slowModeEnabled", decode_bool, path, False),
         slow_mode_scope=optional(payload, "slowModeScope", _decode_slow_mode_scope, path),
         usage_limit=optional(payload, "usageLimit", parse_usage_limit_state, path),
+        advisor_enabled=defaulted(payload, "advisorEnabled", decode_bool, path, False),
+        advisors=defaulted(payload, "advisors", array(parse_advisor_info), path, ()),
         tokens_per_second=defaulted(payload, "tokensPerSecond", nullable(decode_float), path, None),
         message_count=defaulted(payload, "messageCount", decode_int, path, 0),
         queued_message_count=defaulted(payload, "queuedMessageCount", decode_int, path, 0),
@@ -3763,6 +3846,7 @@ def parse_select_ui_request(value: object, path: str = "SelectUiRequest") -> Sel
         approval=optional(payload, "approval", decode_bool, path),
         tool_call_id=optional(payload, "toolCallId", decode_str, path),
         parent_tool_call_id=optional(payload, "parentToolCallId", decode_str, path),
+        plan_file_path=optional(payload, "planFilePath", decode_str, path),
         timeout=optional(payload, "timeout", decode_int, path),
     )
 
@@ -4076,6 +4160,7 @@ def parse_extension_ui_request(value: object, path: str = "ExtensionUiRequest") 
         approval=optional(payload, "approval", decode_bool, path),
         tool_call_id=optional(payload, "toolCallId", decode_str, path),
         parent_tool_call_id=optional(payload, "parentToolCallId", decode_str, path),
+        plan_file_path=optional(payload, "planFilePath", decode_str, path),
         timeout=optional(payload, "timeout", decode_int, path),
         message=optional(payload, "message", decode_str, path),
         placeholder=optional(payload, "placeholder", decode_str, path),
@@ -4169,6 +4254,14 @@ def parse_get_mention_candidates_result(value: object, path: str = "GetMentionCa
     payload = expect_object(value, path)
     return GetMentionCandidatesResult(
         items=required(payload, "items", array(parse_mention_candidate), path),
+    )
+
+
+def parse_get_internal_url_candidates_result(value: object, path: str = "GetInternalUrlCandidatesResult") -> GetInternalUrlCandidatesResult:
+    payload = expect_object(value, path)
+    return GetInternalUrlCandidatesResult(
+        prefix=required(payload, "prefix", decode_str, path),
+        items=required(payload, "items", array(parse_internal_url_candidate), path),
     )
 
 
@@ -4468,6 +4561,12 @@ class WireClient:
             params["lock"] = lock
         return parse_get_mention_candidates_result(self._command("get_mention_candidates", params), "get_mention_candidates")
 
+    def get_internal_url_candidates(self, token: str) -> GetInternalUrlCandidatesResult:
+        """Complete an internal-URL token (scheme://...) in the current session."""
+        params: dict[str, object] = {}
+        params["token"] = token
+        return parse_get_internal_url_candidates_result(self._command("get_internal_url_candidates", params), "get_internal_url_candidates")
+
     def review_foreign_config(self, choices: dict[str, MigrationChoice] | None = None) -> ReviewForeignConfigResult:
         """Inspect previously inherited configuration, or apply one explicit choice per detected tool."""
         params: dict[str, object] = {}
@@ -4709,6 +4808,12 @@ class WireClient:
             params["streamId"] = stream_id
         return parse_inspect_job_output_result(self._command("inspect_job_output", params), "inspect_job_output")
 
+    def cancel_job(self, job_id: str) -> bool:
+        """Cancel a running background job by id; returns whether it was cancelled."""
+        params: dict[str, object] = {}
+        params["jobId"] = job_id
+        return required(expect_object(self._command("cancel_job", params), "cancel_job"), "cancelled", decode_bool, "cancel_job")
+
     def set_subagent_selection(self, subagent_id: str, field: Literal["model", "effort"], value: str) -> SetSubagentSelectionResult:
         """Change a live child agent's model via a permitted agent kind, or set its effort."""
         params: dict[str, object] = {}
@@ -4717,11 +4822,13 @@ class WireClient:
         params["value"] = value
         return parse_set_subagent_selection_result(self._command("set_subagent_selection", params), "set_subagent_selection")
 
-    def steer_subagent(self, subagent_id: str, message: str) -> None:
+    def steer_subagent(self, subagent_id: str, message: str, *, images: Sequence[ImageContent] | None = None) -> None:
         """Send a message to a running subagent as its user."""
         params: dict[str, object] = {}
         params["subagentId"] = subagent_id
         params["message"] = message
+        if images is not None:
+            params["images"] = list(images)
         self._command("steer_subagent", params)
 
     def live_start(self, *, voice: str | None = None, instructions: str | None = None) -> str:
@@ -5013,11 +5120,13 @@ class WireClient:
         params["name"] = name
         self._command("set_session_name", params)
 
-    def handoff(self, custom_instructions: str | None = None) -> HandoffResult | None:
-        """Hand the conversation off to a fresh session; null when no handoff was produced."""
+    def handoff(self, *, custom_instructions: str | None = None, local: bool | None = None) -> HandoffResult | None:
+        """Hand the conversation off to a fresh session, or with `local` save a model-free brief and keep the session; null when no handoff was produced."""
         params: dict[str, object] = {}
         if custom_instructions is not None:
             params["customInstructions"] = custom_instructions
+        if local is not None:
+            params["local"] = local
         data = self._command("handoff", params)
         return None if data is None else parse_handoff_result(data, "handoff")
 
@@ -5354,6 +5463,9 @@ __all__ = [
     "AdvisorCatchupEndEvent",
     "AdvisorCatchupStartEvent",
     "AdvisorCostChangedEvent",
+    "AdvisorInfo",
+    "AdvisorModel",
+    "AdvisorStatus",
     "AdvisorYieldedEvent",
     "AgentEndEvent",
     "AgentMessage",
@@ -5451,6 +5563,7 @@ __all__ = [
     "FormTextField",
     "FormUiRequest",
     "GetGitlabDiffSliceResult",
+    "GetInternalUrlCandidatesResult",
     "GetMentionCandidatesResult",
     "GetSessionLeaseResult",
     "GetWorkspacePresetsResult",
@@ -5469,6 +5582,7 @@ __all__ = [
     "ImageContent",
     "InputUiRequest",
     "InspectJobOutputResult",
+    "InternalUrlCandidate",
     "InterruptMode",
     "IrcMessageEvent",
     "JobOutputStream",
@@ -5610,6 +5724,8 @@ __all__ = [
     "parse_advisor_catchup_end_event",
     "parse_advisor_catchup_start_event",
     "parse_advisor_cost_changed_event",
+    "parse_advisor_info",
+    "parse_advisor_model",
     "parse_advisor_yielded_event",
     "parse_agent_end_event",
     "parse_agent_message",
@@ -5695,6 +5811,7 @@ __all__ = [
     "parse_form_text_field",
     "parse_form_ui_request",
     "parse_get_gitlab_diff_slice_result",
+    "parse_get_internal_url_candidates_result",
     "parse_get_mention_candidates_result",
     "parse_get_session_lease_result",
     "parse_get_workspace_presets_result",
@@ -5711,6 +5828,7 @@ __all__ = [
     "parse_image_content",
     "parse_input_ui_request",
     "parse_inspect_job_output_result",
+    "parse_internal_url_candidate",
     "parse_irc_message_event",
     "parse_job_output_stream",
     "parse_line_range",

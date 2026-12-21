@@ -34,7 +34,8 @@ export function buildRpcModelRoleMetadata(settings: Settings): RpcModelRoleMetad
 
 export function buildRpcActiveModelPreset(settings: Settings): RpcActiveModelPreset | null {
 	const current = sessionModelPresetInEffect(settings);
-	if (!current) return null;
+	// Role edits made without a named preset are not a preset the host can show.
+	if (current?.preset === undefined) return null;
 	const hasUnsavedEdits = hasSessionModelPresetEdits(current);
 	const exists = settings.getOwnedModelPreset(current.preset) !== undefined;
 	const warning = unsavedModelPresetWarning(settings);

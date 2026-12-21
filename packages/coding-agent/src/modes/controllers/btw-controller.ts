@@ -2,12 +2,12 @@ import type { AgentMessage } from "@oh-my-pi/pi-agent-core";
 import type { AssistantMessage, ImageContent, Message } from "@oh-my-pi/pi-ai";
 import { jsx, type KeyEvent, type PasteEvent, type Signal, signal, untrack } from "@oh-my-pi/pi-tui";
 import { replaceTabs } from "../../utils/text-width";
-import type { RichTextPart, TspMenuEntry } from "@oh-my-pi/pi-wire";
 import { logger, Snowflake, toError, withTimeout } from "@oh-my-pi/pi-utils";
+import type { RichTextPart, TspMenuEntry } from "@oh-my-pi/pi-wire";
 import {
 	type BtwHistoryRecord,
-	type BtwHistoryTurn,
 	BtwHistoryStore,
+	type BtwHistoryTurn,
 	formatBtwConversation,
 	getBtwCopyText,
 	getBtwInject,
@@ -24,23 +24,23 @@ import {
 	renderBtwSteerPrompt,
 	runBtwTurn,
 } from "../../session/btw-turn";
+import { canonicalKeyId } from "../../config/keybindings/key-id";
 import { BTW_INJECT_MESSAGE_TYPE } from "../../session/messages";
 import { restoreDetachedDraft } from "../../slash-commands/helpers/draft";
+import { actionKey } from "../../ui/keys/hints";
 import { BtwAside, type BtwAsideDelivery, type BtwAsideHandBack, showInAsideCard } from "../../ui/transcript/btw-aside";
-import { TRUNCATE_LENGTHS } from "../../utils/render-utils";
-import { copyToClipboard } from "../../utils/clipboard";
 import { BtwHistoryPanel, btwHistorySheet } from "../../ui/overlays/panels/btw-history-panel";
 import { BtwHistoryModel } from "../../ui/overlays/panels/btw-history-panel-model";
 import { btwQuestionText } from "../../ui/overlays/panels/btw-question";
-import { BtwPanel, BtwPanelState } from "../../ui/overlays/panels/btw-panel";
 import { BtwNote } from "../../ui/overlays/panels/btw-note";
+import { BtwPanel, BtwPanelState } from "../../ui/overlays/panels/btw-panel";
 import type { OverlayHandle, TranscriptBlock } from "../../ui/shell";
-import { actionKey } from "../../ui/keys/hints";
-import { canonicalKeyId } from "../../config/keybindings/key-id";
 import "../../ui/styles/apps/screen/look";
+import { copyToClipboard } from "../../utils/clipboard";
+import { TRUNCATE_LENGTHS } from "../../utils/render-utils";
+import { sanitizeErrorLine } from "../view-model/chrome/error-block";
 import { BTW_INJECT_LABEL, type BtwInjectState } from "../view-model/overlays/btw-inject";
 import { type BtwNoteAction, type BtwNoteHost } from "../view-model/overlays/btw-note";
-import { sanitizeErrorLine } from "../view-model/chrome/error-block";
 import type { AgentViewSession, AgentViewSessionManager } from "../../session/agent-session-handle";
 import type { DroppedPrompt } from "../../session/agent-session-types";
 import { cfgBtwInject } from "../settings";
@@ -1086,6 +1086,7 @@ export class BtwController {
 			const previous = recordId ? store.getRecords().find(record => record.id === recordId) : undefined;
 			if (recordId && (!previous || isRunning(previous)))
 				return refuse("This side conversation is unavailable or still running.");
+			if (this.ctx.collabGuest) return fail("/btw is unavailable in a collab session: the host runs every turn.");
 			if (!viewSession.model) return fail("No active model available for /btw.");
 			await this.#sessionManager.ensureOnDisk();
 			if (stale()) return false;

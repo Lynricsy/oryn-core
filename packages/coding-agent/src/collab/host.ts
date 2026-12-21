@@ -1375,7 +1375,13 @@ export class CollabHost {
 						throw new Error("The host did not select the requested model");
 					}
 					if (level !== undefined) session.setThinkingLevel(level);
-					reply({ result: { action: "model", model: collabModelInfo(session.model) } });
+					reply({
+						result: {
+							action: "model",
+							model: collabModelInfo(session.model),
+							thinkingLevel: session.thinkingLevel,
+						},
+					});
 					break;
 				}
 				case "effort": {

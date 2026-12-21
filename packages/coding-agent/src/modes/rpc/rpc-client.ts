@@ -906,8 +906,13 @@ export class RpcClient {
 			fastModeSupported: state.fastModeSupported === true,
 			ultrafastSupported: state.ultrafastSupported === true,
 			ultrafastEnabled: state.ultrafastEnabled === true,
+			extendedContextEnabled: state.extendedContextEnabled === true,
+			computerActive: state.computerActive === true,
+			dictationAvailable: state.dictationAvailable === true,
 			slowModeSupported: state.slowModeSupported === true,
 			slowModeEnabled: state.slowModeEnabled === true,
+			advisorEnabled: state.advisorEnabled === true,
+			advisors: state.advisors ?? [],
 			goal: state.goal ?? null,
 			tokensPerSecond:
 				typeof state.tokensPerSecond === "number" && Number.isFinite(state.tokensPerSecond)
@@ -1089,8 +1094,8 @@ export class RpcClient {
 	 * the subagent's turn starts; rejects when the subagent is not running or the
 	 * message is dropped or refused before that.
 	 */
-	async steerSubagent(subagentId: string, message: string): Promise<void> {
-		this.#getData(await this.#send({ type: "steer_subagent", subagentId, message }));
+	async steerSubagent(subagentId: string, message: string, images?: ImageContent[]): Promise<void> {
+		this.#getData(await this.#send({ type: "steer_subagent", subagentId, message, images }));
 	}
 
 	/**
@@ -1307,10 +1312,11 @@ export class RpcClient {
 	}
 
 	/**
-	 * Summarize the session into a handoff document and compact it in place.
+	 * Summarize the session into a handoff document and compact it in place, or with `local` save a model-free brief
+	 * and leave the session unchanged.
 	 */
-	async handoff(customInstructions?: string): Promise<RpcHandoffResult | null> {
-		const response = await this.#send({ type: "handoff", customInstructions });
+	async handoff(options?: { customInstructions?: string; local?: boolean }): Promise<RpcHandoffResult | null> {
+		const response = await this.#send({ type: "handoff", ...options });
 		return this.#getData(response);
 	}
 

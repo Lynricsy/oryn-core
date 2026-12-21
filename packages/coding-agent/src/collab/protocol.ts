@@ -69,7 +69,7 @@ export type CollabModelControl =
 
 export type CollabModelControlResult =
 	| { action: "list"; models: Model[] }
-	| { action: "model"; model: Model }
+	| { action: "model"; model: Model; thinkingLevel?: CollabSessionState["thinkingLevel"] }
 	| {
 			action: "effort";
 			thinkingLevel?: CollabSessionState["thinkingLevel"];

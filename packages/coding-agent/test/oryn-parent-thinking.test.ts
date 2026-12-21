@@ -24,7 +24,7 @@ async function spawnedThinkingLevel(role: string, modelOverride?: string | strin
 		settings,
 		modelRegistry: fakeModelRegistry(sonnet()),
 		thinkingLevel: AUTO_THINKING,
-		parentThinkingLevel: ThinkingLevel.High,
+		inheritedThinkingLevel: ThinkingLevel.High,
 		effort,
 	});
 	return forwarded?.thinkingLevel;
@@ -73,7 +73,7 @@ describe("oryn :parent thinking selector", () => {
 			settings,
 			modelRegistry: fakeModelRegistry([sol(), sonnet()]),
 			thinkingLevel: AUTO_THINKING,
-			parentThinkingLevel: ThinkingLevel.High,
+			inheritedThinkingLevel: ThinkingLevel.High,
 		});
 		expect(selectorOf(forwarded!.model!)).toBe(parent);
 		expect(forwarded?.thinkingLevel).toBe(ThinkingLevel.High);

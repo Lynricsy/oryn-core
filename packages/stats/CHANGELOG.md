@@ -5,6 +5,12 @@
 ### Fixed
 
 - The overview and per-model cache hit rates count cache writes in the total prompt size.
+## [19.8.4] - 2026-12-19
+
+### Removed
+
+- Removed the year-in-review report for a calendar year.
+
 ## [19.7.1] - 2026-12-17
 
 ### Added

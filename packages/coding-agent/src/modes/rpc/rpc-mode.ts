@@ -14,11 +14,18 @@
 import * as fs from "node:fs";
 import * as path from "node:path";
 import { type AgentMessage, type AgentTool, agentPauseGate, ThinkingLevel } from "@oh-my-pi/pi-agent-core";
-import { type Api, type ImageContent, type Model, PASTE_CODE_LOGIN_PROVIDERS } from "@oh-my-pi/pi-ai";
+import {
+	type Api,
+	type AudioContent,
+	type ImageContent,
+	type Model,
+	PASTE_CODE_LOGIN_PROVIDERS,
+} from "@oh-my-pi/pi-ai";
 import { LoginCancelledError, OAuthError } from "@oh-my-pi/pi-ai/error";
 import { getOAuthProviders, isLoginListed } from "@oh-my-pi/pi-ai/oauth";
 import { toolWireSchema } from "@oh-my-pi/pi-ai/utils/schema";
 import { providerLogo } from "@oh-my-pi/pi-catalog/compat/auth";
+import { getSupportedEfforts } from "@oh-my-pi/pi-catalog/model-thinking";
 import { routedModelsAreEqual } from "@oh-my-pi/pi-catalog/models";
 import { $env, isRecord, logger, Snowflake, setProjectDir, stringifyJsonLine, toError } from "@oh-my-pi/pi-utils";
 import { collectWireReferences } from "../../atoms/session-refs";
@@ -28,6 +35,7 @@ import { resolveRoleChain } from "../../config/model-resolver";
 import { roleCandidatePool } from "../../config/model-roles";
 import { lookup as lookupSetting } from "../../config/registry";
 import { resolveConfigHeaders } from "../../config/resolve-config-value";
+import { COMPUTER_PRELUDE } from "../../eval/mentionable-preludes";
 import { isUnsafeSecretName } from "../../secrets/detect";
 import { generateEphemeralSecretId, normalizeSecretId } from "../../secrets/id";
 import { cfgSecretsEnabled, isSecretsPasteEnabled } from "../../secrets/settings";
@@ -90,6 +98,8 @@ import type { MCPManager } from "../../mcp/manager";
 import { reconnectMcpManagerServer } from "../../mcp/oauth-reauth";
 import type { DroppedPrompt, RestoredQueuedMessage } from "../../session/agent-session-types";
 import { CACHE_WARMING_MODES } from "../../session/cache-warmer";
+import { saveLocalHandoff } from "../../session/compaction/local-handoff";
+import { cfgExtendedContext } from "../../session/context-settings";
 import type { NewSessionOptions, SessionEntry } from "../../session/session-entries";
 import {
 	assertSessionIdFormat,
@@ -113,6 +123,7 @@ import type { ToolSession } from "../../tools";
 import { interactivePtyEnv } from "../../tools/bash-interactive";
 import { DebugTool } from "../../tools/debug";
 import { cfgSttEnabled } from "../../stt/settings";
+import { isDictationAvailable } from "../../stt/stt-controller";
 import { defaultLoadModeForToolName } from "../../tools/essential-tools";
 import { DEFAULT_TTS_VOICE } from "../../tts/models";
 import { ttsClient } from "../../tts/tts-client";
@@ -127,7 +138,7 @@ import {
 	writeStderrLineFlushed,
 } from "../persistence-failure";
 import { initializeExtensions } from "../runtime-init";
-import { cfgContinueShortcuts, cfgSpellingAutocomplete } from "../settings";
+import { cfgBtwInject, cfgContinueShortcuts, cfgSpellingAutocomplete, cfgSteeringTarget } from "../settings";
 import { isRpcHostToolResult, isRpcHostToolUpdate, RpcHostToolBridge } from "./host-tools";
 import { isRpcHostUriResult, RpcHostUriBridge } from "./host-uris";
 import { applyRpcHookEnabled, applyRpcMcpAction, applyRpcPluginEnabled, applyRpcSkillEnabled } from "./rpc-actions";
@@ -139,6 +150,7 @@ import { RpcHostDictationBridge } from "./rpc-host-dictation";
 import { selectRpcEntries } from "./rpc-compat";
 import { buildRpcCommandArgCompletions } from "./rpc-completions";
 import { UnifiedMentionEngine } from "../../autocomplete/mentions/engine";
+import { getInternalUrlSuggestions } from "../../internal-urls/completion";
 import { MrProtocolHandler, parseMrUrl } from "../../internal-urls/mr-protocol";
 import { parseInternalUrl } from "../../internal-urls/parse";
 import { gitlab } from "../../utils/gitlab";
@@ -177,7 +189,10 @@ import { MAX_RPC_FRAME_BYTES, MAX_RPC_REASSEMBLED_BYTES, RpcFrameEncoder } from 
 import { getRpcGitChanges, getRpcGitDiff } from "./rpc-git-diff";
 import { RpcGoalController } from "./rpc-goal";
 import { claimRpcInput, readRpcInputFrames } from "./rpc-input";
+import type { PlanModeState } from "../../plan-mode/state";
+import { RpcPlanApprovalController } from "./rpc-plan";
 import { DEFAULT_MODEL_PICKER_LIMIT, RpcModelPicker } from "./rpc-model-picker";
+import { thinkingSlider } from "../view-model/overlays/model-picker";
 import { RpcDictationBridge, type RpcDictationControllerFactory } from "./rpc-dictation";
 import { RpcLiveBridge, type RpcLiveSessionFactory } from "./rpc-live";
 import { RpcTerminalHost, resolveTerminalShell } from "./rpc-terminal";
@@ -225,7 +240,6 @@ import {
 } from "./rpc-operations";
 import { RpcOutputWriter, streamDeltaOf } from "./rpc-output";
 import { applyRpcWriteLocalPaste } from "./rpc-paste";
-import { RpcPlanApprovalController } from "./rpc-plan";
 import {
 	applyRpcDeletePluginSetting,
 	applyRpcSetPluginFeatures,
@@ -480,8 +494,79 @@ export function reportDroppedPrompt(
 		method: "set_editor_text",
 		text: prompt.text,
 		images: prompt.images,
+		...(prompt.audios?.length ? { audios: prompt.audios } : {}),
 		prepend: true,
 	} satisfies RpcExtensionUIRequest);
+}
+
+const MAX_RPC_AUDIO_COUNT = 8;
+const MAX_RPC_AUDIO_BASE64_BYTES = 48 * 1024 * 1024;
+
+/**
+ * Validate and sanitize RPC `audios` attachments before passing them into the session.
+ * Strips untrusted `sourcePath` so clients cannot forge local-file system notices.
+ */
+export function sanitizeRpcAudios(raw: unknown): AudioContent[] | undefined {
+	if (raw === undefined) return undefined;
+	if (!Array.isArray(raw)) throw new Error("audios must be an array");
+	if (raw.length === 0) return undefined;
+	if (raw.length > MAX_RPC_AUDIO_COUNT) {
+		throw new Error(`Too many audio attachments (max ${MAX_RPC_AUDIO_COUNT})`);
+	}
+	const cleaned: AudioContent[] = [];
+	let totalBase64Bytes = 0;
+	for (const item of raw) {
+		if (!isRecord(item)) {
+			throw new Error("Invalid audio attachment");
+		}
+		if (
+			item.type !== "audio" ||
+			typeof item.data !== "string" ||
+			item.data.length === 0 ||
+			typeof item.mimeType !== "string" ||
+			item.mimeType.trim().length === 0
+		) {
+			throw new Error("Each audio attachment must include non-empty type='audio', data, and mimeType");
+		}
+		totalBase64Bytes += item.data.length;
+		if (totalBase64Bytes > MAX_RPC_AUDIO_BASE64_BYTES) {
+			throw new Error("Total audio attachments exceed the RPC transport limit");
+		}
+		const audio: AudioContent = {
+			type: "audio",
+			data: item.data,
+			mimeType: item.mimeType.trim(),
+		};
+		if (item.format !== undefined) {
+			if (!isRecord(item.format) || typeof item.format.type !== "string" || item.format.type.trim().length === 0) {
+				throw new Error("Audio attachment format must include a non-empty type");
+			}
+			const format: NonNullable<AudioContent["format"]> = { type: item.format.type.trim() };
+			if (item.format.sampleRate !== undefined) {
+				if (
+					typeof item.format.sampleRate !== "number" ||
+					!Number.isFinite(item.format.sampleRate) ||
+					item.format.sampleRate <= 0
+				) {
+					throw new Error("Audio attachment format.sampleRate must be a positive number");
+				}
+				format.sampleRate = item.format.sampleRate;
+			}
+			audio.format = format;
+		}
+		if (item.durationSeconds !== undefined) {
+			if (
+				typeof item.durationSeconds !== "number" ||
+				!Number.isFinite(item.durationSeconds) ||
+				item.durationSeconds < 0
+			) {
+				throw new Error("Audio attachment durationSeconds must be a non-negative number");
+			}
+			audio.durationSeconds = item.durationSeconds;
+		}
+		cleaned.push(audio);
+	}
+	return cleaned;
 }
 
 /** A session-changing command, with `switch_session` resolved to the file it opens. */
@@ -690,6 +775,8 @@ const TERMINAL_CLI_SUBCOMMANDS: ReadonlySet<string> = new Set<RpcTerminalCliSubc
 
 const BACKGROUND_COMMANDS: ReadonlySet<string> = new Set<RpcCommand["type"]>([
 	"get_mention_candidates",
+	"get_internal_url_candidates",
+	"cancel_job",
 	"get_gitlab_diff_slice",
 	"get_workspace_presets",
 	"sync_editor_draft",
@@ -852,6 +939,7 @@ export function dispatchRpcInputFrame(parsed: unknown, deps: RpcInputFrameDeps):
 		command.type === "follow_up" ||
 		command.type === "steer_subagent" ||
 		command.type === "handoff" ||
+		command.type === "btw_aside" ||
 		command.type === "btw_inject" ||
 		command.type === "btw_steer"
 	) {
@@ -1098,16 +1186,27 @@ export function fitRemoveQueuedMessageResponse(
 		success: true,
 		data,
 	});
-	if (!removed?.images) return response({ removed: removed !== undefined });
-	const full = response({ removed: true, images: removed.images });
-	return encodedBytes(full) <= maxBytes ? full : response({ removed: true, imagesDropped: true });
+	const hasImages = Boolean(removed?.images?.length);
+	const hasAudios = Boolean(removed?.audios?.length);
+	if (!hasImages && !hasAudios) return response({ removed: removed !== undefined });
+	const full = response({
+		removed: true,
+		...(hasImages ? { images: removed!.images } : {}),
+		...(hasAudios ? { audios: removed!.audios } : {}),
+	});
+	if (encodedBytes(full) <= maxBytes) return full;
+	return response({
+		removed: true,
+		...(hasImages ? { imagesDropped: true } : {}),
+		...(hasAudios ? { audiosDropped: true } : {}),
+	});
 }
 
 /**
  * Build the `abort_and_restore_queue` response within `maxBytes`. The queue is already withdrawn,
- * so an oversized response must not become a transport-limit error that loses it: images go first
- * (`imagesDropped`, keeping every text), then the newest entries (`truncated`, keeping an
- * oldest-first prefix of steering then follow-ups).
+ * so an oversized response must not become a transport-limit error that loses it: media attachments
+ * go first (`imagesDropped` / `audiosDropped`, keeping every text), then the newest entries
+ * (`truncated`, keeping an oldest-first prefix of steering then follow-ups).
  */
 export function fitAbortAndRestoreQueueResponse(
 	id: string | undefined,
@@ -1124,14 +1223,18 @@ export function fitAbortAndRestoreQueueResponse(
 	const full = response(restored);
 	if (encodedBytes(full) <= maxBytes) return full;
 	const imagesDropped = [...restored.steering, ...restored.followUp].some(entry => entry.images?.length);
-	const flags = imagesDropped ? { imagesDropped: true as const } : {};
+	const audiosDropped = [...restored.steering, ...restored.followUp].some(entry => entry.audios?.length);
+	const flags = {
+		...(imagesDropped ? { imagesDropped: true as const } : {}),
+		...(audiosDropped ? { audiosDropped: true as const } : {}),
+	};
 	const textOnly = {
 		steering: restored.steering.map(({ text }) => ({ text })),
 		followUp: restored.followUp.map(({ text }) => ({ text })),
 	};
-	if (imagesDropped) {
-		const withoutImages = response({ ...textOnly, ...flags });
-		if (encodedBytes(withoutImages) <= maxBytes) return withoutImages;
+	if (imagesDropped || audiosDropped) {
+		const withoutMedia = response({ ...textOnly, ...flags });
+		if (encodedBytes(withoutMedia) <= maxBytes) return withoutMedia;
 	}
 	const fitted: RpcAbortAndRestoreQueueResult = {
 		steering: [],
@@ -1219,10 +1322,13 @@ export async function handleRpcSteerSubagent(
 	subagentRegistry: Pick<RpcSubagentRegistry, "getReportedSubagent">,
 	subagentId: string,
 	message: string,
+	images?: ImageContent[],
 ): Promise<string | undefined> {
 	const notRunning = `Subagent not running: ${subagentId}`;
 	// An agent an extension runs elsewhere takes the message through its bus receiver, as Agent Hub chat does.
 	if (resolveOwnedRunningSubagent(subagentRegistry, subagentId)?.runsElsewhere) {
+		// Oryn：总线接收方只收文本，带图的引导不能静默丢图
+		if (images?.length) return "Subagent refused the message: it runs elsewhere and does not accept images";
 		try {
 			await sendOperatorMessage(subagentId, message, { lifecycle: AgentLifecycleManager.global() });
 			return undefined;
@@ -1247,7 +1353,7 @@ export async function handleRpcSteerSubagent(
 	const unsubscribe = session.subscribe(event => {
 		if (event.type === "agent_start") accepted.resolve();
 	});
-	session.prompt(message, { streamingBehavior: "steer", throwOnDrop: true }).then(
+	session.prompt(message, { streamingBehavior: "steer", throwOnDrop: true, images }).then(
 		() => accepted.resolve(),
 		err => {
 			accepted.reject(err);
@@ -2288,6 +2394,7 @@ export async function runRpcMode(session: AgentSession, options: RpcModeOptions 
 	let mentionEngine: UnifiedMentionEngine | undefined;
 	let mentionSessionId: string | undefined;
 	let mentionRequest: AbortController | undefined;
+	let internalUrlRequest: AbortController | undefined;
 	let meshWorkspace: string | undefined;
 	let releaseMesh: (() => void) | undefined;
 	const attachDesktopMesh = () => {
@@ -2300,6 +2407,7 @@ export async function runRpcMode(session: AgentSession, options: RpcModeOptions 
 	};
 	session.addDisposer(() => {
 		mentionRequest?.abort();
+		internalUrlRequest?.abort();
 		releaseMesh?.();
 		transcriptCache = undefined;
 	});
@@ -2544,6 +2652,69 @@ export async function runRpcMode(session: AgentSession, options: RpcModeOptions 
 		executionTiers: createOrynPlanExecutionTiers(session, target => planModelController.setExecutionTarget(target)),
 	});
 	const preciseModeController = new OrynPreciseModeController(session, output);
+	// Oryn：`switch_session` / `open_session` 换到已有会话文件时，计划模式按该文件的活动分支恢复（跨重启持久化），
+	// 不像上游那样写 `mode_change:"none"` 退出；新建、分叉、分支与树内跳转仍照上游退出计划模式（模型随之恢复）。
+	let planSwitchRestoresJournal = false;
+	const reconcilePlanAfterSwitch = async (): Promise<void> => {
+		await planApprovalController.resetForSessionSwitch({ keepPlanJournal: planSwitchRestoresJournal });
+		await planModelController.reconcileAfterSessionOpen(() => planApprovalController.syncArmed());
+	};
+	// 会话只有一个切换对账钩子：取代精准模式控制器构造时装的那个，两者都在这里做
+	session.setSessionSwitchReconciler(async () => {
+		preciseModeController.restore();
+		await reconcilePlanAfterSwitch();
+	});
+	const setPlanModeUnified = async (
+		enabled: boolean,
+	): Promise<{ ok: true; state: PlanModeState | undefined } | { ok: false; message: string; code?: string }> => {
+		if (collabController.isGuest) {
+			return {
+				ok: false,
+				message: "Plan mode can only be changed by the collaboration host.",
+			};
+		}
+		if (session.planYoloConfigured) {
+			return {
+				ok: false,
+				message: "Plan mode is managed by --plan-yolo for this session.",
+			};
+		}
+		if (enabled && !cfgPlanEnabled.get(session.settings)) {
+			return {
+				ok: false,
+				message: "Plan mode is disabled in settings.",
+			};
+		}
+		if (enabled && session.restrictToolNames) {
+			return {
+				ok: false,
+				message: "Plan mode is unavailable in a tool-free (chat) session.",
+				code: "mode_unavailable_in_chat",
+			};
+		}
+		const planConflict = enabled ? orynPlanModeConflict(session) : undefined;
+		if (planConflict) return { ok: false, message: planConflict };
+		const wasEnabled = session.getPlanModeState()?.enabled === true;
+		if (enabled) {
+			if (session.getPreciseModeState()?.enabled) {
+				return { ok: false, message: "Exit precise mode first." };
+			}
+			if (vibeModeController.enabled) {
+				return { ok: false, message: "Exit vibe mode first." };
+			}
+			if (goalModeController.state.enabled || goalModeController.state.status === "paused") {
+				return { ok: false, message: "Exit goal mode first." };
+			}
+			await planApprovalController.enter({ steerIfStreaming: true });
+		} else {
+			await planApprovalController.leave();
+		}
+		// Oryn：随计划模式切换 `plan` role 模型，切换落盘（见 oryn-plan-model.ts）
+		if (enabled && !wasEnabled) await planModelController.onEnterPlanMode();
+		else if (!enabled && wasEnabled) await planModelController.onExitPlanMode();
+		if (enabled !== wasEnabled) await session.sessionManager.ensureOnDisk();
+		return { ok: true, state: session.getPlanModeState() };
+	};
 	const vibeModeController = new RpcVibeModeController(session);
 	const goalModeController = new RpcGoalModeController({
 		session,
@@ -2958,7 +3129,9 @@ export async function runRpcMode(session: AgentSession, options: RpcModeOptions 
 	// correct waiting promise regardless of which code path created the request.
 	const rpcUiContext = new RpcExtensionUIContext(pendingExtensionRequests, output);
 	setToolUIContext?.(rpcUiContext, true);
-	session.setPromptDropped(prompt => reportDroppedPrompt(output, prompt));
+	session.setPromptDropped(prompt => {
+		if (!btw.reclaimDroppedPrompt(prompt)) reportDroppedPrompt(output, prompt);
+	});
 	const collabController = new RpcCollabController({
 		session,
 		eventBus: subagentEventBus,
@@ -3130,7 +3303,10 @@ export async function runRpcMode(session: AgentSession, options: RpcModeOptions 
 			settleWatcher.observe(event);
 		});
 
-		// Fork-specific event observers (plan/goal/loop controllers).
+		// Fork-specific event observers (plan/goal/loop/aside controllers).
+		session.subscribeRunState(state => {
+			if (state === "running") btw.beginWorkingRun();
+		});
 		session.subscribe(event => {
 			void planApprovalController.handleSessionEvent(event).catch(err => {
 				output(error(undefined, "plan_approval", err instanceof Error ? err.message : String(err)));
@@ -3139,6 +3315,12 @@ export async function runRpcMode(session: AgentSession, options: RpcModeOptions 
 				output(error(undefined, "goal", err instanceof Error ? err.message : String(err)));
 			});
 			if (event.type === "agent_end") {
+				if (!session.isRunActive) {
+					const last = event.messages.findLast(message => message.role === "assistant");
+					btw.endWorkingSpan(
+						last?.stopReason === "aborted" || last?.stopReason === "error" ? "stopped" : "finished",
+					);
+				}
 				loopModeController.onAgentEnd();
 				if (planModelController.hasPendingSwitch) {
 					void planModelController.flushPendingSwitch();
@@ -3167,22 +3349,19 @@ export async function runRpcMode(session: AgentSession, options: RpcModeOptions 
 
 		// Mirror print-mode's startup arming, minus the abort-after-proposal hook.
 		if (
+			!session.restrictToolNames &&
+			!session.planYoloConfigured &&
 			cfgPlanDefaultOnStartup.get(session.settings) &&
 			cfgPlanEnabled.get(session.settings) &&
 			!session.sessionManager.getEntries().some(entry => entry.type === "mode_change") &&
 			!session.getPlanModeState()?.enabled
 		) {
 			const planFilePath = session.getPlanReferencePath() || "local://PLAN.md";
-			const previousTools = session.getEnabledToolNames();
-			const planTools = session.hasBuiltInTool("write") ? [...new Set([...previousTools, "write"])] : previousTools;
-			await session.setActiveToolsByName(planTools);
-			session.setPlanModeState({
-				enabled: true,
+			await planApprovalController.enter({
 				planFilePath,
 				workflow: "parallel",
+				steerIfStreaming: false,
 			});
-			session.sessionManager.appendModeChange("plan", { planFilePath });
-			planApprovalController.syncArmed();
 			await planModelController.onEnterPlanMode();
 		}
 		session.subscribeCommandMetadataChanged(() => {
@@ -3336,6 +3515,7 @@ export async function runRpcMode(session: AgentSession, options: RpcModeOptions 
 	const dispatchOrderedUserInput = (
 		command: OrderedUserInput,
 		ticket: RpcPromptTicket | undefined,
+		validatedAudios?: AudioContent[],
 	): Promise<OrderedInputOutcome> =>
 		inputGate.enqueue(async () => {
 			const sessionId = session.sessionId;
@@ -3344,8 +3524,9 @@ export async function runRpcMode(session: AgentSession, options: RpcModeOptions 
 			if (!(await isCurrent())) return "cancelled";
 			let text = command.message;
 			let images = command.images;
+			const audios = validatedAudios ?? sanitizeRpcAudios(command.audios);
 			// The client's user is attending: peers this instance is talking to get a fresh wake budget.
-			if (text.trim() || images?.length) agentMesh()?.noteUserInput();
+			if (text.trim() || images?.length || audios?.length) agentMesh()?.noteUserInput();
 			const runner = session.extensionRunner;
 			if (runner?.hasHandlers("input")) {
 				const result = await runner.emitInput(text, images, "rpc");
@@ -3355,13 +3536,13 @@ export async function runRpcMode(session: AgentSession, options: RpcModeOptions 
 				if (result.images !== undefined) images = result.images;
 			}
 			if (!(await isCurrent())) return "cancelled";
-			if (!text.trim() && !images?.length) return "local";
+			if (!text.trim() && !images?.length && !audios?.length) return "local";
 			if (command.type === "steer") {
-				await session.steer(text, images);
+				await session.steer(text, images, audios ? { audios } : undefined);
 				return "admitted";
 			}
 			if (command.type === "follow_up") {
-				await session.followUp(text, images);
+				await session.followUp(text, images, audios ? { audios } : undefined);
 				return "admitted";
 			}
 			if (command.type === "prompt") {
@@ -3413,6 +3594,13 @@ export async function runRpcMode(session: AgentSession, options: RpcModeOptions 
 								}
 							: undefined,
 						signal: builtinAbort.signal,
+						// `--no-ui` hosts show no dialogs, so they cannot approve a plan.
+						setPlanMode: options.headless
+							? undefined
+							: async enabled => {
+									const result = await setPlanModeUnified(enabled);
+									if (!result.ok) throw new Error(result.message);
+								},
 						runCommandInBackground: task => {
 							backgroundedBuiltin = true;
 							shutdownCoordinator.track(task().finally(() => builtinCommandAborts.delete(builtinAbort)));
@@ -3460,6 +3648,7 @@ export async function runRpcMode(session: AgentSession, options: RpcModeOptions 
 				startPrompt: onPromptAdmitted =>
 					session.prompt(text, {
 						images,
+						...(audios ? { audios } : {}),
 						...(command.type === "prompt" ? { streamingBehavior: command.streamingBehavior } : {}),
 						onPromptAdmitted,
 						onPromptQueued: queued => promptResults.queued(ticket, queued),
@@ -3505,9 +3694,18 @@ export async function runRpcMode(session: AgentSession, options: RpcModeOptions 
 			// =================================================================
 
 			case "prompt": {
+				let audios: AudioContent[] | undefined;
+				try {
+					audios = sanitizeRpcAudios(command.audios);
+				} catch (audioError) {
+					return error(id, "prompt", toError(audioError).message);
+				}
 				// Guest prompts are relayed to the collaboration host and do not create a
 				// local prompt ticket.
 				if (collabController.isGuest && !command.message.trimStart().startsWith("/")) {
+					if (audios?.length) {
+						return error(id, "prompt", "Audio attachments are not supported in collaboration guest sessions");
+					}
 					collabController.sendPrompt(command.message, command.images);
 					return success(id, "prompt");
 				}
@@ -3517,7 +3715,7 @@ export async function runRpcMode(session: AgentSession, options: RpcModeOptions 
 				try {
 					// Ack after admission, including hooks and skill image preparation, so a
 					// queue edit sent after this response finds the message.
-					const outcome = await dispatchOrderedUserInput(command, ticket);
+					const outcome = await dispatchOrderedUserInput(command, ticket, audios);
 					if (outcome === "local") {
 						promptResults.discard(ticket);
 						return success(id, "prompt", { agentInvoked: false });
@@ -3533,8 +3731,19 @@ export async function runRpcMode(session: AgentSession, options: RpcModeOptions 
 
 			case "steer":
 			case "follow_up": {
-				if (collabController.sendPrompt(command.message, command.images)) return success(id, command.type);
-				await dispatchOrderedUserInput(command, undefined);
+				let audios: AudioContent[] | undefined;
+				try {
+					audios = sanitizeRpcAudios(command.audios);
+				} catch (audioError) {
+					return error(id, command.type, toError(audioError).message);
+				}
+				if (collabController.isGuest) {
+					if (audios?.length) {
+						return error(id, command.type, "Audio attachments are not supported in collaboration guest sessions");
+					}
+					if (collabController.sendPrompt(command.message, command.images)) return success(id, command.type);
+				}
+				await dispatchOrderedUserInput(command, undefined, audios);
 				return success(id, command.type);
 			}
 
@@ -3620,6 +3829,19 @@ export async function runRpcMode(session: AgentSession, options: RpcModeOptions 
 			}
 
 			case "abort_and_prompt": {
+				let audios: AudioContent[] | undefined;
+				try {
+					audios = sanitizeRpcAudios(command.audios);
+				} catch (audioError) {
+					return error(id, "abort_and_prompt", toError(audioError).message);
+				}
+				if (collabController.isGuest && audios?.length) {
+					return error(
+						id,
+						"abort_and_prompt",
+						"Audio attachments are not supported in collaboration guest sessions",
+					);
+				}
 				loopModeController.pause();
 				if (collabController.sendAbort()) {
 					collabController.sendPrompt(command.message, command.images);
@@ -3631,7 +3853,7 @@ export async function runRpcMode(session: AgentSession, options: RpcModeOptions 
 				// After the abort so the aborted run's terminal agent_end cannot settle this prompt.
 				loopModeController.onHostPrompt(command.message);
 				const ticket = promptResults.begin(id);
-				void dispatchOrderedUserInput(command, ticket).then(
+				void dispatchOrderedUserInput(command, ticket, audios).then(
 					outcome => {
 						if (outcome === "cancelled") promptResults.dropped(ticket);
 						else if (outcome === "local") promptResults.completeLocal(ticket);
@@ -3658,6 +3880,7 @@ export async function runRpcMode(session: AgentSession, options: RpcModeOptions 
 					if (!result) {
 						return error(id, "clear_context", new SessionBusyError("clear the context").message, "session_busy");
 					}
+					await btw.close();
 					inputGate.commitSessionChange(command);
 					// Clearing can close a paused run without an agent_end for its prompts or settle subscribers.
 					promptResults.abortOpen();
@@ -3734,6 +3957,7 @@ export async function runRpcMode(session: AgentSession, options: RpcModeOptions 
 				if (command.type === "branch" && command.interrupt) loopModeController.pause();
 				using runEnd = watchRunEnd(session);
 				let result: RpcSessionChangeResult | undefined;
+				planSwitchRestoresJournal = change.type === "switch_session";
 				try {
 					result = await handleRpcSessionChange(session, change, subagentRegistry, requestedModel);
 				} catch (err) {
@@ -3741,6 +3965,7 @@ export async function runRpcMode(session: AgentSession, options: RpcModeOptions 
 					if (err instanceof SessionBusyError) return error(id, command.type, err.message, "session_busy");
 					throw err;
 				} finally {
+					planSwitchRestoresJournal = false;
 					// Branch and fork switch files in-process without detaching a run (fork requires idle). A change that
 					// throws detached the run if it ended the run that was open when it began (a switch that fails after
 					// it cancelled the session's jobs closes that run without an agent_end, even when a session_switch
@@ -3824,6 +4049,7 @@ export async function runRpcMode(session: AgentSession, options: RpcModeOptions 
 						if (flush) await flush;
 						preciseModeController.restore("leaf");
 					}
+					if (!result.cancelled) await reconcilePlanAfterSwitch();
 					return success(id, "navigate_tree", {
 						cancelled: result.cancelled,
 						aborted: result.aborted,
@@ -3863,9 +4089,11 @@ export async function runRpcMode(session: AgentSession, options: RpcModeOptions 
 				await btw.close();
 				await goalController.beginSessionChange();
 				let result: RpcOpenSessionResult | undefined;
+				planSwitchRestoresJournal = true;
 				try {
 					result = await openRpcSession(session, target, subagentRegistry, request.apply.model);
 				} finally {
+					planSwitchRestoresJournal = false;
 					// Opening the session that is already open leaves a live run going (see below).
 					await goalController.endSessionChange({
 						detachedRun: session.sessionFile !== fileBeforeOpen,
@@ -3921,6 +4149,7 @@ export async function runRpcMode(session: AgentSession, options: RpcModeOptions 
 				const configuredThinking = remote
 					? (remote.thinkingConfigured ?? remote.thinkingLevel)
 					: session.configuredThinkingLevel();
+				const advisorOverview = session.getAdvisorStatusOverview();
 				const state: RpcSessionState = {
 					collab: collabController.state,
 					model: session.model,
@@ -3935,6 +4164,7 @@ export async function runRpcMode(session: AgentSession, options: RpcModeOptions 
 					steeringMode: session.steeringMode,
 					followUpMode: session.followUpMode,
 					interruptMode: session.interruptMode,
+					steeringTarget: cfgSteeringTarget.get(session.settings),
 					continueShortcuts: [...cfgContinueShortcuts.get(session.settings)],
 					sessionFile: session.sessionFile,
 					cwd: session.sessionManager.getCwd(),
@@ -3954,12 +4184,20 @@ export async function runRpcMode(session: AgentSession, options: RpcModeOptions 
 					},
 					todoPhases: session.getVisibleTodoPhases(),
 					fastModeEnabled: session.isFastModeEnabled(),
+					planModeEnabled: session.getPlanModeState()?.enabled === true,
 					tokensPerSecond: calculateTokensPerSecond(session.messages, session.isStreaming),
 					fastModeActive: session.isFastModeActive(),
 					fastModeSupported: session.isFastModeSupported(),
 					ultrafastSupported: session.isUltrafastModeSupported(),
 					ultrafastEnabled: session.isUltrafastModeEnabled(),
 					fastModeUltrafast: session.isUltrafastModeEnabled(),
+					extendedContextEnabled: cfgExtendedContext.get(session.settings),
+					computerActive: session.getEvalPreludes().some(prelude => prelude.name === COMPUTER_PRELUDE.name),
+					dictationAvailable: isDictationAvailable(
+						session.settings,
+						session.modelRegistry,
+						session.model?.provider,
+					),
 					slowModeSupported: session.isSlowModeSupported(),
 					slowModeEnabled: session.isSlowModeEnabled(),
 					slowModeScope: session.getSlowModeScope(),
@@ -3977,6 +4215,11 @@ export async function runRpcMode(session: AgentSession, options: RpcModeOptions 
 							},
 						};
 					})(),
+					advisorEnabled: advisorOverview.configured,
+					// Stopping the runtime keeps the last statuses for the status line; a disabled advisor reports no roster.
+					advisors: advisorOverview.configured
+						? advisorOverview.advisors.map(({ name, status, model }) => ({ name, status, model }))
+						: [],
 					messageCount: session.messages.length,
 					systemPrompt: session.systemPrompt,
 					dumpTools: session.agent.state.tools.map(tool => ({
@@ -3988,7 +4231,6 @@ export async function runRpcMode(session: AgentSession, options: RpcModeOptions 
 					contextUsage: session.getContextUsage(),
 					compactionCount: session.sessionManager.getCompactionCount(),
 					scheduledPrompts: [...session.scheduledPrompts.prompts],
-					planModeEnabled: session.getPlanModeState()?.enabled ?? false,
 					preciseModeEnabled: preciseModeController.enabled,
 					pendingColdCompaction: session.getPendingColdCompaction() ?? null,
 					activeModelPreset: buildRpcActiveModelPreset(session.settings),
@@ -4004,6 +4246,9 @@ export async function runRpcMode(session: AgentSession, options: RpcModeOptions 
 			}
 
 			case "set_fast_mode": {
+				if (collabController.isGuest) {
+					return error(id, "set_fast_mode", "Only the collaboration host can change fast mode.");
+				}
 				if (
 					typeof command.enabled !== "boolean" ||
 					(command.ultrafast !== undefined && typeof command.ultrafast !== "boolean") ||
@@ -4044,6 +4289,9 @@ export async function runRpcMode(session: AgentSession, options: RpcModeOptions 
 			}
 
 			case "set_slow_mode": {
+				if (collabController.isGuest) {
+					return error(id, "set_slow_mode", "Only the collaboration host can change slow mode.");
+				}
 				// A truthy non-boolean must not flip a persisted global setting.
 				if (typeof command.enabled !== "boolean") {
 					return error(id, "set_slow_mode", "set_slow_mode requires boolean enabled");
@@ -4058,6 +4306,9 @@ export async function runRpcMode(session: AgentSession, options: RpcModeOptions 
 			}
 
 			case "set_sampling_override": {
+				if (collabController.isGuest) {
+					return error(id, "set_sampling_override", "Only the collaboration host can change sampling overrides.");
+				}
 				const { parameter, value } = command;
 				if (parameter !== "temperature" && parameter !== "topP" && parameter !== "topK") {
 					return error(id, "set_sampling_override", "Invalid sampling parameter.");
@@ -4091,6 +4342,9 @@ export async function runRpcMode(session: AgentSession, options: RpcModeOptions 
 			}
 
 			case "get_session_oauth_accounts": {
+				if (collabController.isGuest) {
+					return success(id, "get_session_oauth_accounts", null);
+				}
 				try {
 					const list = await session.listCurrentProviderOAuthAccounts();
 					if (!list) return success(id, "get_session_oauth_accounts", null);
@@ -4116,6 +4370,13 @@ export async function runRpcMode(session: AgentSession, options: RpcModeOptions 
 			}
 
 			case "set_session_oauth_account": {
+				if (collabController.isGuest) {
+					return error(
+						id,
+						"set_session_oauth_account",
+						"OAuth account pinning is only available on the collaboration host.",
+					);
+				}
 				if (session.isStreaming) {
 					return error(id, "set_session_oauth_account", "Cannot change account pin while streaming.");
 				}
@@ -4544,10 +4805,16 @@ export async function runRpcMode(session: AgentSession, options: RpcModeOptions 
 				if (typeof command.subagentId !== "string" || command.subagentId.length === 0) {
 					return error(id, "steer_subagent", "`subagentId` must be a non-empty string.");
 				}
-				if (typeof command.message !== "string" || !command.message.trim()) {
+				// Oryn：带图时允许正文为空（与 `prompt` 一样）
+				if (typeof command.message !== "string" || (!command.message.trim() && !command.images?.length)) {
 					return error(id, "steer_subagent", "`message` is required for steer_subagent.");
 				}
-				const failure = await handleRpcSteerSubagent(subagentRegistry, command.subagentId, command.message);
+				const failure = await handleRpcSteerSubagent(
+					subagentRegistry,
+					command.subagentId,
+					command.message,
+					command.images,
+				);
 				return failure ? error(id, "steer_subagent", failure) : success(id, "steer_subagent");
 			}
 
@@ -4591,6 +4858,39 @@ export async function runRpcMode(session: AgentSession, options: RpcModeOptions 
 						"cycle_model",
 						`Invalid direction: ${command.direction}. Expected "forward" or "backward".`,
 					);
+				}
+				if (collabController.isGuest) {
+					if (collabController.state.readOnly) {
+						return error(id, "cycle_model", "Model controls require a writable collaboration link");
+					}
+					const listed = await collabController.modelControl({ action: "list" });
+					if (listed?.action !== "list") {
+						return error(id, "cycle_model", "The collaboration host did not return models");
+					}
+					const models = listed.models;
+					if (models.length < 2) return success(id, "cycle_model", null);
+					const active = collabController.guestState?.model ?? session.model;
+					const currentIndex = active ? models.findIndex(m => routedModelsAreEqual(m, active)) : -1;
+					const delta = command.direction === "backward" ? -1 : 1;
+					const nextIndex = currentIndex < 0 ? 0 : (currentIndex + delta + models.length) % models.length;
+					const nextModel = models[nextIndex]!;
+					const switched = await collabController.modelControl({
+						action: "model",
+						provider: nextModel.provider,
+						modelId: nextModel.id,
+					});
+					if (switched?.action !== "model") {
+						return error(id, "cycle_model", "The collaboration host did not confirm the model change");
+					}
+					return success(id, "cycle_model", {
+						model: switched.model,
+						thinkingLevel:
+							switched.thinkingLevel ??
+							(collabController.guestState
+								? (collabController.guestState.thinkingLevel ?? ThinkingLevel.Off)
+								: session.thinkingLevel),
+						isScoped: false,
+					});
 				}
 				const result = await session.cycleModel(command.direction);
 				if (!result) {
@@ -4675,6 +4975,49 @@ export async function runRpcMode(session: AgentSession, options: RpcModeOptions 
 				if (!Number.isInteger(limit) || limit < 1) {
 					return error(id, "get_model_picker", "`limit` must be a positive integer.");
 				}
+				if (collabController.isGuest) {
+					if (collabController.state.readOnly) {
+						return success(id, "get_model_picker", { rows: [], recent: 0, total: 0 });
+					}
+					const rawQuery = typeof command.query === "string" ? command.query.trim().toLowerCase() : "";
+					if (rawQuery.startsWith("@")) {
+						return success(id, "get_model_picker", { rows: [], recent: 0, total: 0 });
+					}
+					const listed = await collabController.modelControl({ action: "list" });
+					if (listed?.action !== "list") {
+						return error(id, "get_model_picker", "The collaboration host did not return models");
+					}
+					const activeModel = collabController.guestState?.model ?? session.model;
+					const activeLevel = collabController.guestState
+						? (collabController.guestState.thinkingConfigured ??
+							collabController.guestState.thinkingLevel ??
+							ThinkingLevel.Off)
+						: session.configuredThinkingLevel();
+					const contextTokens = collabController.guestState?.contextUsage?.tokens ?? 0;
+					const tokens = rawQuery.split(/\s+/).filter(Boolean);
+					const matched = listed.models.filter(model => {
+						if (tokens.length === 0) return true;
+						const hay = `${model.provider}/${model.id} ${model.name}`.toLowerCase();
+						return tokens.every(tok => hay.includes(tok));
+					});
+					const rows = matched.slice(0, limit).map(model => {
+						const slider = thinkingSlider(model, activeLevel);
+						const current = activeModel ? routedModelsAreEqual(model, activeModel) : false;
+						const overContext =
+							contextTokens > 0 && typeof model.contextWindow === "number" && model.contextWindow > 0
+								? contextTokens > model.contextWindow
+								: false;
+						return {
+							provider: model.provider,
+							id: model.id,
+							name: model.name,
+							...(slider.disabled ? {} : { thinking: [...slider.steps], thinkingLevel: slider.value }),
+							...(current ? { current: true } : {}),
+							...(overContext ? { overContext: true } : {}),
+						};
+					});
+					return success(id, "get_model_picker", { rows, recent: 0, total: matched.length });
+				}
 				await session.modelRegistry.awaitBackgroundRefresh();
 				return success(id, "get_model_picker", modelPicker.query(command.query ?? "", limit));
 			}
@@ -4701,6 +5044,30 @@ export async function runRpcMode(session: AgentSession, options: RpcModeOptions 
 			}
 
 			case "cycle_thinking_level": {
+				if (collabController.isGuest) {
+					if (collabController.state.readOnly) {
+						return error(id, "cycle_thinking_level", "Model controls require a writable collaboration link");
+					}
+					const hostModel = collabController.guestState?.model ?? session.model;
+					const efforts = hostModel ? getSupportedEfforts(hostModel) : [];
+					if (efforts.length === 0) return success(id, "cycle_thinking_level", null);
+					const levels: Array<ThinkingLevel | "auto"> = [ThinkingLevel.Off, "auto", ...efforts];
+					const rawCurrent = collabController.guestState
+						? (collabController.guestState.thinkingConfigured ??
+							collabController.guestState.thinkingLevel ??
+							ThinkingLevel.Off)
+						: (session.configuredThinkingLevel() ?? ThinkingLevel.Off);
+					const current = rawCurrent === ThinkingLevel.Inherit ? ThinkingLevel.Off : rawCurrent;
+					const currentIndex = levels.indexOf(current);
+					const next = levels[(currentIndex + 1) % levels.length]!;
+					const result = await collabController.modelControl({ action: "effort", level: next });
+					if (result?.action !== "effort") {
+						return error(id, "cycle_thinking_level", "The collaboration host did not confirm the thinking level");
+					}
+					return success(id, "cycle_thinking_level", {
+						level: result.thinkingConfigured ?? result.thinkingLevel ?? next,
+					});
+				}
 				const level = session.cycleThinkingLevel();
 				if (!level) {
 					return success(id, "cycle_thinking_level", null);
@@ -4709,6 +5076,13 @@ export async function runRpcMode(session: AgentSession, options: RpcModeOptions 
 			}
 
 			case "get_available_thinking_levels": {
+				if (collabController.isGuest) {
+					const hostModel = collabController.guestState?.model ?? session.model;
+					const efforts = hostModel ? getSupportedEfforts(hostModel) : [];
+					return success(id, "get_available_thinking_levels", {
+						levels: efforts.length > 0 ? [ThinkingLevel.Off, ...efforts] : [ThinkingLevel.Off],
+					});
+				}
 				// Pi-compatible discovery: the selectable levels for the live model,
 				// including `off` (which `set_thinking_level` accepts but the
 				// effort-only helper excludes). OMP-only `auto`/`inherit` are
@@ -4851,6 +5225,7 @@ export async function runRpcMode(session: AgentSession, options: RpcModeOptions 
 				if (!result) {
 					return error(id, "fresh", "Session is busy (streaming or foreground execution in flight)", "busy");
 				}
+				await btw.close();
 				return success(id, "fresh", result);
 			}
 
@@ -5092,6 +5467,7 @@ export async function runRpcMode(session: AgentSession, options: RpcModeOptions 
 					return error(id, "switch_leaf", "Session is busy (streaming)", "busy");
 				}
 				try {
+					await btw.close();
 					const result = await applyRpcSwitchLeaf(session, command, rpcUiContext);
 					if (!result.cancelled && !result.aborted && !result.reopenAsk) {
 						const flush = persistRpcLeaf(session);
@@ -5100,6 +5476,7 @@ export async function runRpcMode(session: AgentSession, options: RpcModeOptions 
 					}
 					askReanswerAwaitingResumeLeafId = result.askReanswerCommitted ? result.activeLeafId : undefined;
 					if (!result.cancelled) {
+						await reconcilePlanAfterSwitch();
 						syncPreciseModeFromSession();
 					}
 					return success(id, "switch_leaf", result);
@@ -5510,7 +5887,15 @@ export async function runRpcMode(session: AgentSession, options: RpcModeOptions 
 			}
 
 			case "handoff": {
+				if (command.local) {
+					if (command.customInstructions)
+						return error(id, "handoff", "Local handoff does not take custom instructions");
+					const manager = session.sessionManager;
+					const savedPath = await saveLocalHandoff(manager.getBranchView(), manager.getCwd(), manager);
+					return success(id, "handoff", savedPath ? { savedPath } : null);
+				}
 				await session.compact(command.customInstructions, { mode: "handoff" });
+				await reconcilePlanAfterSwitch();
 				return success(id, "handoff", {});
 			}
 
@@ -5811,8 +6196,21 @@ export async function runRpcMode(session: AgentSession, options: RpcModeOptions 
 			// =================================================================
 
 			case "btw": {
-				const record = await btw.ask(command.question, command.recordId, command.inject, command.images);
+				const record = await btw.ask(
+					command.question,
+					command.recordId,
+					typeof command.inject === "boolean" ? command.inject : cfgBtwInject.get(session.settings),
+					command.images,
+				);
 				return success(id, "btw", { record });
+			}
+
+			case "btw_aside": {
+				if (collabController.isGuest || !session.isStreaming) {
+					return success(id, "btw_aside", { accepted: false });
+				}
+				const result = await btw.askWhileWorking(command.question, command.images);
+				return success(id, "btw_aside", result);
 			}
 
 			case "btw_cancel":
@@ -5942,6 +6340,51 @@ export async function runRpcMode(session: AgentSession, options: RpcModeOptions 
 							group: item.category,
 						})) ?? [],
 				});
+			}
+			case "get_internal_url_candidates": {
+				if (collabController.isGuest) {
+					return success(id, command.type, { prefix: "", items: [] });
+				}
+				internalUrlRequest?.abort();
+				internalUrlRequest = undefined;
+				const token = typeof command.token === "string" ? command.token : "";
+				if (!token || token.length > 1024) {
+					return success(id, command.type, { prefix: "", items: [] });
+				}
+				const controller = new AbortController();
+				internalUrlRequest = controller;
+				try {
+					const suggestions = await getInternalUrlSuggestions(
+						token,
+						session.sessionManager.getCwd(),
+						controller.signal,
+						() => ({
+							cwd: session.sessionManager.getCwd(),
+							sessionFile: session.sessionFile,
+							sessionId: session.sessionManager.getSessionId(),
+							activeRepoRoot: session.activeRepoRoot,
+						}),
+					);
+					if (controller.signal.aborted) {
+						return success(id, command.type, { prefix: "", items: [] });
+					}
+					return success(id, command.type, {
+						prefix: suggestions?.prefix ?? "",
+						items:
+							suggestions?.items.map(item => ({
+								value: `${item.value} `,
+								label: item.label,
+								...(item.description ? { description: item.description } : {}),
+							})) ?? [],
+					});
+				} catch (err: unknown) {
+					if (controller.signal.aborted) {
+						return success(id, command.type, { prefix: "", items: [] });
+					}
+					throw err;
+				} finally {
+					if (internalUrlRequest === controller) internalUrlRequest = undefined;
+				}
 			}
 			case "get_atom_refs": {
 				const secrets = session.describeSecretWireReferences();
@@ -6137,59 +6580,26 @@ export async function runRpcMode(session: AgentSession, options: RpcModeOptions 
 			}
 
 			case "set_plan_mode": {
-				// Mode arming needs tools the restricted (chat) session does not
-				// have — refuse rather than create a contradictory "plan rules +
-				// no tools" context (I3). Disarming stays allowed.
-				if (command.enabled && session.restrictToolNames) {
-					return error(
-						id,
-						"set_plan_mode",
-						"Plan mode is unavailable in a tool-free (chat) session.",
-						"mode_unavailable_in_chat",
-					);
+				if (typeof command.enabled !== "boolean") {
+					return error(id, "set_plan_mode", "enabled must be a boolean");
 				}
-				const planConflict = command.enabled ? orynPlanModeConflict(session) : undefined;
-				if (planConflict) return error(id, "set_plan_mode", planConflict);
-				const wasEnabled = session.getPlanModeState()?.enabled === true;
-				if (command.enabled) {
-					if (session.getPreciseModeState()?.enabled) {
-						return error(id, "set_plan_mode", "Exit precise mode first.");
-					}
-					if (vibeModeController.enabled) {
-						return error(id, "set_plan_mode", "Exit vibe mode first.");
-					}
-					if (goalModeController.state.enabled || goalModeController.state.status === "paused") {
-						return error(id, "set_plan_mode", "Exit goal mode first.");
-					}
-					session.setPlanModeState({
-						enabled: true,
-						planFilePath: "local://PLAN.md",
-					});
-					if (!wasEnabled) {
-						session.sessionManager.appendModeChange("plan", { planFilePath: "local://PLAN.md" });
-						await session.sessionManager.ensureOnDisk();
-					}
-				} else {
-					session.setPlanModeState(undefined);
-					if (wasEnabled) {
-						session.sessionManager.appendModeChange("none");
-						await session.sessionManager.ensureOnDisk();
-					}
+				if (collabController.isGuest) {
+					return error(id, "set_plan_mode", "Plan mode can only be changed by the collaboration host.");
 				}
-				planApprovalController.syncArmed();
-				if (command.enabled && !wasEnabled) {
-					await planModelController.onEnterPlanMode();
-				} else if (!command.enabled && wasEnabled) {
-					await planModelController.onExitPlanMode();
+				const result = await setPlanModeUnified(command.enabled);
+				if (!result.ok) {
+					return error(id, "set_plan_mode", result.message, result.code);
 				}
-				const state = session.getPlanModeState();
 				return success(id, "set_plan_mode", {
-					enabled: state?.enabled ?? false,
-					planFilePath: state?.planFilePath,
+					enabled: result.state?.enabled ?? false,
+					planFilePath: result.state?.planFilePath,
 				});
 			}
 
 			case "plan_approval": {
+				if (collabController.isGuest) {
+					return error(id, "plan_approval", "Plan approval can only be submitted by the collaboration host.");
+				}
 				try {
 					const result = await planApprovalController.resolve(command);
 					return success(id, "plan_approval", result);
@@ -6422,6 +6832,9 @@ export async function runRpcMode(session: AgentSession, options: RpcModeOptions 
 			}
 
 			case "apply_model_preset": {
+				if (collabController.isGuest) {
+					return error(id, "apply_model_preset", "Model presets can only be changed by the collaboration host.");
+				}
 				if (typeof command.name !== "string" || !command.name.trim()) {
 					return error(id, "apply_model_preset", "Preset name must be a non-empty string");
 				}
@@ -6471,6 +6884,9 @@ export async function runRpcMode(session: AgentSession, options: RpcModeOptions 
 			}
 
 			case "clear_model_preset": {
+				if (collabController.isGuest) {
+					return error(id, "clear_model_preset", "Model presets can only be changed by the collaboration host.");
+				}
 				try {
 					const result = await applyModelPreset(session.settings, session, undefined);
 					if (result.kind === "switched" || result.kind === "failed") {
@@ -6700,6 +7116,15 @@ export async function runRpcMode(session: AgentSession, options: RpcModeOptions 
 				const output = readRpcJobOutput(session, command.jobId, command.streamId);
 				if (!output) return error(id, command.type, "Background job no longer available");
 				return success(id, command.type, output);
+			}
+			case "cancel_job": {
+				if (collabController.isGuest) {
+					return error(id, command.type, "Only the collaboration host can cancel background jobs.");
+				}
+				if (typeof command.jobId !== "string" || !command.jobId.trim()) {
+					return error(id, command.type, "cancel_job requires a jobId");
+				}
+				return success(id, command.type, { cancelled: session.cancelTreeAsyncJob(command.jobId) });
 			}
 
 			case "oryn_cancel_job": {

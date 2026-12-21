@@ -7,9 +7,11 @@
  * turn is checkpointed into the session's BTW history sidecar, so the TUI and
  * RPC hosts read and continue the same topics.
  */
-import type { AssistantMessage, ImageContent } from "@oh-my-pi/pi-ai";
-import { logger, toError } from "@oh-my-pi/pi-utils";
+import type { AgentMessage } from "@oh-my-pi/pi-agent-core";
+import type { AssistantMessage, ImageContent, Message } from "@oh-my-pi/pi-ai";
+import { logger, Snowflake, toError } from "@oh-my-pi/pi-utils";
 import type { AgentSession } from "../../session/agent-session";
+import type { DroppedPrompt } from "../../session/agent-session-types";
 import { assistantMessageWithReplyText } from "../controllers/btw-controller";
 import {
 	BtwHistoryConflictError,
@@ -17,17 +19,37 @@ import {
 	BtwHistoryStore,
 	type BtwHistoryTurn,
 	formatBtwConversation,
+	getBtwInject,
 	getBtwLatestTurn,
 	getBtwRecordInject,
 	getBtwTurnKey,
 } from "../../session/btw-history";
-import { beginBtwTurn, patchLatestBtwTurn, renderBtwSteerPrompt, runBtwTurn } from "../../session/btw-turn";
+import {
+	beginBtwTurn,
+	btwPromptMessage,
+	patchLatestBtwTurn,
+	renderBtwSteerPrompt,
+	runBtwTurn,
+} from "../../session/btw-turn";
+import { BTW_INJECT_MESSAGE_TYPE } from "../../session/messages";
 import { cfgBtwInject } from "../settings";
-import type { RpcBtwDeltaFrame, RpcBtwHistoryRecord, RpcBtwInjectState, RpcBtwRecordFrame } from "./rpc-types";
+import type {
+	RpcBtwAsideDeltaFrame,
+	RpcBtwAsideFrame,
+	RpcBtwAsideRestoreFrame,
+	RpcBtwAsideState,
+	RpcBtwDeltaFrame,
+	RpcBtwHistoryRecord,
+	RpcBtwInjectState,
+	RpcBtwRecordFrame,
+} from "./rpc-types";
 
 type RpcBtwOutputFrame =
 	| RpcBtwDeltaFrame
 	| RpcBtwRecordFrame
+	| RpcBtwAsideFrame
+	| RpcBtwAsideDeltaFrame
+	| RpcBtwAsideRestoreFrame
 	| { type: "notice"; level: "error"; message: string; source: "btw-history" };
 
 /** Last successfully completed turn, kept so `btw_branch` can promote it. */
@@ -63,19 +85,46 @@ function sanitizeBtwImages(raw: unknown): ImageContent[] | undefined {
 	return cleaned;
 }
 
+interface RpcBtwSpanMessage {
+	readonly id: string;
+	readonly question: string;
+	readonly images?: ImageContent[];
+	state: RpcBtwAsideState;
+	injectedMessage?: AgentMessage;
+}
+
+interface RpcBtwSpan {
+	readonly sessionId: string;
+	record: BtwHistoryRecord | undefined;
+	answering: boolean;
+	starting: boolean;
+	ended?: "finished" | "stopped";
+	closeReason?: "run" | "session-close";
+	readonly queue: RpcBtwSpanMessage[];
+	readonly replay: Message[];
+	readonly asides: RpcBtwSpanMessage[];
+}
+
 interface RunningBtw {
 	record: BtwHistoryRecord;
 	store: BtwHistoryStore;
 	abort: AbortController;
-	/** The turn asked for a steering prompt in an `<inject>` block (explicit param or `btw.inject` setting). */
+	/** The turn asked for a steering prompt in an `<inject>` block (explicit param, `btw.inject`, or aside span). */
 	inject: boolean;
+	images?: ImageContent[];
+	span?: RpcBtwSpan;
+	spanMessage?: RpcBtwSpanMessage;
 }
 
 type BtwSession = Pick<
 	AgentSession,
 	"model" | "runEphemeralTurn" | "sessionManager" | "branchFromBtw" | "settings" | "prompt"
 > &
-	Partial<Pick<AgentSession, "hasPendingDeferredExtensions" | "loadDeferredExtensions">>;
+	Partial<
+		Pick<AgentSession, "hasPendingDeferredExtensions" | "loadDeferredExtensions" | "promptCustomMessage" | "messages">
+	> & {
+		agent?: Partial<Pick<AgentSession["agent"], "peekSteeringQueue">>;
+	};
 
 const CANCELLED_WHILE_STARTING = "The /btw question was cancelled before it started";
 
@@ -97,7 +146,9 @@ export class RpcBtwController {
 	#startingTopic: string | null | undefined;
 	/** Bumped by every cancel and session change; a `btw` still starting from before gives up. */
 	#epoch = 0;
-	/** Terminal checkpoint writes still in flight. */
+	/** Bumped only on session close / session change; cancel() never invalidates in-flight sends. */
+	#sessionEpoch = 0;
+	/** Terminal and initial checkpoint writes still in flight. */
 	readonly #writes = new Set<Promise<void>>();
 	/** Terminal checkpoints that failed, keyed by record id (latest wins); retried before any move. */
 	readonly #unsaved = new Map<string, RunningBtw>();
@@ -108,6 +159,10 @@ export class RpcBtwController {
 	readonly #injects = new Map<string, RpcBtwInjectState>();
 	/** Full-conversation steer state by turn key, preventing double-sends per turn. */
 	readonly #steers = new Map<string, "sending" | "sent">();
+	/** Active working-run span for `steeringTarget: aside`, scoped to one main run. */
+	#span: RpcBtwSpan | undefined;
+	/** In-flight verbatim/inject prompts reclaimed from `session.setPromptDropped` (TUI parity). */
+	readonly #droppedSends = new Map<string, (prompt: DroppedPrompt) => void>();
 
 	constructor(session: BtwSession, output: (frame: RpcBtwOutputFrame) => void) {
 		this.#session = session;
@@ -193,6 +248,462 @@ export class RpcBtwController {
 		}
 	}
 
+	/**
+	 * Answer a message sent while the main agent works (`steeringTarget: aside`) in the run's
+	 * side conversation. Returns `{ accepted: false }` when no turn could start and nothing queued
+	 * behind it (caller should steer main normally).
+	 */
+	async askWhileWorking(
+		question: string,
+		rawImages?: ImageContent[],
+	): Promise<{ accepted: boolean; asideId?: string }> {
+		const trimmed = typeof question === "string" ? question.trim() : "";
+		if (!trimmed) return { accepted: false };
+		const images = sanitizeBtwImages(rawImages);
+		const sessionId = this.#session.sessionManager.getSessionId();
+		if (this.#span?.sessionId !== sessionId) {
+			if (this.#span) this.#closeSpan(this.#span, "stopped");
+			this.#span = {
+				sessionId,
+				record: undefined,
+				answering: false,
+				starting: false,
+				queue: [],
+				replay: [],
+				asides: [],
+			};
+		}
+		const span = this.#span;
+		const asideId = Snowflake.next();
+		const spanMessage: RpcBtwSpanMessage = {
+			id: asideId,
+			question: trimmed,
+			...(images?.length ? { images } : {}),
+			state: {
+				id: asideId,
+				question: trimmed,
+				...(images?.length ? { images } : {}),
+				answer: "",
+				status: "running",
+			},
+		};
+		span.asides.push(spanMessage);
+		if (span.answering) {
+			span.queue.push(spanMessage);
+			this.#emitAside(spanMessage);
+			return { accepted: true, asideId };
+		}
+		if (await this.#askInSpan(span, spanMessage)) return { accepted: true, asideId };
+		if (span.queue.length === 0) {
+			const idx = span.asides.indexOf(spanMessage);
+			if (idx !== -1) span.asides.splice(idx, 1);
+			if (this.#span === span && span.asides.length === 0 && !span.record) {
+				this.#span = undefined;
+			}
+			return { accepted: false };
+		}
+		const batch = [spanMessage, ...span.queue.splice(0)];
+		for (const entry of batch) {
+			entry.state = { ...entry.state, status: "cancelled", handBack: "agent" };
+			this.#emitAside(entry);
+		}
+		void this.#sendAllVerbatim(batch, span.sessionId, this.#sessionEpoch);
+		return { accepted: true, asideId };
+	}
+
+	/** Reclaim a dropped prompt that came from a /btw inject/steer/verbatim send so RPC does not leak it to the editor. */
+	reclaimDroppedPrompt(prompt: DroppedPrompt): boolean {
+		const reclaim = this.#droppedSends.get(prompt.text);
+		if (!reclaim) return false;
+		this.#droppedSends.delete(prompt.text);
+		reclaim(prompt);
+		return true;
+	}
+
+	/** Main started a new run: close any stale span left by a run that ended without `agent_end`. */
+	beginWorkingRun(): void {
+		this.endWorkingSpan("stopped");
+	}
+
+	/** Main's run ended: hand back unjudged aside messages (to main if finished, or composer if stopped). */
+	endWorkingSpan(outcome: "finished" | "stopped"): void {
+		const span = this.#span;
+		if (!span) return;
+		this.#span = undefined;
+		this.#closeSpan(span, outcome, "run");
+	}
+
+	#closeSpan(span: RpcBtwSpan, outcome: "finished" | "stopped", reason: "run" | "session-close" = "run"): void {
+		span.ended = outcome;
+		span.closeReason = reason;
+		this.#handBackSpan(span);
+		const running = this.#running;
+		if (running?.span === span) this.cancel();
+		if (outcome === "stopped" && reason === "run") {
+			const taken = this.#session.messages ?? [];
+			const queued = this.#session.agent?.peekSteeringQueue?.() ?? [];
+			for (const entry of span.asides) {
+				if (!entry.injectedMessage) continue;
+				if (taken.includes(entry.injectedMessage) || queued.includes(entry.injectedMessage)) continue;
+				entry.state = { ...entry.state, delivery: "failed", handBack: "editor" };
+				this.#emitAside(entry);
+			}
+		}
+	}
+
+	#handBackSpan(span: RpcBtwSpan): void {
+		if (span.starting || !span.ended) return;
+		const pending: RpcBtwSpanMessage[] = [];
+		const running = this.#running;
+		if (running?.span === span && running.spanMessage && !this.#injects.has(getBtwTurnKey(running.record))) {
+			pending.push(running.spanMessage);
+			this.cancel();
+		}
+		pending.push(...span.queue.splice(0));
+		if (pending.length === 0) return;
+		if (span.closeReason === "session-close") {
+			for (const entry of pending) {
+				if (entry.state.status === "running") {
+					entry.state = { ...entry.state, status: "cancelled" };
+					this.#emitAside(entry);
+				}
+			}
+			return;
+		}
+		const handBack = span.ended === "stopped" ? "editor" : "agent";
+		for (const entry of pending) {
+			entry.state = {
+				...entry.state,
+				...(entry.state.status === "running" ? { status: "cancelled" as const } : {}),
+				handBack,
+			};
+			this.#emitAside(entry);
+		}
+		if (span.ended === "stopped") {
+			this.#output({
+				type: "btw_aside_restore",
+				messages: pending.map(entry => ({
+					text: entry.question,
+					...(entry.images?.length ? { images: entry.images } : {}),
+				})),
+			});
+			return;
+		}
+		void this.#sendAllVerbatim(pending, span.sessionId, this.#sessionEpoch);
+	}
+
+	async #askInSpan(span: RpcBtwSpan, spanMessage: RpcBtwSpanMessage): Promise<boolean> {
+		span.answering = true;
+		span.starting = true;
+		let started = false;
+		try {
+			started = await this.#startSpanTurn(span, spanMessage);
+		} finally {
+			span.starting = false;
+			if (!started) span.answering = false;
+		}
+		if (!span.ended) return started;
+		if (!started) span.queue.unshift(spanMessage);
+		this.#handBackSpan(span);
+		return true;
+	}
+
+	async #startSpanTurn(span: RpcBtwSpan, spanMessage: RpcBtwSpanMessage): Promise<boolean> {
+		if (this.#startingTopic !== undefined || this.#running) return false;
+		if (!this.#session.model) return false;
+		this.#startingTopic = span.record?.id ?? null;
+		const epoch = this.#epoch;
+		try {
+			await this.#settleWrites();
+			const store = await this.#openStore(true);
+			if (epoch !== this.#epoch || span.ended || span.sessionId !== this.#session.sessionManager.getSessionId()) {
+				return false;
+			}
+			const previous = span.record ? store.getRecords().find(r => r.id === span.record?.id) : undefined;
+			if (!this.#session.model) return false;
+			const manager = this.#session.sessionManager;
+			await manager.ensureOnDisk();
+			if (epoch !== this.#epoch || span.ended || span.sessionId !== manager.getSessionId()) {
+				return false;
+			}
+			const { record, history, conversationKey } = beginBtwTurn(
+				spanMessage.question,
+				manager.getLeafId(),
+				previous,
+				spanMessage.images,
+			);
+			try {
+				const initialWrite = store.upsert(record);
+				this.#writes.add(initialWrite);
+				try {
+					await initialWrite;
+				} finally {
+					this.#writes.delete(initialWrite);
+				}
+			} catch (error) {
+				logger.warn("Could not save /btw aside history", { error: toError(error).message });
+				return false;
+			}
+			if (epoch !== this.#epoch || span.ended || span.sessionId !== manager.getSessionId()) {
+				const cancelled = patchLatestBtwTurn(record, { status: "cancelled", updatedAt: Date.now() });
+				const cancelWrite = store.upsert(cancelled);
+				this.#writes.add(cancelWrite);
+				try {
+					await cancelWrite;
+				} catch (error) {
+					logger.warn("Could not cancel superseded /btw aside history", { error: toError(error).message });
+				} finally {
+					this.#writes.delete(cancelWrite);
+				}
+				return false;
+			}
+			const running: RunningBtw = {
+				record,
+				store,
+				abort: new AbortController(),
+				inject: true,
+				...(spanMessage.images?.length ? { images: spanMessage.images } : {}),
+				span,
+				spanMessage,
+			};
+			this.#running = running;
+			span.record = record;
+			spanMessage.state = { ...spanMessage.state, recordId: record.id };
+			this.#emitAside(spanMessage);
+			this.#output({ type: "btw_record", record: toRpcRecord(record), branchable: false });
+			setTimeout(
+				() => void this.#run(running, spanMessage.question, history, conversationKey, spanMessage.images),
+				0,
+			);
+			return true;
+		} catch (error) {
+			logger.warn("Failed to start /btw aside turn", { error: toError(error).message });
+			return false;
+		} finally {
+			this.#startingTopic = undefined;
+		}
+	}
+
+	async #pumpSpan(span: RpcBtwSpan): Promise<void> {
+		while (!span.answering && !span.ended) {
+			if (span.sessionId !== this.#session.sessionManager.getSessionId()) return;
+			const next = span.queue.shift();
+			if (!next) return;
+			if (await this.#askInSpan(span, next)) return;
+			next.state = { ...next.state, status: "cancelled", handBack: "agent" };
+			this.#emitAside(next);
+			await this.#sendVerbatim(next, span.sessionId, this.#sessionEpoch);
+		}
+	}
+
+	#lastUserMessage(): AgentMessage | undefined {
+		return this.#session.messages?.findLast(
+			message =>
+				message.role === "user" || (message.role === "custom" && message.customType === BTW_INJECT_MESSAGE_TYPE),
+		);
+	}
+
+	async #sendAllVerbatim(
+		messages: readonly RpcBtwSpanMessage[],
+		sessionId: string,
+		sessionEpoch: number,
+	): Promise<void> {
+		for (const message of messages) {
+			if (sessionEpoch !== this.#sessionEpoch || sessionId !== this.#session.sessionManager.getSessionId()) return;
+			await this.#sendVerbatim(message, sessionId, sessionEpoch);
+		}
+	}
+
+	async #sendVerbatim(message: RpcBtwSpanMessage, sessionId: string, sessionEpoch: number): Promise<void> {
+		const isCurrentSession = (): boolean =>
+			sessionEpoch === this.#sessionEpoch && sessionId === this.#session.sessionManager.getSessionId();
+		const restore = (): void => {
+			if (!isCurrentSession()) return;
+			message.state = { ...message.state, handBack: "editor" };
+			this.#emitAside(message);
+			this.#output({
+				type: "btw_aside_restore",
+				messages: [{ text: message.question, ...(message.images?.length ? { images: message.images } : {}) }],
+			});
+		};
+		if (!isCurrentSession()) return;
+		const ready = await this.#awaitDeferredExtensions();
+		if (!ready.ok || !isCurrentSession()) {
+			restore();
+			return;
+		}
+		const outcome = Promise.withResolvers<boolean>();
+		let settled = false;
+		let queued = false;
+		let rolledBack = false;
+		let reclaimed = false;
+		const userBefore = this.#lastUserMessage();
+		const rollback = (): void => {
+			if (rolledBack) return;
+			rolledBack = true;
+			restore();
+		};
+		const settle = (sent: boolean): void => {
+			if (settled) return;
+			settled = true;
+			if (!sent) rollback();
+			outcome.resolve(sent);
+		};
+		const reclaim = (): void => {
+			reclaimed = true;
+			if (!settled) settle(false);
+			else rollback();
+		};
+		this.#droppedSends.set(message.question, reclaim);
+		this.#session
+			.prompt(message.question, {
+				expandPromptTemplates: false,
+				streamingBehavior: "steer",
+				throwOnDrop: true,
+				...(message.images?.length ? { images: message.images } : {}),
+				onPromptQueued: () => {
+					queued = true;
+				},
+				onPromptAdmitted: () => settle(true),
+			})
+			.then(
+				() => {
+					if (!settled && !reclaimed) settle(false);
+				},
+				() => {
+					if (reclaimed) return;
+					if (!settled) {
+						settle(queued);
+						return;
+					}
+					// Pre-dispatch failure after idle onPromptAdmitted: roll back if never queued or committed.
+					if (!queued && this.#lastUserMessage() === userBefore) rollback();
+				},
+			)
+			.finally(() => {
+				if (this.#droppedSends.get(message.question) === reclaim) this.#droppedSends.delete(message.question);
+			});
+		await outcome.promise;
+	}
+
+	async #steerHeld(running: RunningBtw, key: string, text: string): Promise<void> {
+		const spanMessage = running.spanMessage;
+		const sessionEpoch = this.#sessionEpoch;
+		this.#injects.set(key, "sending");
+		if (spanMessage) {
+			spanMessage.state = { ...spanMessage.state, delivery: "sending", injectedText: text };
+			this.#emitAside(spanMessage);
+		}
+		this.#output({ type: "btw_record", record: this.#toRpc(running.record), branchable: false });
+		const ready = await this.#awaitDeferredExtensions();
+		if (!ready.ok) {
+			this.#injects.set(key, "ready");
+			if (spanMessage) {
+				spanMessage.state = { ...spanMessage.state, delivery: "failed" };
+				this.#emitAside(spanMessage);
+			}
+			this.#output({ type: "btw_record", record: this.#toRpc(running.record), branchable: false });
+			return;
+		}
+		const rollback = (): void => {
+			if (sessionEpoch !== this.#sessionEpoch) return;
+			this.#injects.set(key, "ready");
+			if (spanMessage) {
+				spanMessage.state = { ...spanMessage.state, delivery: "failed" };
+				this.#emitAside(spanMessage);
+			}
+			this.#output({ type: "btw_record", record: this.#toRpc(running.record), branchable: false });
+		};
+		const sent = await this.#sendBtwInjectMessage(
+			text,
+			running.images,
+			messages => {
+				const queuedMsg = messages.at(-1);
+				if (spanMessage && queuedMsg) spanMessage.injectedMessage = queuedMsg;
+			},
+			rollback,
+		);
+		if (sessionEpoch !== this.#sessionEpoch) return;
+		this.#injects.set(key, sent.sent ? "sent" : "ready");
+		if (spanMessage) {
+			spanMessage.state = { ...spanMessage.state, delivery: sent.sent ? "sent" : "failed" };
+			this.#emitAside(spanMessage);
+		}
+		this.#output({ type: "btw_record", record: this.#toRpc(running.record), branchable: false });
+	}
+
+	#emitAside(entry: RpcBtwSpanMessage): void {
+		this.#output({ type: "btw_aside", aside: { ...entry.state } });
+	}
+
+	#sendBtwInjectMessage(
+		text: string,
+		images?: ImageContent[],
+		onQueued?: (messages: readonly AgentMessage[]) => void,
+		onLateRollback?: () => void,
+	): Promise<{ sent: boolean; reason?: string }> {
+		const outcome = Promise.withResolvers<{ sent: boolean; reason?: string }>();
+		let settled = false;
+		let queued = false;
+		let reclaimed = false;
+		const userBefore = this.#lastUserMessage();
+		const settle = (sent: boolean, reason?: string): void => {
+			if (settled) return;
+			settled = true;
+			outcome.resolve(reason ? { sent, reason } : { sent });
+		};
+		const reclaim = (prompt: DroppedPrompt): void => {
+			reclaimed = true;
+			if (!settled) settle(false, prompt.reason);
+			else onLateRollback?.();
+		};
+		this.#droppedSends.set(text, reclaim);
+		const delivery = {
+			streamingBehavior: "steer" as const,
+			throwOnDrop: true,
+			onPromptQueued: (messages: readonly AgentMessage[]) => {
+				queued = true;
+				onQueued?.(messages);
+			},
+			onPromptAdmitted: () => settle(true),
+		};
+		const sendPromise = this.#session.promptCustomMessage
+			? this.#session.promptCustomMessage(
+					{
+						customType: BTW_INJECT_MESSAGE_TYPE,
+						content: images?.length ? [{ type: "text", text }, ...images] : text,
+						display: true,
+						attribution: "user",
+					},
+					{ ...delivery, queueChipText: text },
+				)
+			: this.#session.prompt(text, {
+					...delivery,
+					expandPromptTemplates: false,
+					...(images?.length ? { images } : {}),
+				});
+		sendPromise
+			.then(
+				// A drop while queueing resolves without admission: nothing was sent.
+				() => {
+					if (!settled && !reclaimed) settle(false);
+				},
+				// Already in the steer queue: it was sent, so keep the mark; pre-dispatch failure after idle admission rolls back.
+				(error: unknown) => {
+					if (reclaimed) return;
+					if (!settled) {
+						settle(queued, queued ? undefined : toError(error).message);
+						return;
+					}
+					if (!queued && this.#lastUserMessage() === userBefore) onLateRollback?.();
+				},
+			)
+			.finally(() => {
+				if (this.#droppedSends.get(text) === reclaim) this.#droppedSends.delete(text);
+			});
+		return outcome.promise;
+	}
+
 	/** Cancel the running or starting question (only if it is topic `recordId`, when given). */
 	cancel(recordId?: string): boolean {
 		const running = this.#running;
@@ -227,14 +738,14 @@ export class RpcBtwController {
 		if (!this.#session.hasPendingDeferredExtensions || !this.#session.loadDeferredExtensions) {
 			return { ok: true };
 		}
-		const epoch = this.#epoch;
+		const sessionEpoch = this.#sessionEpoch;
 		const sessionId = this.#session.sessionManager.getSessionId();
 		try {
 			await this.#session.loadDeferredExtensions();
 		} catch (error) {
 			return { ok: false, reason: toError(error).message };
 		}
-		if (epoch !== this.#epoch || sessionId !== this.#session.sessionManager.getSessionId()) {
+		if (sessionEpoch !== this.#sessionEpoch || sessionId !== this.#session.sessionManager.getSessionId()) {
 			return { ok: false, reason: "Session changed before message could be sent" };
 		}
 		return { ok: true };
@@ -256,41 +767,24 @@ export class RpcBtwController {
 			throw new Error("This /btw answer has no steering prompt to send");
 		}
 		if (this.#injects.get(key) !== "ready") return { sent: this.#injects.get(key) === "sent" };
-		const outcome = Promise.withResolvers<{ sent: boolean; reason?: string }>();
-		let settled = false;
-		let queued = false;
-		// The first outcome wins: the prompt's own promise also settles when the turn ends.
-		const settle = (sent: boolean, reason?: string): void => {
-			if (settled) return;
-			settled = true;
-			this.#injects.set(key, sent ? "sent" : "ready");
-			this.#output({ type: "btw_record", record: this.#toRpc(record) });
-			outcome.resolve(reason ? { sent, reason } : { sent });
-		};
 		this.#injects.set(key, "sending");
 		this.#output({ type: "btw_record", record: this.#toRpc(record) });
 		const ready = await this.#awaitDeferredExtensions();
 		if (!ready.ok) {
-			settle(false, ready.reason);
-			return outcome.promise;
+			this.#injects.set(key, "ready");
+			this.#output({ type: "btw_record", record: this.#toRpc(record) });
+			return ready.reason ? { sent: false, reason: ready.reason } : { sent: false };
 		}
-		this.#session
-			.prompt(text, {
-				expandPromptTemplates: false,
-				streamingBehavior: "steer",
-				throwOnDrop: true,
-				onPromptQueued: () => {
-					queued = true;
-				},
-				onPromptAdmitted: () => settle(true),
-			})
-			.then(
-				// A drop while queueing resolves without admission: nothing was sent.
-				() => settle(false),
-				// Already in the steer queue: it was sent, so keep the mark.
-				(error: unknown) => (queued ? settle(true) : settle(false, toError(error).message)),
-			);
-		return outcome.promise;
+		const sessionEpoch = this.#sessionEpoch;
+		const result = await this.#sendBtwInjectMessage(text, undefined, undefined, () => {
+			if (sessionEpoch !== this.#sessionEpoch) return;
+			this.#injects.set(key, "ready");
+			this.#output({ type: "btw_record", record: this.#toRpc(record) });
+		});
+		if (sessionEpoch !== this.#sessionEpoch) return result;
+		this.#injects.set(key, result.sent ? "sent" : "ready");
+		this.#output({ type: "btw_record", record: this.#toRpc(record) });
+		return result;
 	}
 
 	/**
@@ -319,37 +813,21 @@ export class RpcBtwController {
 		if (existing === "sending") return { sent: false, reason: "Already sending this /btw conversation" };
 
 		const text = renderBtwSteerPrompt(conversation);
-		const outcome = Promise.withResolvers<{ sent: boolean; reason?: string }>();
-		let settled = false;
-		let queued = false;
-		const settle = (sent: boolean, reason?: string): void => {
-			if (settled) return;
-			settled = true;
-			if (sent) this.#steers.set(key, "sent");
-			else this.#steers.delete(key);
-			outcome.resolve(reason ? { sent, reason } : { sent });
-		};
 		this.#steers.set(key, "sending");
 		const ready = await this.#awaitDeferredExtensions();
 		if (!ready.ok) {
-			settle(false, ready.reason);
-			return outcome.promise;
+			this.#steers.delete(key);
+			return ready.reason ? { sent: false, reason: ready.reason } : { sent: false };
 		}
-		this.#session
-			.prompt(text, {
-				expandPromptTemplates: false,
-				streamingBehavior: "steer",
-				throwOnDrop: true,
-				onPromptQueued: () => {
-					queued = true;
-				},
-				onPromptAdmitted: () => settle(true),
-			})
-			.then(
-				() => settle(false),
-				(error: unknown) => (queued ? settle(true) : settle(false, toError(error).message)),
-			);
-		return outcome.promise;
+		const sessionEpoch = this.#sessionEpoch;
+		const result = await this.#sendBtwInjectMessage(text, undefined, undefined, () => {
+			if (sessionEpoch !== this.#sessionEpoch) return;
+			this.#steers.delete(key);
+		});
+		if (sessionEpoch !== this.#sessionEpoch) return result;
+		if (result.sent) this.#steers.set(key, "sent");
+		else this.#steers.delete(key);
+		return result;
 	}
 
 	#toRpc(record: BtwHistoryRecord): RpcBtwHistoryRecord {
@@ -363,6 +841,12 @@ export class RpcBtwController {
 	 */
 	async close(): Promise<void> {
 		this.#epoch++;
+		this.#sessionEpoch++;
+		const span = this.#span;
+		if (span) {
+			this.#span = undefined;
+			this.#closeSpan(span, "stopped", "session-close");
+		}
 		this.cancel();
 		await this.#settleWrites();
 	}
@@ -423,6 +907,7 @@ export class RpcBtwController {
 		} else if (this.#running) {
 			// Replaced outside a host command (an extension switched sessions): the old
 			// session's question must not keep streaming into this one's view.
+			this.#sessionEpoch++;
 			this.cancel();
 		}
 		const store = await BtwHistoryStore.open(artifactsDir);
@@ -441,50 +926,76 @@ export class RpcBtwController {
 		images?: ImageContent[],
 	): Promise<void> {
 		if (this.#running !== running) return;
+		const startedAt = Date.now();
+		const replay = running.span?.replay;
 		try {
-			const { replyText, assistantMessage } = await runBtwTurn(this.#session, {
+			const { replyText, assistantMessage, messages } = await runBtwTurn(this.#session, {
 				question,
 				images,
 				history,
+				...(replay?.length ? { replay: [...replay] } : {}),
 				inject: running.inject,
+				...(running.span ? { working: true } : {}),
 				conversationKey,
 				signal: running.abort.signal,
 				onTextDelta: delta => {
 					if (this.#running !== running) return;
 					const latest = getBtwLatestTurn(running.record);
+					const nextAnswer = latest.answer + delta;
 					running.record = patchLatestBtwTurn(running.record, {
-						answer: latest.answer + delta,
+						answer: nextAnswer,
 						updatedAt: Date.now(),
 					});
-					this.#output({
-						type: "btw_delta",
-						recordId: running.record.id,
-						delta,
-					});
+					if (running.spanMessage) {
+						running.spanMessage.state = { ...running.spanMessage.state, answer: nextAnswer };
+						this.#output({
+							type: "btw_aside_delta",
+							asideId: running.spanMessage.id,
+							delta,
+						});
+					} else {
+						this.#output({
+							type: "btw_delta",
+							recordId: running.record.id,
+							delta,
+						});
+					}
+					// A span turn's `<inject>` block steers main as soon as it closes, while prose keeps streaming.
+					if (running.span) {
+						const key = getBtwTurnKey(running.record);
+						const held = this.#injects.has(key) ? undefined : getBtwInject(nextAnswer);
+						if (held !== undefined) void this.#steerHeld(running, key, held);
+					}
 				},
 			});
 			// Cancelled (or superseded) while the reply resolved: the turn is not
 			// complete, so it must not become branchable.
 			if (this.#running !== running) return;
+			replay?.push(
+				btwPromptMessage(question, images, { inject: running.inject, working: true }, startedAt),
+				...messages,
+			);
 			this.#finish(running, {
 				answer: replyText,
 				status: "complete",
 				updatedAt: Date.now(),
 			});
-			const leafId = running.record.leafId;
-			const sessionId = this.#session.sessionManager?.getSessionId() ?? null;
-			// A null leaf (ephemeral start) can't be branched — branchFromBtw requires it.
-			// Branch the visible answer (TUI parity), not raw provider parts.
-			this.#completed =
-				leafId && sessionId
-					? {
-							question,
-							assistantMessage: assistantMessageWithReplyText(assistantMessage, replyText),
-							leafId,
-							sessionId,
-							...(images?.length ? { images } : {}),
-						}
-					: undefined;
+			if (!running.span) {
+				const leafId = running.record.leafId;
+				const sessionId = this.#session.sessionManager?.getSessionId() ?? null;
+				// A null leaf (ephemeral start) can't be branched — branchFromBtw requires it.
+				// Branch the visible answer (TUI parity), not raw provider parts.
+				this.#completed =
+					leafId && sessionId
+						? {
+								question,
+								assistantMessage: assistantMessageWithReplyText(assistantMessage, replyText),
+								leafId,
+								sessionId,
+								...(images?.length ? { images } : {}),
+							}
+						: undefined;
+			}
 		} catch (error) {
 			this.#finish(running, {
 				status: "error",
@@ -499,15 +1010,30 @@ export class RpcBtwController {
 		if (this.#running !== running) return;
 		this.#running = undefined;
 		running.record = patchLatestBtwTurn(running.record, patch);
-		const inject = running.inject ? getBtwRecordInject(running.record) : undefined;
+		const latest = getBtwLatestTurn(running.record);
+		const key = getBtwTurnKey(running.record);
+		const inject = running.inject && !this.#injects.has(key) ? getBtwRecordInject(running.record) : undefined;
 		// Only an answer asked with the inject instruction can be sent, even if the setting is turned on later.
-		if (inject !== undefined) {
-			this.#injects.set(getBtwTurnKey(running.record), "ready");
+		if (inject !== undefined && running.span) {
+			void this.#steerHeld(running, key, inject);
+		} else if (inject !== undefined) {
+			this.#injects.set(key, "ready");
+		}
+		if (running.spanMessage) {
+			running.spanMessage.state = {
+				...running.spanMessage.state,
+				recordId: running.record.id,
+				answer: latest.answer,
+				status: latest.status,
+				...(latest.error !== undefined ? { error: latest.error } : {}),
+			};
+			this.#emitAside(running.spanMessage);
 		}
 		this.#output({
 			type: "btw_record",
 			record: this.#toRpc(running.record),
 			...(inject === undefined ? {} : { inject }),
+			...(running.span ? { branchable: false } : {}),
 		});
 		const write = running.store.upsert(running.record).then(
 			() => {
@@ -527,5 +1053,16 @@ export class RpcBtwController {
 		);
 		this.#writes.add(write);
 		void write.finally(() => this.#writes.delete(write));
+		if (running.span) {
+			const span = running.span;
+			span.record = running.record;
+			span.answering = false;
+			if (running.spanMessage && latest.status === "error" && !this.#injects.has(key)) {
+				running.spanMessage.state = { ...running.spanMessage.state, handBack: "agent" };
+				this.#emitAside(running.spanMessage);
+				void this.#sendVerbatim(running.spanMessage, span.sessionId, this.#sessionEpoch);
+			}
+			void this.#pumpSpan(span);
+		}
 	}
 }
