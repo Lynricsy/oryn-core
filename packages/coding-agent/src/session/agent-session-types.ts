@@ -59,6 +59,7 @@ import type { CodexAutoRedeemCoordinator } from "./codex-auto-reset";
 import type { PersistentThinking } from "./persistent-thinking";
 import type { UsageStatistics } from "./session-entries";
 import type { SettingsGatedToolDelta, SkillVisibilitySnapshot, SystemPromptRebuilder } from "./session-tools";
+import type { ModelInstruction } from "./model-instructions";
 import type { AdvisorToolFactory } from "./session-advisors";
 import type { CostGateApi } from "./cost-gate";
 import type { SessionManager } from "./session-manager";
@@ -253,6 +254,12 @@ export interface AgentSessionConfig {
 	scopedModelsFromSettings?: boolean;
 	/** Initial session thinking selector. */
 	thinkingLevel?: ConfiguredThinkingLevel;
+	/** `--model` (or an SDK `model`/`modelPattern`): the model a fresh transcript starts on with `modelRoleStorage: session`. */
+	launchModel?: Model;
+	/** `--preset`: the preset a fresh transcript starts on with `modelRoleStorage: session`, over `modelPreset`. */
+	launchModelPreset?: string;
+	/** `--thinking` (or an SDK `thinkingLevel`): the selector a fresh transcript starts at with `modelRoleStorage: session`. */
+	launchThinkingLevel?: ConfiguredThinkingLevel;
 	/** Hard ceiling on the session's thinking effort (e.g. a task spawn's `task.maxEffort`-capped hint); every later change, including retry-fallback recovery, is re-clamped to it. */
 	thinkingLevelCeiling?: ThinkingLevelCeiling;
 	/** Validate a candidate for a model change against the session's dispatch restrictions. */
@@ -416,6 +423,8 @@ export interface AgentSessionConfig {
 	convertToLlm?: (messages: AgentMessage[], model: Model | undefined) => Message[] | Promise<Message[]>;
 	/** System prompt builder that can consider tool availability. */
 	rebuildSystemPrompt?: SystemPromptRebuilder;
+	/** `model-instructions/*.md` text the prompt carries while `model` is active. */
+	modelInstructions?: (model: Model) => readonly ModelInstruction[];
 	/** Sources of the initial base prompt, as returned by `buildSystemPrompt`. */
 	systemPromptSources?: SystemPromptSources;
 	/** Tools mounted as bash commands, for `/tools` display. */

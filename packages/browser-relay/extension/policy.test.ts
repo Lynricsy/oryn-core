@@ -102,7 +102,7 @@ describe("CloudPolicyEngine (M27 Rev 1)", () => {
 		expect(nav.kind).toBe("allow");
 	});
 
-	it("共享现有 Tab 跨主域名导航、敏感凭据 CDP、Target/Browser CDP 与 file:// 走非阻塞审批；chrome:// 与 findDownload 硬拒绝", () => {
+	it("共享现有 Tab 跨主域名导航、敏感凭据 CDP、Target/Browser CDP 与 file:// 走非阻塞审批；chrome:// 与下载相关操作硬拒绝", () => {
 		const engine = new CloudPolicyEngine();
 		engine.shareTab("thr_1", makeTab(10, "https://app.example.com/home"));
 
@@ -137,9 +137,12 @@ describe("CloudPolicyEngine (M27 Rev 1)", () => {
 			"require_approval",
 		);
 
-		// chrome:// 与 findDownload 硬拒绝
+		// chrome:// 与下载相关操作硬拒绝
 		expect(engine.authorizeRpc("thr_1", { op: "createTab", url: "chrome://settings" }, 1000).kind).toBe("deny");
-		expect(engine.authorizeRpc("thr_1", { op: "findDownload", guid: "g1" }, 1000).kind).toBe("deny");
+		expect(engine.authorizeRpc("thr_1", { op: "download", tabId: 1, url: "https://a.com/f.pdf" }, 1000).kind).toBe(
+			"deny",
+		);
+		expect(engine.authorizeRpc("thr_1", { op: "allowDownloads", url: "https://a.com" }, 1000).kind).toBe("deny");
 	});
 
 	it("clearSession 立即清空共享集合、待审批项与未消费票据", () => {

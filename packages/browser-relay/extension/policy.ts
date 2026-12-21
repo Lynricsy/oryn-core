@@ -10,7 +10,7 @@
  *    用户任意时间批准后仅写入本机放行票据（oneTimeGrants）或会话白名单，绝不事后执行过期旧 RPC，
  *    待通知线程由 agent 发起新一次重试时命中放行；
  * 4. 高危 CDP（凭据读取/嗅探、Target.* / Browser.* / SystemInfo.*）、file:// 以及已共享现有 Tab
- *    跨主域名导航同样走非阻塞两阶段审批；远端 reload 静默丢弃、findDownload 与浏览器内置页直接拒绝。
+ *    跨主域名导航同样走非阻塞两阶段审批；远端 reload 静默丢弃、下载相关操作与浏览器内置页直接拒绝。
  */
 import type {
 	ExtToRelayMessage,
@@ -289,8 +289,14 @@ export class CloudPolicyEngine {
 		const s = this.#ensure(threadId);
 		this.#pruneExpired(s, now);
 
-		if (rpc.op === "findDownload") {
-			return { kind: "deny", reason: "Oryn cloud relay disables findDownload to avoid exposing local file paths." };
+		// 下载相关操作会改本机浏览器设置或暴露本机文件路径（下载记录带 Chrome 保存的绝对路径）
+		if (
+			rpc.op === "download" ||
+			rpc.op === "allowDownloads" ||
+			rpc.op === "nameDownloads" ||
+			rpc.op === "nameDownload"
+		) {
+			return { kind: "deny", reason: `Oryn cloud relay disables ${rpc.op} to avoid exposing local file paths.` };
 		}
 
 		if (rpc.op === "createTab") {

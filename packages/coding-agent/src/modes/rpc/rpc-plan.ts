@@ -13,12 +13,7 @@ import * as path from "node:path";
 import { AgentBusyError, type AgentToolResult } from "@oh-my-pi/pi-agent-core";
 import { isEnoent, logger, prompt } from "@oh-my-pi/pi-utils";
 import { type LocalProtocolOptions, resolveLocalUrlToPath } from "../../internal-urls";
-import {
-	humanizePlanTitle,
-	normalizePlanTitle,
-	type PlanApprovalDetails,
-	resolveApprovedPlan,
-} from "../../plan-mode/approved-plan";
+import { normalizePlanTitle, type PlanApprovalDetails, resolveApprovedPlan } from "../../plan-mode/approved-plan";
 import { autosaveApprovedPlan } from "../../plan-mode/plan-autosave";
 import { listPlanFiles, readPlanFile, resolvePlanFilePath } from "../../plan-mode/plan-files";
 import { planSaveFileName } from "../../plan-mode/plan-save";

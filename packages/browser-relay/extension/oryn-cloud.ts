@@ -513,8 +513,8 @@ export class OrynCloudClient {
 	}
 
 	async #handleRelayPayload(threadId: string, payload: RelayToExtMessage): Promise<void> {
-		// 远端 reload 静默丢弃（禁止云端触发本机扩展重载）
-		if (payload.t === "reload" || payload.t === "pong") return;
+		// 只执行 RPC：远端 reload 静默丢弃（禁止云端触发本机扩展重载）；覆盖层输入回显与侧栏调用的应答在云端模式下用不到
+		if (payload.t !== "rpc") return;
 
 		const decision = this.policy.authorizeRpc(threadId, payload);
 		if (decision.kind === "deny") {

@@ -2649,12 +2649,18 @@ export async function runRpcMode(session: AgentSession, options: RpcModeOptions 
 		executionTiers: createOrynPlanExecutionTiers(session, target => planModelController.setExecutionTarget(target)),
 	});
 	const preciseModeController = new OrynPreciseModeController(session, output);
-	// Oryn：会话切换后计划模式按活动分支恢复（跨重启持久化），不像上游那样一律写 `mode_change:"none"` 退出
+	// Oryn：`switch_session` / `open_session` 换到已有会话文件时，计划模式按该文件的活动分支恢复（跨重启持久化），
+	// 不像上游那样写 `mode_change:"none"` 退出；新建、分叉、分支与树内跳转仍照上游退出计划模式（模型随之恢复）。
+	let planSwitchRestoresJournal = false;
 	const reconcilePlanAfterSwitch = async (): Promise<void> => {
-		await planApprovalController.resetForSessionSwitch({ keepPlanJournal: true });
+		await planApprovalController.resetForSessionSwitch({ keepPlanJournal: planSwitchRestoresJournal });
 		await planModelController.reconcileAfterSessionOpen(() => planApprovalController.syncArmed());
 	};
-	session.setSessionSwitchReconciler(reconcilePlanAfterSwitch);
+	// 会话只有一个切换对账钩子：取代精准模式控制器构造时装的那个，两者都在这里做
+	session.setSessionSwitchReconciler(async () => {
+		preciseModeController.restore();
+		await reconcilePlanAfterSwitch();
+	});
 	const setPlanModeUnified = async (
 		enabled: boolean,
 	): Promise<{ ok: true; state: PlanModeState | undefined } | { ok: false; message: string; code?: string }> => {
@@ -3948,6 +3954,7 @@ export async function runRpcMode(session: AgentSession, options: RpcModeOptions 
 				if (command.type === "branch" && command.interrupt) loopModeController.pause();
 				using runEnd = watchRunEnd(session);
 				let result: RpcSessionChangeResult | undefined;
+				planSwitchRestoresJournal = change.type === "switch_session";
 				try {
 					result = await handleRpcSessionChange(session, change, subagentRegistry, requestedModel);
 				} catch (err) {
@@ -3955,6 +3962,7 @@ export async function runRpcMode(session: AgentSession, options: RpcModeOptions 
 					if (err instanceof SessionBusyError) return error(id, command.type, err.message, "session_busy");
 					throw err;
 				} finally {
+					planSwitchRestoresJournal = false;
 					// Branch and fork switch files in-process without detaching a run (fork requires idle). A change that
 					// throws detached the run if it ended the run that was open when it began (a switch that fails after
 					// it cancelled the session's jobs closes that run without an agent_end, even when a session_switch
@@ -4078,9 +4086,11 @@ export async function runRpcMode(session: AgentSession, options: RpcModeOptions 
 				await btw.close();
 				await goalController.beginSessionChange();
 				let result: RpcOpenSessionResult | undefined;
+				planSwitchRestoresJournal = true;
 				try {
 					result = await openRpcSession(session, target, subagentRegistry, request.apply.model);
 				} finally {
+					planSwitchRestoresJournal = false;
 					// Opening the session that is already open leaves a live run going (see below).
 					await goalController.endSessionChange({
 						detachedRun: session.sessionFile !== fileBeforeOpen,

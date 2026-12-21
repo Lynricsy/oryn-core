@@ -22,7 +22,9 @@ let pollTimer: NodeJS.Timeout | null = null;
 let rendering = false;
 let rerenderQueued = false;
 async function callBg<T = unknown>(msg: Record<string, unknown>): Promise<T> {
-	return await chrome.runtime.sendMessage<T>(msg);
+	// 后台按消息类型回不同的结构，由调用方声明期望的类型
+	const reply: T = await chrome.runtime.sendMessage(msg);
+	return reply;
 }
 
 function el<K extends keyof HTMLElementTagNameMap>(
