@@ -188,7 +188,7 @@ pub struct ThinkingContent {
 	pub summary: Option<bool>,
 	/// Prose the model addressed to the user, returned by the provider as thinking; present it as answer text.
 	pub narration: Option<bool>,
-	/// Returned under Anthropic progress-updates display; when non-empty, present it as a status line, not reasoning.
+	/// Returned under Anthropic progress-updates display or between_tools thinking; when non-empty, present it as a status line, not reasoning.
 	pub progress_update: Option<bool>,
 	/// Wall-clock duration of this thinking block in milliseconds.
 	pub duration: Option<f64>,

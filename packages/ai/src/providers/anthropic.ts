@@ -2469,10 +2469,13 @@ const streamAnthropicOnce = (
 									type: "thinking",
 									thinking,
 									thinkingSignature: typeof contentBlock.signature === "string" ? contentBlock.signature : "",
-									// Oryn: flag blocks from the display this request actually sent.
+									// Oryn: flag blocks of requests whose non-empty thinking is all progress
+									// updates: `display: "updates"`, or Sonnet 5.5's `between_tools`.
 									...(params.thinking &&
-										"display" in params.thinking &&
-										params.thinking.display === "updates" && { progressUpdate: true }),
+										(params.thinking.type === "between_tools" ||
+											("display" in params.thinking && params.thinking.display === "updates")) && {
+											progressUpdate: true,
+										}),
 									...blockIndex,
 								});
 								stream.push({ type: "thinking_start", contentIndex, partial: output });

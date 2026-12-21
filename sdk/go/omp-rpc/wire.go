@@ -90,7 +90,7 @@ type ThinkingContent struct {
 	Summary           *bool   `json:"summary,omitempty"`
 	// Prose the model addressed to the user, returned by the provider as thinking; present it as answer text.
 	Narration *bool `json:"narration,omitempty"`
-	// Returned under Anthropic progress-updates display; when non-empty, present it as a status line, not reasoning.
+	// Returned under Anthropic progress-updates display or between_tools thinking; when non-empty, present it as a status line, not reasoning.
 	ProgressUpdate *bool `json:"progressUpdate,omitempty"`
 	// Wall-clock duration of this thinking block in milliseconds.
 	Duration *float64 `json:"duration,omitempty"`

@@ -1219,7 +1219,7 @@
 				},
 				"progressUpdate": {
 					"type": "boolean",
-					"description": "Returned under Anthropic progress-updates display; when non-empty, present it as a status line, not reasoning."
+					"description": "Returned under Anthropic progress-updates display or between_tools thinking; when non-empty, present it as a status line, not reasoning."
 				},
 				"duration": {
 					"type": "number",

@@ -33,7 +33,7 @@ function claude(id: string) {
 	return buildModel(spec);
 }
 
-async function streamWithUpdatesRequested(id: string) {
+async function streamProgressTurn(id: string, options: { thinkingEnabled: boolean; thinkingDisplay?: "updates" }) {
 	const payloads = stubAnthropicCreate(() => [
 		messageStart(),
 		...thinkingBlock(0, ""),
@@ -44,10 +44,10 @@ async function streamWithUpdatesRequested(id: string) {
 	const message = await streamAnthropic(
 		claude(id),
 		{ messages: [{ role: "user", content: "登录一小时后失败，查原因。", timestamp: 0 }] },
-		{ apiKey: "sk-ant-test", thinkingEnabled: true, thinkingDisplay: "updates" },
+		{ apiKey: "sk-ant-test", ...options },
 	).result();
-	const sent = payloads[0]?.thinking as { display?: string } | undefined;
-	return { message, display: sent?.display };
+	const sent = payloads[0]?.thinking as { type?: string; display?: string } | undefined;
+	return { message, type: sent?.type, display: sent?.display };
 }
 
 describe("Anthropic progress-update blocks", () => {
@@ -56,7 +56,10 @@ describe("Anthropic progress-update blocks", () => {
 	});
 
 	it("flags every thinking block of a response requested with updates display", async () => {
-		const { message, display } = await streamWithUpdatesRequested("claude-opus-5-5");
+		const { message, display } = await streamProgressTurn("claude-opus-5-5", {
+			thinkingEnabled: true,
+			thinkingDisplay: "updates",
+		});
 
 		expect(display).toBe("updates");
 		const [reasoning, update] = message.content;
@@ -68,8 +71,18 @@ describe("Anthropic progress-update blocks", () => {
 		});
 	});
 
+	it("flags blocks of a Sonnet 5.5 turn sent with between_tools thinking", async () => {
+		const { message, type } = await streamProgressTurn("claude-sonnet-5-5", { thinkingEnabled: false });
+
+		expect(type).toBe("between_tools");
+		expect(message.content[1]).toMatchObject({ type: "thinking", progressUpdate: true });
+	});
+
 	it("leaves blocks unflagged when the model falls back to summarized display", async () => {
-		const { message, display } = await streamWithUpdatesRequested("claude-opus-4-7");
+		const { message, display } = await streamProgressTurn("claude-opus-4-7", {
+			thinkingEnabled: true,
+			thinkingDisplay: "updates",
+		});
 
 		expect(display).toBe("summarized");
 		for (const block of message.content) {

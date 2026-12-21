@@ -31,7 +31,7 @@ export const messageDefs = {
 		),
 		"progressUpdate?": doc(
 			"boolean",
-			"Returned under Anthropic progress-updates display; when non-empty, present it as a status line, not reasoning.",
+			"Returned under Anthropic progress-updates display or between_tools thinking; when non-empty, present it as a status line, not reasoning.",
 		),
 		"duration?": doc("number", "Wall-clock duration of this thinking block in milliseconds."),
 	},

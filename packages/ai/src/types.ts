@@ -1219,11 +1219,13 @@ export interface ThinkingContent {
 	 */
 	narration?: boolean;
 	/**
-	 * `true`: the block came back under Anthropic `thinking.display: "updates"`,
-	 * the display the request actually sent (after any per-model fallback).
-	 * There reasoning blocks arrive empty and a block with text is a progress
-	 * update the model wrote for the user between tool calls; user-facing
-	 * surfaces show it as a status line, not reasoning. Replay is unaffected.
+	 * `true`: the block came back from a request whose thinking config, as
+	 * actually sent (after any per-model fallback), returns no reasoning text:
+	 * Anthropic `display: "updates"` or Sonnet 5.5's `type: "between_tools"`.
+	 * There a block with text is a progress update the model wrote for the user
+	 * between tool calls; user-facing surfaces show it as a status line, not
+	 * reasoning. Under `summarized`, updates are indistinguishable from
+	 * reasoning and stay unflagged. Replay is unaffected.
 	 */
 	progressUpdate?: boolean;
 	/**
