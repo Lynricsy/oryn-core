@@ -1219,6 +1219,14 @@ export interface ThinkingContent {
 	 */
 	narration?: boolean;
 	/**
+	 * `true`: the block came back under Anthropic `thinking.display: "updates"`,
+	 * the display the request actually sent (after any per-model fallback).
+	 * There reasoning blocks arrive empty and a block with text is a progress
+	 * update the model wrote for the user between tool calls; user-facing
+	 * surfaces show it as a status line, not reasoning. Replay is unaffected.
+	 */
+	progressUpdate?: boolean;
+	/**
 	 * How long the model spent on this block (ms), from its `thinking_start` to its
 	 * `thinking_end` on the stream ({@link AssistantMessageEventStream} stamps it), so a
 	 * transcript replayed from history still reads the time. Unset for a block cut off

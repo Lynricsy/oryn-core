@@ -2469,6 +2469,10 @@ const streamAnthropicOnce = (
 									type: "thinking",
 									thinking,
 									thinkingSignature: typeof contentBlock.signature === "string" ? contentBlock.signature : "",
+									// Oryn: flag blocks from the display this request actually sent.
+									...(params.thinking &&
+										"display" in params.thinking &&
+										params.thinking.display === "updates" && { progressUpdate: true }),
 									...blockIndex,
 								});
 								stream.push({ type: "thinking_start", contentIndex, partial: output });
