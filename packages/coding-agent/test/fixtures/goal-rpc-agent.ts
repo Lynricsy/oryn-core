@@ -233,4 +233,5 @@ if (Bun.env.GOAL_RPC_PLAN === "1") {
 	session.setPlanModeState({ enabled: true, planFilePath });
 	session.sessionManager.appendModeChange("plan", { planFilePath });
 }
-await runRpcMode(session);
+// GOAL_RPC_HEADLESS="1": the host runs with `--no-ui`.
+await runRpcMode(session, { headless: Bun.env.GOAL_RPC_HEADLESS === "1" });

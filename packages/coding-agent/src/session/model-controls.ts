@@ -2,6 +2,7 @@ import { type Agent, ThinkingLevel } from "@oh-my-pi/pi-agent-core";
 import type { Model, ProviderSessionState, ServiceTier, ServiceTierByFamily, ServiceTierFamily } from "@oh-my-pi/pi-ai";
 import {
 	Effort,
+	anthropicForcesFastMode,
 	realizesPriorityServiceTier,
 	resolveModelServiceTier,
 	serviceTierFamily,
@@ -148,7 +149,8 @@ export interface ModelControlsHost {
 	reconcileHead(): Promise<void>;
 	setModelWithProviderSessionReset(model: Model, selection?: "explicit" | "automatic"): Promise<void>;
 	clearActiveRetryFallback(): void;
-	clearInheritedProviderPromptCacheKey(): void;
+	/** Called before a thinking change lands; the next model call decides whether the inherited prompt-cache key still fits. */
+	notePromptShapeChanging(): void;
 	magicKeywordEnabled(keyword: MagicKeywordId): boolean;
 	emit(event: AgentSessionEvent): void;
 	emitSessionEvent(event: AgentSessionEvent): Promise<void>;
@@ -618,12 +620,10 @@ export class ModelControls {
 			);
 			const wasAuto = this.#autoThinking;
 			const previousLevel = this.#thinkingLevel;
+			if (!wasAuto) this.#host.notePromptShapeChanging();
 			this.#autoThinking = true;
 			this.#autoResolvedLevel = undefined;
 			this.#thinkingLevel = provisional;
-			if (!wasAuto) {
-				this.#host.clearInheritedProviderPromptCacheKey();
-			}
 			this.#applyThinkingLevelToAgent(provisional);
 			if (persist) {
 				cfgDefaultThinkingLevel.set(this.#host.settings, AUTO_THINKING);
@@ -637,6 +637,7 @@ export class ModelControls {
 		}
 
 		const wasAuto = this.#autoThinking;
+		if (wasAuto) this.#host.notePromptShapeChanging();
 		this.#autoThinking = false;
 		this.#autoResolvedLevel = undefined;
 		const model = this.#model;
@@ -648,12 +649,12 @@ export class ModelControls {
 		// auto resolved to medium, then the user pins medium): otherwise the latest
 		// session entry keeps `configured: "auto"` and resume re-enables auto.
 		const isChanging = wasAuto || effectiveLevel !== this.#thinkingLevel;
+		if (isChanging) this.#host.notePromptShapeChanging();
 
 		this.#thinkingLevel = effectiveLevel;
 		this.#applyThinkingLevelToAgent(effectiveLevel);
 
 		if (isChanging) {
-			this.#host.clearInheritedProviderPromptCacheKey();
 			this.#host.sessionManager.appendThinkingLevelChange(effectiveLevel, effectiveLevel);
 			if (persist && effectiveLevel !== undefined && effectiveLevel !== ThinkingLevel.Off) {
 				cfgDefaultThinkingLevel.set(this.#host.settings, effectiveLevel);
@@ -849,6 +850,15 @@ export class ModelControls {
 		return tier === "priority" || tier === "ultrafast";
 	}
 
+	/**
+	 * True when `setFastMode(true)` can select `priority` for the active model and
+	 * that tier reaches its requests, by the same rule as the `:fast` speed suffix.
+	 * Turning Fast off does not depend on it.
+	 */
+	isFastModeSupported(): boolean {
+		return this.#model !== undefined && realizesServiceTierSetting("priority", this.#model);
+	}
+
 	/** True when the active model's OpenAI family is set to `ultrafast`. */
 	isUltrafastModeEnabled(): boolean {
 		const model = this.#model;
@@ -858,17 +868,6 @@ export class ModelControls {
 			this.#serviceTierByFamily.openai === "ultrafast" &&
 			(model.provider !== "stencil" || shouldSendServiceTier("ultrafast", model))
 		);
-	}
-
-	/**
-	 * 当前模型能否开启 `/fast`（priority），即 {@link setFastMode} 启用前的判定：
-	 * 模型有 service-tier family，且 OpenAI family 时必须能发送 `priority`。
-	 */
-	isFastModeSupported(): boolean {
-		const model = this.#model;
-		const family = model ? serviceTierFamily(model) : undefined;
-		if (!model || !family) return false;
-		return family !== "openai" || shouldSendServiceTier("priority", model);
 	}
 
 	/**
@@ -890,12 +889,14 @@ export class ModelControls {
 	 */
 	isFastModeActive(): boolean {
 		const model = this.#model;
-		if (!model || !this.#realizedFastTier(model, this.#serviceTierByFamily)) return false;
-		const family = serviceTierFamily(model);
-		if (family && this.#withheldTierFamilies.has(family)) return false;
-		return (
-			model.provider !== "anthropic" || !isAnthropicFastModeFallbackDisabled(this.#host.providerSessionState, model)
-		);
+		if (!model) return false;
+		// A fast-mode SKU sends Fast whatever the tier, so only the endpoint's fallback latch turns it off.
+		if (!anthropicForcesFastMode(model)) {
+			if (!this.#realizedFastTier(model, this.#serviceTierByFamily)) return false;
+			const family = serviceTierFamily(model);
+			if (family && this.#withheldTierFamilies.has(family)) return false;
+		}
+		return !isAnthropicFastModeFallbackDisabled(this.#host.providerSessionState, model);
 	}
 
 	/**
@@ -977,10 +978,9 @@ export class ModelControls {
 	/**
 	 * Sets the active model family's tier to `priority`, or clears its fast tier
 	 * (`priority` or `ultrafast`) when disabling.
-	 * Returns `false` when the model has no service-tier family, or when it is an
-	 * OpenAI-family model that cannot take `priority` (a Codex model whose
-	 * discovered tier list omits it), so callers can report that fast mode is
-	 * unavailable instead of claiming success.
+	 * Returns `false` when the model has no service-tier family, or when enabling
+	 * would not change its requests ({@link isFastModeSupported}), so callers can
+	 * report that fast mode is unavailable instead of claiming success.
 	 */
 	setFastMode(enabled: boolean): boolean {
 		const model = this.#model;
@@ -991,9 +991,7 @@ export class ModelControls {
 			if (tier === "priority" || tier === "ultrafast") this.setServiceTierFamily(family, undefined);
 			return true;
 		}
-		if ((family === "openai" || model.provider === "stencil") && !shouldSendServiceTier("priority", model)) {
-			return false;
-		}
+		if (!this.isFastModeSupported()) return false;
 		if (family === "anthropic" && this.#serviceTierByFamily.anthropic === "priority") {
 			clearAnthropicFastModeFallback(this.#host.providerSessionState);
 		}

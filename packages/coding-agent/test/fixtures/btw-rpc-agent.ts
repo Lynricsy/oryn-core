@@ -5,7 +5,6 @@ import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
 import { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { runRpcMode } from "@oh-my-pi/pi-coding-agent/modes/rpc/rpc-mode";
-import { cfgBtwInject } from "@oh-my-pi/pi-coding-agent/modes/settings";
 import { createAgentSession } from "@oh-my-pi/pi-coding-agent/sdk";
 import { AuthStorage } from "@oh-my-pi/pi-coding-agent/session/auth-storage";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
@@ -23,8 +22,11 @@ const cwd = process.cwd();
 const authStorage = await AuthStorage.create(path.join(cwd, "auth.db"));
 authStorage.keys.setRuntime("anthropic", "test-key");
 const modelRegistry = new ModelRegistry(authStorage, path.join(cwd, "models.yml"));
-const settings = await Settings.init({ inMemory: true, cwd });
-if (process.env.BTW_INJECT === "1") cfgBtwInject.set(settings, true);
+const settings = await Settings.init({
+	inMemory: true,
+	cwd,
+	overrides: process.env.BTW_INJECT === "1" || process.env.BTW_INJECT_SETTING ? { "btw.inject": true } : {},
+});
 const { session } = await createAgentSession({
 	cwd,
 	agentDir: cwd,

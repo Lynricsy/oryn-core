@@ -63,6 +63,10 @@ function mapUsageLimit(limit: UsageReport["limits"][number]): RpcUsageLimit {
 
 function mapUsageReport(report: UsageReport, accountLabel?: string): RpcUsageReport {
 	const metadata = report.metadata as Record<string, unknown> | undefined;
+	const subscriptionPlan =
+		typeof metadata?.subscriptionPlan === "string" && metadata.subscriptionPlan.trim().length > 0
+			? metadata.subscriptionPlan.trim()
+			: undefined;
 	return {
 		provider: report.provider,
 		fetchedAt: report.fetchedAt,
@@ -75,6 +79,7 @@ function mapUsageReport(report: UsageReport, accountLabel?: string): RpcUsageRep
 			(metadata?.accountId as string | undefined) ??
 			(metadata?.orgName as string | undefined),
 		resetCreditsAvailable: report.resetCredits?.availableCount,
+		...(subscriptionPlan ? { metadata: { subscriptionPlan } } : {}),
 	};
 }
 
@@ -209,6 +214,7 @@ export function buildRpcProvidersResult(session: AgentSession): { providers: Rpc
 	const apiKeyProviders = new Set(listProvidersWithEnvKey());
 	const loginNameById = new Map(loginProviders.map(provider => [provider.id, provider.name]));
 	const loginById = new Map(loginProviders.map(provider => [provider.id, provider]));
+	const loginOrderById = new Map(loginProviders.map((provider, index) => [provider.id, index]));
 
 	// Count models per provider from the available catalog.
 	const models = session.getAvailableModels();
@@ -270,9 +276,17 @@ export function buildRpcProvidersResult(session: AgentSession): { providers: Rpc
 		});
 	}
 
-	// Sort: authenticated first, then by model count descending.
+	// Sort: authenticated first (by model count desc), then unauthenticated login providers
+	// in curated catalog login order (Stencil #1, matching `/login`), then remaining providers by model count desc.
 	providers.sort((a, b) => {
 		if (a.authenticated !== b.authenticated) return a.authenticated ? -1 : 1;
+		if (!a.authenticated) {
+			const orderA = loginOrderById.get(a.id);
+			const orderB = loginOrderById.get(b.id);
+			if (orderA !== undefined && orderB !== undefined) return orderA - orderB;
+			if (orderA !== undefined) return -1;
+			if (orderB !== undefined) return 1;
+		}
 		return b.modelCount - a.modelCount;
 	});
 

@@ -1990,6 +1990,7 @@ export class BashTool implements AgentTool<BashToolSchema, BashToolDetails> {
 					trace: () => liveTrace ?? latestProgressDetails?.trace,
 				},
 				intent: options.intent,
+				toolCallId: options.toolCallId,
 				widgetInputs: {
 					sources: () => (pipeSources ? [outputTap, ...pipeSources.list()] : [outputTap]),
 					brief: () => ({

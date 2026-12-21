@@ -122,12 +122,21 @@ describe("RPC /btw", () => {
 		// Started frame has none; the completed frame carries the block as the TUI sends it.
 		expect(injects).toEqual([undefined, "Fix the build first."]);
 
-		// The flag is per turn: a follow-up without it neither asks for nor reports a block.
+		// The flag is per turn: with btw.inject off, a follow-up without it neither asks for nor reports a block.
 		await rpc.btw("and then?", asked.id);
 		expect((await settled(asked.id)).followUps).toMatchObject([
 			{ question: "and then?", status: "complete", answer: "Answer with 2 context messages." },
 		]);
 		expect(injects.slice(2)).toEqual([undefined, undefined]);
+	}, 30_000);
+
+	test("an omitted inject follows the btw.inject setting; an explicit false overrides it", async () => {
+		const { rpc, settled, injects } = await start({ BTW_INJECT_SETTING: "1" });
+		const first = await rpc.btw("what should I tell it?");
+		await settled(first.id);
+		const second = await rpc.btw("and explicitly not?", undefined, false);
+		await settled(second.id);
+		expect(injects).toEqual([undefined, "Fix the build first.", undefined, undefined]);
 	}, 30_000);
 
 	test("one side question runs at a time and can be cancelled", async () => {
@@ -160,13 +169,19 @@ describe("RPC /btw", () => {
 
 		expect(await rpc.btwInject(started.id)).toEqual({ sent: true });
 		await rpc.waitForIdle();
-		const sent = (await rpc.getMessages()).filter(message => message.role === "user");
+		const sent = (await rpc.getMessages()).filter(
+			message => message.role === "user" || (message.role === "custom" && message.customType === "btw-inject"),
+		);
 		expect(JSON.stringify(sent)).toContain("Fix the failing build first.");
 		expect((await rpc.getBtwHistory()).find(record => record.id === started.id)?.inject).toBe("sent");
 
 		// Sent once: a second request reports it sent without sending again.
 		expect(await rpc.btwInject(started.id)).toEqual({ sent: true });
-		expect((await rpc.getMessages()).filter(message => message.role === "user")).toHaveLength(sent.length);
+		expect(
+			(await rpc.getMessages()).filter(
+				message => message.role === "user" || (message.role === "custom" && message.customType === "btw-inject"),
+			),
+		).toHaveLength(sent.length);
 	});
 
 	test("with btw.inject off, an answer carries no steering prompt to send", async () => {

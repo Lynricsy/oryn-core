@@ -1363,7 +1363,7 @@ export class VibeSessionRegistry {
 			modelRole: record.modelRole,
 			parentActiveModelPattern: session.getActiveModelString?.(),
 			thinkingLevel: record.agent.thinkingLevel,
-			parentThinkingLevel: session.getInheritedThinkingLevel?.(),
+			inheritedThinkingLevel: session.getInheritedThinkingLevel?.(),
 			sessionFile,
 			sessionStorage: record.sessionStorage,
 			persistArtifacts: Boolean(sessionFile),

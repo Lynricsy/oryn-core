@@ -51,6 +51,12 @@ export const rpcCommands: readonly RpcCommandSpec[] = [
 		result: { items: "MentionCandidate[]" },
 	},
 	{
+		name: "get_internal_url_candidates",
+		doc: "Complete an internal-URL token (scheme://...) in the current session.",
+		params: { token: "string" },
+		result: { prefix: "string", items: "InternalUrlCandidate[]" },
+	},
+	{
 		name: "review_foreign_config",
 		doc: "Inspect previously inherited configuration, or apply one explicit choice per detected tool.",
 		params: { "choices?": "Record<string, MigrationChoice>" },
@@ -299,6 +305,13 @@ export const rpcCommands: readonly RpcCommandSpec[] = [
 			"text?": "string",
 			truncated: "boolean",
 		},
+	},
+	{
+		name: "cancel_job",
+		doc: "Cancel a running background job by id; returns whether it was cancelled.",
+		params: { jobId: "string" },
+		result: { cancelled: "boolean" },
+		unwrap: "cancelled",
 	},
 	{
 		name: "set_subagent_selection",
@@ -554,8 +567,8 @@ export const rpcCommands: readonly RpcCommandSpec[] = [
 	{ name: "set_session_name", doc: "Rename the session.", params: { name: "string" } },
 	{
 		name: "handoff",
-		doc: "Hand the conversation off to a fresh session; null when no handoff was produced.",
-		params: { "customInstructions?": "string" },
+		doc: "Hand the conversation off to a fresh session, or with `local` save a model-free brief and keep the session; null when no handoff was produced.",
+		params: { "customInstructions?": "string", "local?": "boolean" },
 		result: "HandoffResult",
 		nullable: true,
 	},
@@ -631,7 +644,7 @@ export const rpcCommands: readonly RpcCommandSpec[] = [
 			"recordId?": "string",
 			"inject?": doc(
 				"boolean",
-				"Ask for a steering prompt for the main session in an `<inject>` block (the TUI's `btw.inject`); applies to this turn. Omitted: the `btw.inject` setting decides.",
+				"Ask for a steering prompt for the main session in an `<inject>` block (the TUI's `btw.inject`); applies to this turn. Defaults to the `btw.inject` setting.",
 			),
 		},
 		result: { record: "BtwHistoryRecord" },

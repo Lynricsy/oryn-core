@@ -200,3 +200,10 @@ export function cancelOwnedAsyncJob(manager: AsyncJobManagerApi, agentId: string
 	const job = ownedAsyncJob(manager, agentId, id);
 	return job !== undefined && manager.cancel(id, { ownerId: job.ownerId });
 }
+
+/** Cancel a running job anywhere in `rootId`'s job tree (owned by the session or a descendant subagent). */
+export function cancelTreeAsyncJob(manager: AsyncJobManagerApi, rootId: string | undefined, id: string): boolean {
+	const job = manager.getJob(id);
+	if (!job || job.foreground || !inJobTree(job, rootId, jobTreeParents(manager))) return false;
+	return manager.cancel(id, { ownerId: job.ownerId });
+}

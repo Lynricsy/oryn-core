@@ -209,6 +209,7 @@ export class RpcCollabController {
 			},
 			setCollabGuest: (guest: CollabGuestLink | undefined) => {
 				joined = guest;
+				session.setCollabReplica(guest !== undefined);
 			},
 			statusLine: {
 				setCollabStatus: (_status: CollabStatusSegment | null) => this.#publishState(),
