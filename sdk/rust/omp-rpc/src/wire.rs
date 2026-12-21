@@ -188,6 +188,8 @@ pub struct ThinkingContent {
 	pub summary: Option<bool>,
 	/// Prose the model addressed to the user, returned by the provider as thinking; present it as answer text.
 	pub narration: Option<bool>,
+	/// Returned under Anthropic progress-updates display or between_tools thinking; when non-empty, present it as a status line, not reasoning.
+	pub progress_update: Option<bool>,
 	/// Wall-clock duration of this thinking block in milliseconds.
 	pub duration: Option<f64>,
 	/// Every key not decoded into a declared field.
@@ -212,6 +214,9 @@ impl Serialize for ThinkingContent {
 		if let Some(value) = &self.narration {
 			map.serialize_entry("narration", value)?;
 		}
+		if let Some(value) = &self.progress_update {
+			map.serialize_entry("progressUpdate", value)?;
+		}
 		if let Some(value) = &self.duration {
 			map.serialize_entry("duration", value)?;
 		}
@@ -222,6 +227,7 @@ impl Serialize for ThinkingContent {
 				"itemId" if self.item_id.is_some() => continue,
 				"summary" if self.summary.is_some() => continue,
 				"narration" if self.narration.is_some() => continue,
+				"progressUpdate" if self.progress_update.is_some() => continue,
 				"duration" if self.duration.is_some() => continue,
 				_ => {}
 			}
@@ -240,6 +246,7 @@ impl<'de> Deserialize<'de> for ThinkingContent {
 			item_id: take(&mut extra, "itemId"),
 			summary: take(&mut extra, "summary"),
 			narration: take(&mut extra, "narration"),
+			progress_update: take(&mut extra, "progressUpdate"),
 			duration: take(&mut extra, "duration"),
 			extra,
 		})

@@ -231,6 +231,8 @@ class ThinkingContent(TypedDict):
     summary: NotRequired[bool]
     narration: NotRequired[bool]
     """Prose the model addressed to the user, returned by the provider as thinking; present it as answer text."""
+    progressUpdate: NotRequired[bool]
+    """Returned under Anthropic progress-updates display or between_tools thinking; when non-empty, present it as a status line, not reasoning."""
     duration: NotRequired[float]
     """Wall-clock duration of this thinking block in milliseconds."""
 
