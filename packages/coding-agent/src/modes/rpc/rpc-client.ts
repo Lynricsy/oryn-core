@@ -1094,8 +1094,8 @@ export class RpcClient {
 	 * the subagent's turn starts; rejects when the subagent is not running or the
 	 * message is dropped or refused before that.
 	 */
-	async steerSubagent(subagentId: string, message: string): Promise<void> {
-		this.#getData(await this.#send({ type: "steer_subagent", subagentId, message }));
+	async steerSubagent(subagentId: string, message: string, images?: ImageContent[]): Promise<void> {
+		this.#getData(await this.#send({ type: "steer_subagent", subagentId, message, images }));
 	}
 
 	/**

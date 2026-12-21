@@ -8813,6 +8813,13 @@
 				},
 				"message": {
 					"type": "string"
+				},
+				"images": {
+					"type": "array",
+					"items": {
+						"$ref": "#/$defs/ImageContent"
+					},
+					"description": "Images attached to the message."
 				}
 			},
 			"required": [

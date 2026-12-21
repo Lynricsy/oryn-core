@@ -1322,10 +1322,13 @@ export async function handleRpcSteerSubagent(
 	subagentRegistry: Pick<RpcSubagentRegistry, "getReportedSubagent">,
 	subagentId: string,
 	message: string,
+	images?: ImageContent[],
 ): Promise<string | undefined> {
 	const notRunning = `Subagent not running: ${subagentId}`;
 	// An agent an extension runs elsewhere takes the message through its bus receiver, as Agent Hub chat does.
 	if (resolveOwnedRunningSubagent(subagentRegistry, subagentId)?.runsElsewhere) {
+		// Oryn：总线接收方只收文本，带图的引导不能静默丢图
+		if (images?.length) return "Subagent refused the message: it runs elsewhere and does not accept images";
 		try {
 			await sendOperatorMessage(subagentId, message, { lifecycle: AgentLifecycleManager.global() });
 			return undefined;
@@ -1350,7 +1353,7 @@ export async function handleRpcSteerSubagent(
 	const unsubscribe = session.subscribe(event => {
 		if (event.type === "agent_start") accepted.resolve();
 	});
-	session.prompt(message, { streamingBehavior: "steer", throwOnDrop: true }).then(
+	session.prompt(message, { streamingBehavior: "steer", throwOnDrop: true, images }).then(
 		() => accepted.resolve(),
 		err => {
 			accepted.reject(err);
@@ -4802,10 +4805,16 @@ export async function runRpcMode(session: AgentSession, options: RpcModeOptions 
 				if (typeof command.subagentId !== "string" || command.subagentId.length === 0) {
 					return error(id, "steer_subagent", "`subagentId` must be a non-empty string.");
 				}
-				if (typeof command.message !== "string" || !command.message.trim()) {
+				// Oryn：带图时允许正文为空（与 `prompt` 一样）
+				if (typeof command.message !== "string" || (!command.message.trim() && !command.images?.length)) {
 					return error(id, "steer_subagent", "`message` is required for steer_subagent.");
 				}
-				const failure = await handleRpcSteerSubagent(subagentRegistry, command.subagentId, command.message);
+				const failure = await handleRpcSteerSubagent(
+					subagentRegistry,
+					command.subagentId,
+					command.message,
+					command.images,
+				);
 				return failure ? error(id, "steer_subagent", failure) : success(id, "steer_subagent");
 			}
 

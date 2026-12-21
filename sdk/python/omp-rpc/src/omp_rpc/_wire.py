@@ -4822,11 +4822,13 @@ class WireClient:
         params["value"] = value
         return parse_set_subagent_selection_result(self._command("set_subagent_selection", params), "set_subagent_selection")
 
-    def steer_subagent(self, subagent_id: str, message: str) -> None:
+    def steer_subagent(self, subagent_id: str, message: str, *, images: Sequence[ImageContent] | None = None) -> None:
         """Send a message to a running subagent as its user."""
         params: dict[str, object] = {}
         params["subagentId"] = subagent_id
         params["message"] = message
+        if images is not None:
+            params["images"] = list(images)
         self._command("steer_subagent", params)
 
     def live_start(self, *, voice: str | None = None, instructions: str | None = None) -> str:

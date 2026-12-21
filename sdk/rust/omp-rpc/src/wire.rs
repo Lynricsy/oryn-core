@@ -6531,6 +6531,9 @@ pub struct SteerSubagentParams {
 	#[serde(rename = "subagentId")]
 	pub subagent_id: String,
 	pub message: String,
+	/// Images attached to the message.
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	pub images: Option<Vec<ImageContent>>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -8642,6 +8645,9 @@ pub struct SteerSubagentCommand {
 	#[serde(rename = "subagentId")]
 	pub subagent_id: String,
 	pub message: String,
+	/// Images attached to the message.
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	pub images: Option<Vec<ImageContent>>,
 }
 
 impl Command for SteerSubagentCommand {

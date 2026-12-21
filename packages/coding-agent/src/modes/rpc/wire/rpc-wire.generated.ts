@@ -2305,6 +2305,8 @@ export interface SetSubagentSelectionResult {
 export interface SteerSubagentParams {
 	subagentId: string;
 	message: string;
+	/** Images attached to the message. */
+	images?: ImageContent[];
 }
 
 export interface LiveStartParams {

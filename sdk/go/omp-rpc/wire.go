@@ -10625,6 +10625,8 @@ func (v *SetSubagentSelectionCommandField) UnmarshalJSON(data []byte) error {
 type SteerSubagentCommand struct {
 	SubagentID string `json:"subagentId"`
 	Message    string `json:"message"`
+	// Images attached to the message.
+	Images []ImageContent `json:"images,omitempty"`
 }
 
 // SteerSubagent sends "steer_subagent": Send a message to a running subagent as its user.
