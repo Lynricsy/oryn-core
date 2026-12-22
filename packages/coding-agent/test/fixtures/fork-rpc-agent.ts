@@ -8,6 +8,7 @@ import { cfgOffline } from "@oh-my-pi/pi-coding-agent/config/auxiliary-model-pol
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import type { EvalPreludeDefinition } from "@oh-my-pi/pi-coding-agent/eval/preludes";
 import { runRpcMode } from "@oh-my-pi/pi-coding-agent/modes/rpc/rpc-mode";
+import { cfgComposerPredictions } from "@oh-my-pi/pi-coding-agent/modes/settings";
 import { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
 import { AuthStorage } from "@oh-my-pi/pi-coding-agent/session/auth-storage";
 import { cfgExtendedContext } from "@oh-my-pi/pi-coding-agent/session/context-settings";
@@ -93,6 +94,8 @@ if (defaultOn.has("stt-session-model")) {
 	modelRegistry.getAvailable = (...args) => [...getAvailable(...args), sttModel];
 	settings.setModelRole("dictation", "anthropic/test-dictation");
 }
+// Oryn：RPC 下回合结束会发起预测的旁路请求，夹具会把它当成分支摘要而提前放行续跑。
+cfgComposerPredictions.set(settings, false);
 // Like a session with eval, the computer prelude loads while `computer.enabled` is on.
 const computerPrelude: EvalPreludeDefinition = {
 	name: "computer",
