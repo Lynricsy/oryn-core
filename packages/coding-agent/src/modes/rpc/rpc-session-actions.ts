@@ -32,6 +32,7 @@ import { refreshAgentDiscovery } from "../../task";
 import { USER_INTERRUPT_LABEL } from "../../session/messages";
 import { formatShakeSummary, type ShakeMode } from "../../session/compaction";
 import { buildAvailableSlashCommands } from "../../slash-commands/available-commands";
+import type { SlashCommandHostFeature } from "../../slash-commands/types";
 import { buildRpcPluginsResult } from "./rpc-domains";
 import { serializeMcpReload } from "./rpc-mcp-extra";
 import type {
@@ -106,10 +107,12 @@ export async function applyRpcShakeContext(session: AgentSession, mode: ShakeMod
  * reconnect (#7189: the command's documented scope includes MCP, and the
  * reconnect rebinds the session's MCP tools). `onCommandsRefreshed` receives
  * the rebuilt palette list so the host can push a single
- * available_commands_update frame without recomputing it.
+ * available_commands_update frame without recomputing it. `hostFeatures` is
+ * what the host can run, as for the startup list.
  */
 export async function applyRpcReloadPlugins(
 	session: AgentSession,
+	hostFeatures: Readonly<Record<SlashCommandHostFeature, boolean>>,
 	onCommandsRefreshed?: (commands: RpcAvailableSlashCommand[]) => void,
 ): Promise<RpcReloadPluginsResult> {
 	const cwd = session.sessionManager.getCwd();
@@ -140,7 +143,9 @@ export async function applyRpcReloadPlugins(
 		});
 	}
 
-	const commands = await buildAvailableSlashCommands(session, undefined, { includeTuiOnlyBuiltins: true });
+	const commands = await buildAvailableSlashCommands(session, hostFeatures, undefined, {
+		includeTuiOnlyBuiltins: true,
+	});
 	onCommandsRefreshed?.(commands);
 	const { plugins } = await buildRpcPluginsResult(session);
 	return { plugins: plugins.length, skills: session.skills.length, commands: commands.length };

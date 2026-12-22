@@ -10,6 +10,8 @@
  */
 import { isTuiOnlyBuiltinSlashCommand } from "../../slash-commands/acp-builtins";
 import type { AgentSession } from "../../session/agent-session";
+import type { LoopCommandResult } from "../../slash-commands/types";
+import type { RpcLoopModeController } from "./rpc-modes";
 
 export type OrynUiParityRpcCommand = { id?: string; type: "oryn_cancel_job"; jobId: string };
 
@@ -44,6 +46,21 @@ export function isOrynLoopPromptCandidate(
 		if (isTuiOnlyBuiltinSlashCommand(text)) return false;
 	}
 	return true;
+}
+
+/**
+ * `/loop` 文本命令遇到 `set_loop_mode` 开着的循环：空参数与 `off` 关掉它，其余拒绝，两套循环不同时运行。
+ * 宿主循环没开时返回 `undefined`，由上游的 `/loop` 处理。
+ */
+export function orynHostLoopCommand(
+	hostLoop: Pick<RpcLoopModeController, "state" | "setEnabled">,
+	args: string,
+): LoopCommandResult | undefined {
+	if (!hostLoop.state.enabled) return undefined;
+	const action = args.trim().toLowerCase();
+	if (action !== "" && action !== "off") return { error: "Loop mode is already on. Send `/loop off` first." };
+	hostLoop.setEnabled(false);
+	return { message: "Loop mode disabled." };
 }
 
 /** 进入计划模式前的互斥检查；可以进入时返回 `undefined`。 */

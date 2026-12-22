@@ -7,7 +7,11 @@ const custom = (name: string, description: string, path?: string, source = "proj
 	command: { name, description },
 });
 
-async function build(session: Record<string, unknown>, fileCommands: FileCommand[] = []) {
+async function build(
+	session: Record<string, unknown>,
+	fileCommands: FileCommand[] = [],
+	hostFeatures = { plan: true, loop: true, goal: true },
+) {
 	const loaded: FileCommand[][] = [];
 	const commands = await buildAvailableSlashCommands(
 		{
@@ -18,6 +22,7 @@ async function build(session: Record<string, unknown>, fileCommands: FileCommand
 			isSpotlightCompactionAvailable: () => false,
 			...session,
 		} as never,
+		hostFeatures,
 		async () => fileCommands,
 	);
 	return { byName: Object.fromEntries(commands.map(command => [command.name, command])), loaded };
@@ -96,14 +101,18 @@ describe("buildAvailableSlashCommands", () => {
 			isSpotlightCompactionAvailable: () => false,
 		};
 
-		const textCommands = await buildAvailableSlashCommands(session as never, async () => []);
+		const hostFeatures = { plan: false, loop: true, goal: true };
+		const textCommands = await buildAvailableSlashCommands(session as never, hostFeatures, async () => []);
 		expect(textCommands.find(command => command.name === "usage")?.textModeExecutable).toBe(true);
 		expect(textCommands.find(command => command.name === "settings")).toBeUndefined();
+		expect(textCommands.find(command => command.name === "plan")).toBeUndefined();
 
-		const allCommands = await buildAvailableSlashCommands(session as never, async () => [], {
+		const allCommands = await buildAvailableSlashCommands(session as never, hostFeatures, async () => [], {
 			includeTuiOnlyBuiltins: true,
 		});
 		expect(allCommands.find(command => command.name === "settings")?.textModeExecutable).toBe(false);
+		// The host cannot run it as text, but a remote client may have its own surface for it.
+		expect(allCommands.find(command => command.name === "plan")?.textModeExecutable).toBe(false);
 	});
 
 	test("advertises /compact spotlight only where Spotlight may serve the session", async () => {
@@ -125,5 +134,14 @@ describe("buildAvailableSlashCommands", () => {
 		expect(byName.models).toBeUndefined();
 		expect(byName.plugins.source).toBe("builtin");
 		expect(byName.plugins.aliases).toEqual(["plugin"]);
+	});
+
+	test("lists a builtin only where the host runs its feature, and keeps its name reserved elsewhere", async () => {
+		const loopFile = [{ name: "loop", description: "My loop note", content: "body", source: "test" }];
+		expect((await build({}, loopFile)).byName.loop.source).toBe("builtin");
+		// The host cannot run /loop, yet dispatch still resolves the builtin, so the file command is not offered.
+		const { byName } = await build({}, loopFile, { plan: true, loop: false, goal: true });
+		expect(byName.loop).toBeUndefined();
+		expect(byName.plan.source).toBe("builtin");
 	});
 });

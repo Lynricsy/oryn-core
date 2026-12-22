@@ -70,21 +70,20 @@ export type OrynRpcResponse =
 			data: OrynMarkSessionStartResult;
 	  };
 
+/** {@link findRpcModel} 用到的会话能力。 */
+export type RpcModelLookupSession = Pick<AgentSession, "getAvailableModels"> & {
+	readonly modelRegistry: Pick<AgentSession["modelRegistry"], "awaitBackgroundRefresh" | "refreshProvider">;
+};
+
 /** 两条命令用到的会话能力；`AgentSession` 结构上满足。 */
 export type OrynModelSourceSession = Pick<
 	AgentSession,
-	| "sessionManager"
-	| "model"
-	| "thinkingLevel"
-	| "getAvailableModels"
-	| "setModel"
-	| "applyRoleModel"
-	| "resolveRoleModelWithThinking"
-> & {
-	readonly settings: ModelRoleLookup;
-	readonly modelRegistry: Pick<AgentSession["modelRegistry"], "awaitBackgroundRefresh">;
-	setThinkingLevel?: AgentSession["setThinkingLevel"];
-};
+	"sessionManager" | "model" | "thinkingLevel" | "setModel" | "applyRoleModel" | "resolveRoleModelWithThinking"
+> &
+	RpcModelLookupSession & {
+		readonly settings: ModelRoleLookup;
+		setThinkingLevel?: AgentSession["setThinkingLevel"];
+	};
 
 export interface OrynSelectModelHooks {
 	/**
@@ -109,11 +108,21 @@ function nonEmpty(value: unknown): value is string {
 	return typeof value === "string" && value.length > 0;
 }
 
-async function findModel(session: OrynModelSourceSession, provider: string, modelId: string) {
+/**
+ * 按 provider + id 精确查找可用模型，`oryn_select_model`、`set_model`、`open_session`、`switch_session` 共用。
+ *
+ * 目录里没有时先等在途的后台发现（冷启动时远端模型晚几秒才到）；仍没有就重读 `models.yml` 并越过缓存联网
+ * 刷新这一个 provider 再查一次：进程可能早于新模型上架启动（冻结的 orb 解冻后还是原进程），手里的目录是旧的。
+ * 目录命中时不等待也不联网。
+ */
+export async function findRpcModel(session: RpcModelLookupSession, provider: string, modelId: string) {
 	const find = () => session.getAvailableModels().find(m => m.provider === provider && m.id === modelId);
 	const model = find();
 	if (model) return model;
 	await session.modelRegistry.awaitBackgroundRefresh();
+	const discovered = find();
+	if (discovered) return discovered;
+	await session.modelRegistry.refreshProvider(provider, "online");
 	return find();
 }
 
@@ -175,7 +184,7 @@ export async function handleOrynSelectModel(
 		});
 		selectedRole = role;
 	} else if (nonEmpty(provider) && nonEmpty(modelId) && role === undefined) {
-		const model = await findModel(session, provider, modelId);
+		const model = await findRpcModel(session, provider, modelId);
 		if (!model) throw new Error(`Model not found: ${provider}/${modelId}`);
 		// 与 `set_model` 相同：写 `model_change{role:"default"}`。
 		await session.setModel(model);
