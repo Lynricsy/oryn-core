@@ -1851,13 +1851,15 @@ async function fetchFireworksNexusModels(
 	referenceFor: (id: string) => ModelSpec<"openai-completions"> | undefined,
 	fetch: FetchImpl | undefined,
 ): Promise<ModelSpec<"openai-completions">[] | null> {
-	const origin = URL.parse(baseUrl)?.origin;
-	if (!origin) return null;
+	const url = URL.parse(baseUrl);
+	if (!url) return null;
+	// Oryn：经出站代理时 baseUrl 是 `<代理>/llm/<provider>/inference/v1`，`/inference/v1` 之前的路径要保留。
+	const proxyPath = /^(.*)\/inference\/v1\/*$/.exec(url.pathname)?.[1] ?? "";
 	const priority = new Map<string, { model: ModelSpec<"openai-completions">; cost: TokenCost | undefined }>();
 	const models = await fetchOpenAICompatibleModels({
 		api: "openai-completions",
 		provider: "fireworks-nexus",
-		baseUrl: `${origin}/v1/serverless`,
+		baseUrl: `${url.origin}${proxyPath}/v1/serverless`,
 		apiKey,
 		fetch,
 		mapModel: (entry: OpenAICompatibleModelRecord & Record<string, unknown>, defaults) => {
