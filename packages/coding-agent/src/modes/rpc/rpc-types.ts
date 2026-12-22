@@ -78,6 +78,7 @@ import type { LivePhase } from "../view-model/apps/live-visualizer";
 import type { LogoutAccount } from "../view-model/overlays/logout-account-selector";
 import type { RpcBrowserHostInfo } from "./rpc-browser-host";
 import type { RpcGoalOp, RpcGoalResult } from "./rpc-goal";
+import type { RpcLoopState } from "./rpc-loop";
 import type { RpcMessagesPage } from "./rpc-messages";
 import type { RpcModelPickerResult } from "./rpc-model-picker";
 
@@ -899,6 +900,8 @@ export interface RpcSessionState {
 	kind?: "chat";
 	/** Current goal-mode state; `null` when the session has no goal. */
 	goal: GoalModeState | null;
+	/** Current loop-mode state; `null` when loop mode is off. */
+	loop: RpcLoopState | null;
 }
 
 /** Authoritative selector/effective pair returned after set_thinking_level. */
@@ -1253,7 +1256,18 @@ export interface RpcDictationEndFrame {
 	error?: string;
 }
 
-export type RpcDictationFrame = RpcDictationStateFrame | RpcDictationTranscriptFrame | RpcDictationEndFrame;
+/** Microphone loudness (RMS, 0–1) while recording, at most every 100 ms; never sent after recording ends. */
+export interface RpcDictationLevelsFrame {
+	type: "dictation_levels";
+	captureId: string;
+	level: number;
+}
+
+export type RpcDictationFrame =
+	| RpcDictationStateFrame
+	| RpcDictationTranscriptFrame
+	| RpcDictationLevelsFrame
+	| RpcDictationEndFrame;
 
 /** `open_session` result: `resumed` is false when a fresh session was started in the directory. */
 export interface RpcOpenSessionResult {
@@ -4275,6 +4289,12 @@ export interface RpcBtwDeltaFrame {
 	type: "btw_delta";
 	recordId: string;
 	delta: string;
+}
+
+/** Loop mode changed; `null` once it ended. */
+export interface RpcLoopUpdatedFrame {
+	type: "loop_updated";
+	loop: RpcLoopState | null;
 }
 
 /** Full record snapshot on every lifecycle change: started, complete, cancelled, error. */

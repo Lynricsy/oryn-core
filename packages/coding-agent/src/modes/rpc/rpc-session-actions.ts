@@ -32,6 +32,7 @@ import { refreshAgentDiscovery } from "../../task";
 import { USER_INTERRUPT_LABEL } from "../../session/messages";
 import { formatShakeSummary, type ShakeMode } from "../../session/compaction";
 import { buildAvailableSlashCommands } from "../../slash-commands/available-commands";
+import type { SlashCommandHostFeature } from "../../slash-commands/types";
 import { buildRpcPluginsResult } from "./rpc-domains";
 import { serializeMcpReload } from "./rpc-mcp-extra";
 import type {
@@ -108,9 +109,16 @@ export async function applyRpcShakeContext(session: AgentSession, mode: ShakeMod
  * the rebuilt palette list so the host can push a single
  * available_commands_update frame without recomputing it.
  */
+const DEFAULT_RPC_HOST_FEATURES: Readonly<Record<SlashCommandHostFeature, boolean>> = {
+	plan: true,
+	loop: true,
+	goal: true,
+};
+
 export async function applyRpcReloadPlugins(
 	session: AgentSession,
 	onCommandsRefreshed?: (commands: RpcAvailableSlashCommand[]) => void,
+	hostFeatures: Readonly<Record<SlashCommandHostFeature, boolean>> = DEFAULT_RPC_HOST_FEATURES,
 ): Promise<RpcReloadPluginsResult> {
 	const cwd = session.sessionManager.getCwd();
 	const projectPath = await resolveActiveProjectRegistryPath(cwd);
@@ -140,7 +148,9 @@ export async function applyRpcReloadPlugins(
 		});
 	}
 
-	const commands = await buildAvailableSlashCommands(session, undefined, { includeTuiOnlyBuiltins: true });
+	const commands = await buildAvailableSlashCommands(session, hostFeatures, undefined, {
+		includeTuiOnlyBuiltins: true,
+	});
 	onCommandsRefreshed?.(commands);
 	const { plugins } = await buildRpcPluginsResult(session);
 	return { plugins: plugins.length, skills: session.skills.length, commands: commands.length };

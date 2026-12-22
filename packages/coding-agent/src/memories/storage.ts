@@ -194,16 +194,31 @@ interface Stage1CandidateParams {
 	cwd?: string;
 }
 
-interface Stage1CandidateRow {
-	id: string;
-	updated_at: number;
-	rollout_path: string;
-	cwd: string;
-	source_kind: string;
+/**
+ * Most recently updated thread rows, newest first: the candidates
+ * {@link claimStage1Jobs} considers, which `runPhase1` re-stats first.
+ */
+export function listRecentThreads(db: Database, limit: number): MemoryThread[] {
+	const rows = db
+		.prepare("SELECT id, updated_at, rollout_path, cwd, source_kind FROM threads ORDER BY updated_at DESC LIMIT ?")
+		.all(limit) as Array<{
+		id: string;
+		updated_at: number;
+		rollout_path: string;
+		cwd: string;
+		source_kind: string;
+	}>;
+	return rows.map(row => ({
+		id: row.id,
+		updatedAt: row.updated_at,
+		rolloutPath: row.rollout_path,
+		cwd: row.cwd,
+		sourceKind: row.source_kind,
+	}));
 }
 
 /** Recent, idle, not-forgotten sessions whose current content has not been read yet. */
-function stage1Candidates(db: Database, params: Stage1CandidateParams): Stage1CandidateRow[] {
+function stage1Candidates(db: Database, params: Stage1CandidateParams): MemoryThread[] {
 	const { nowSec, threadScanLimit, maxRolloutAgeDays, minRolloutIdleHours, excludeThreadIds = [], cwd } = params;
 	const maxAgeSec = maxRolloutAgeDays * 24 * 60 * 60;
 	const minIdleSec = minRolloutIdleHours * 60 * 60;
@@ -212,17 +227,32 @@ SELECT id, updated_at, rollout_path, cwd, source_kind FROM threads
 WHERE id NOT IN (SELECT thread_id FROM forgotten_threads)${cwd === undefined ? "" : " AND cwd = ?"}
 ORDER BY updated_at DESC LIMIT ?`;
 	const candidateArgs = cwd === undefined ? [threadScanLimit] : [normalizeScopeCwd(cwd), threadScanLimit];
-	const rows = db.prepare(candidateSql).all(...candidateArgs) as Stage1CandidateRow[];
+	const rows = db.prepare(candidateSql).all(...candidateArgs) as Array<{
+		id: string;
+		updated_at: number;
+		rollout_path: string;
+		cwd: string;
+		source_kind: string;
+	}>;
 	const excluded = new Set(excludeThreadIds);
 	const outputAt = db.prepare("SELECT source_updated_at FROM stage1_outputs WHERE thread_id = ?");
-	return rows.filter(row => {
-		if (excluded.has(row.id)) return false;
-		if (row.source_kind !== "cli" && row.source_kind !== "app") return false;
-		if (nowSec - row.updated_at > maxAgeSec) return false;
-		if (nowSec - row.updated_at < minIdleSec) return false;
+	const candidates: MemoryThread[] = [];
+	for (const row of rows) {
+		if (excluded.has(row.id)) continue;
+		if (row.source_kind !== "cli" && row.source_kind !== "app") continue;
+		if (nowSec - row.updated_at > maxAgeSec) continue;
+		if (nowSec - row.updated_at < minIdleSec) continue;
 		const stage1 = outputAt.get(row.id) as { source_updated_at?: number } | undefined;
-		return (stage1?.source_updated_at ?? 0) < row.updated_at;
-	});
+		if ((stage1?.source_updated_at ?? 0) >= row.updated_at) continue;
+		candidates.push({
+			id: row.id,
+			updatedAt: row.updated_at,
+			rolloutPath: row.rollout_path,
+			cwd: row.cwd,
+			sourceKind: row.source_kind,
+		});
+	}
+	return candidates;
 }
 
 /** How many sessions a claim with these parameters could still take, ignoring the concurrency cap. */
@@ -243,9 +273,9 @@ export function countClaimableStage1Threads(db: Database, params: Stage1Candidat
 			  }
 			| undefined;
 		if (state) {
-			if ((state.last_success_watermark ?? 0) >= row.updated_at) continue;
+			if ((state.last_success_watermark ?? 0) >= row.updatedAt) continue;
 			if (state.status === "running" && state.lease_until !== null && state.lease_until > params.nowSec) continue;
-			const changed = state.input_watermark === null || state.input_watermark < row.updated_at;
+			const changed = state.input_watermark === null || state.input_watermark < row.updatedAt;
 			const retryable = state.retry_remaining > 0 && (state.retry_at === null || state.retry_at <= params.nowSec);
 			if (!changed && !retryable) continue;
 		}
@@ -306,24 +336,24 @@ WHERE kind = ? AND job_key = ?
 				ownershipToken,
 				nowSec,
 				leaseUntil,
-				row.updated_at,
+				row.updatedAt,
 				DEFAULT_RETRY_REMAINING,
-				row.updated_at,
+				row.updatedAt,
 				DEFAULT_RETRY_REMAINING,
 				STAGE1_KIND,
 				row.id,
-				row.updated_at,
+				row.updatedAt,
 				nowSec,
-				row.updated_at,
+				row.updatedAt,
 				nowSec,
 			);
 		if (Number(claimed.changes ?? 0) <= 0) continue;
 		claims.push({
 			threadId: row.id,
 			ownershipToken,
-			inputWatermark: row.updated_at,
-			sourceUpdatedAt: row.updated_at,
-			rolloutPath: row.rollout_path,
+			inputWatermark: row.updatedAt,
+			sourceUpdatedAt: row.updatedAt,
+			rolloutPath: row.rolloutPath,
 			cwd: row.cwd,
 		});
 		runningCount += 1;

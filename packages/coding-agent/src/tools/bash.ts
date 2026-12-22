@@ -1471,6 +1471,8 @@ export class BashTool implements AgentTool<BashToolSchema, BashToolDetails> {
 			wallTimeMs?: number;
 			/** The call the result answers; shapes the output under the session's Spotlight experiment. */
 			toolCallId?: string;
+			/** The result feeds a program, not the model (see `AgentToolContext.programmatic`): no shaping. */
+			programmatic?: boolean;
 			/** Tool command dispatches of the run, in invocation order. */
 			toolCommands?: readonly ToolCommandDispatch[];
 			/** What the run did through the embedded shell's filesystem. */
@@ -1485,7 +1487,9 @@ export class BashTool implements AgentTool<BashToolSchema, BashToolDetails> {
 		const command = sanitizeOutput?.(options.command) ?? options.command;
 
 		const shaped =
-			options.toolCallId === undefined ? undefined : await this.#shapeOutput(result, options.toolCallId, command);
+			options.toolCallId === undefined || options.programmatic
+				? undefined
+				: await this.#shapeOutput(result, options.toolCallId, command);
 		const outputLines = [shaped?.text ?? this.#formatResultOutput(result)];
 		const notices: string[] = [];
 		const wallTimeMs = options.wallTimeMs;
@@ -1806,7 +1810,7 @@ export class BashTool implements AgentTool<BashToolSchema, BashToolDetails> {
 					const { output: _output, ...frame } = details;
 					options.onUpdate?.({
 						content: [{ type: "text", text }],
-						details: withLiveDetails(backgrounded ? frame : (latestProgressDetails ?? {})),
+						details: withLiveDetails(backgrounded ? frame : { ...latestProgressDetails, job: jobId }),
 					});
 					await reported;
 				};
@@ -1935,6 +1939,7 @@ export class BashTool implements AgentTool<BashToolSchema, BashToolDetails> {
 						notices,
 						wallTimeMs,
 						toolCallId: options.toolCallId,
+						programmatic: options.context?.programmatic === true,
 						toolCommands: toolCommandRecorder.list(),
 						access,
 					});
@@ -2548,6 +2553,7 @@ export class BashTool implements AgentTool<BashToolSchema, BashToolDetails> {
 						notices: pendingNotices,
 						wallTimeMs: performance.now() - bridgeWallTimeStart,
 						toolCallId,
+						programmatic: ctx?.programmatic === true,
 						sanitizeOutput,
 					});
 				}
@@ -2637,6 +2643,7 @@ export class BashTool implements AgentTool<BashToolSchema, BashToolDetails> {
 							notices: pendingNotices,
 							wallTimeMs: performance.now() - bridgeWallTimeStart,
 							toolCallId,
+							programmatic: ctx?.programmatic === true,
 							sanitizeOutput,
 						});
 					}
@@ -2716,6 +2723,7 @@ export class BashTool implements AgentTool<BashToolSchema, BashToolDetails> {
 					notices: bridgeNotices,
 					wallTimeMs: performance.now() - bridgeWallTimeStart,
 					toolCallId,
+					programmatic: ctx?.programmatic === true,
 					sanitizeOutput,
 				});
 			} finally {
@@ -2865,6 +2873,7 @@ export class BashTool implements AgentTool<BashToolSchema, BashToolDetails> {
 			wallTimeMs,
 			toolCommands: toolCommandRecorder.list(),
 			toolCallId,
+			programmatic: ctx?.programmatic === true,
 			sanitizeOutput,
 			access,
 		});

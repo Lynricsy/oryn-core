@@ -13,6 +13,7 @@ export const PROVIDER_CONFIG_APIS = [
 	"workers-ai-systemone",
 	"liquid-systemone",
 	"nace-systemone",
+	"ollama-systemone",
 	"subq-systemone",
 	"stencil-systemone",
 	"typesafe",
