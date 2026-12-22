@@ -86,7 +86,7 @@ import { FileSessionStorage } from "../../session/session-storage";
 import { listLogoutAccounts, logoutCredential } from "../../slash-commands/helpers/logout";
 import { providerDisplayName } from "@oh-my-pi/pi-catalog/compat/auth";
 import type { LogoutAccount, LogoutAccountAction } from "../view-model/overlays/logout-account-selector";
-import { describeRedeemOutcome, toResetUsageAccounts } from "../../slash-commands/helpers/reset-usage";
+import { describeRedeemOutcome, toResetSelectorAccounts } from "../../slash-commands/helpers/reset-usage";
 import { toSessionPinAccounts } from "../../slash-commands/helpers/session-pin";
 import { requestUsageReports } from "../../slash-commands/helpers/usage-report";
 import {
@@ -815,6 +815,7 @@ export class SelectorController {
 				settings: this.ctx.settings,
 				extensionRoots: () => this.ctx.session.effectiveExtensionRoots,
 				mcpManager: this.ctx.mcpManager,
+				authStorage: this.ctx.session.modelRegistry.authStorage,
 				eventBus: this.ctx.eventBus,
 				onMcpToolsChanged: tools => this.ctx.session.refreshMCPTools(tools),
 				browserMcpFilterEnabled: () =>
@@ -2857,7 +2858,7 @@ export class SelectorController {
 			);
 			return;
 		}
-		const accounts = toResetUsageAccounts(statuses);
+		const accounts = toResetSelectorAccounts(statuses);
 		if (accounts.length === 0) {
 			this.ctx.showStatus("No provider accounts found. Use /login to add one.");
 			return;
