@@ -119,6 +119,8 @@ describe("Oryn idle maintenance plan", () => {
 	});
 
 	it("schedules a long-tier stretch just before the warmer's refresh point", async () => {
+		// 实现先后两次读当前时间（算延迟、再换算成时刻）；冻结时钟，免得中间跨过 1 毫秒。
+		vi.useFakeTimers();
 		const touchedAt = Date.now();
 		const { session, emit } = fakeSession({ touchedAt, tier: "long", ttlMs: HOUR_MS });
 		const maintenance = new IdleMaintenance(session, { recap: false, onPlan: () => {} });
