@@ -92,6 +92,7 @@ export type { OrynToolUpdateFrame } from "./oryn-tool-exec";
 export type { OrynIdleMaintenanceFrame } from "./oryn-idle-maintenance";
 export type { OrynEntryCommittedFrame } from "./oryn-entry-commit";
 import type { RpcModelPickerResult } from "./rpc-model-picker";
+import type { RpcLoopState } from "./rpc-loop";
 
 // ============================================================================
 // RPC Commands (stdin)
@@ -928,6 +929,8 @@ export interface RpcSessionState {
 	kind?: "chat";
 	/** Current goal-mode state; `null` when the session has no goal. */
 	goal: GoalModeState | null;
+	/** Current loop-mode state; `null` when loop mode is off. */
+	loop: RpcLoopState | null;
 }
 
 /** Authoritative selector/effective pair returned after set_thinking_level. */
@@ -1286,7 +1289,18 @@ export interface RpcDictationEndFrame {
 	error?: string;
 }
 
-export type RpcDictationFrame = RpcDictationStateFrame | RpcDictationTranscriptFrame | RpcDictationEndFrame;
+/** Microphone loudness (RMS, 0–1) while recording, at most every 100 ms; never sent after recording ends. */
+export interface RpcDictationLevelsFrame {
+	type: "dictation_levels";
+	captureId: string;
+	level: number;
+}
+
+export type RpcDictationFrame =
+	| RpcDictationStateFrame
+	| RpcDictationTranscriptFrame
+	| RpcDictationLevelsFrame
+	| RpcDictationEndFrame;
 
 /** `open_session` result: `resumed` is false when a fresh session was started in the directory. */
 export interface RpcOpenSessionResult {
@@ -4328,6 +4342,12 @@ export interface RpcBtwDeltaFrame {
 	type: "btw_delta";
 	recordId: string;
 	delta: string;
+}
+
+/** Loop mode changed; `null` once it ended. */
+export interface RpcLoopUpdatedFrame {
+	type: "loop_updated";
+	loop: RpcLoopState | null;
 }
 
 /** Full record snapshot on every lifecycle change: started, complete, cancelled, error. */

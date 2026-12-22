@@ -106,6 +106,8 @@ interface RpcGoalModeControllerDeps {
 	session: AgentSession;
 	/** Fire-and-forget error reporting for dispatched turns. */
 	onError: (error: Error) => void;
+	/** True while another driver (an active `/loop`) owns the next turn. */
+	continuationBlocked?: () => boolean;
 }
 
 export interface RpcSetGoalCommand {
@@ -383,6 +385,7 @@ export class RpcGoalModeController {
 			// Drop the tick when a turn started in the gap; the next agent_end
 			// reschedules (mirrors the TUI comment on its 800ms timer).
 			if (session.isStreaming || session.isCompacting || session.hasPostPromptWork) return;
+			if (this.#deps.continuationBlocked?.()) return;
 			const latest = session.getGoalModeState();
 			if (!latest?.enabled || latest.goal.status !== "active") return;
 			this.#continuationTurnInFlight = true;

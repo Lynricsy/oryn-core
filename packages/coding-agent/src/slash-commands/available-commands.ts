@@ -8,6 +8,7 @@ import { type FileSlashCommand, loadSlashCommands } from "../extensibility/slash
 import { ACP_BUILTIN_RESERVED_NAMES, isAcpBuiltinShadowedName } from "./acp-builtins";
 import { compactInputHint } from "./builtin-lifecycle";
 import { BUILTIN_SLASH_COMMANDS_INTERNAL } from "./builtin-registry";
+import type { SlashCommandHostFeature } from "./types";
 
 export type AvailableSlashCommandSource = "builtin" | "skill" | "extension" | "custom" | "mcp_prompt" | "file";
 
@@ -39,8 +40,12 @@ export interface AvailableCommandsSession {
 	isSpotlightCompactionAvailable(): boolean;
 }
 
+/**
+ * @param hostFeatures what the calling host can run; a builtin needing another feature is not listed
+ */
 export async function buildAvailableSlashCommands(
 	session: AvailableCommandsSession,
+	hostFeatures: Readonly<Record<SlashCommandHostFeature, boolean>>,
 	loadFileCommands: (cwd: string) => Promise<FileSlashCommand[]> = cwd =>
 		loadSlashCommands({ cwd, extensionRoots: session.effectiveExtensionRoots }),
 	options: { includeTuiOnlyBuiltins?: boolean } = {},
@@ -54,7 +59,13 @@ export async function buildAvailableSlashCommands(
 	};
 
 	for (const command of BUILTIN_SLASH_COMMANDS_INTERNAL) {
-		if (!command.handle && options.includeTuiOnlyBuiltins !== true) continue;
+		const hosted = !command.hostFeature || hostFeatures[command.hostFeature];
+		const textModeExecutable = command.handle !== undefined && hosted;
+		if (!textModeExecutable && options.includeTuiOnlyBuiltins !== true) {
+			// Still dispatched as a builtin, so no other command may be listed under its names.
+			if (command.handle) for (const name of [command.name, ...(command.aliases ?? [])]) seenNames.add(name);
+			continue;
+		}
 		let { subcommands } = command;
 		let hint = command.acpInputHint ?? command.inlineHint;
 		// As in its TUI completions, `/compact` names `spotlight` only where Spotlight may serve the session.
@@ -70,7 +81,7 @@ export async function buildAvailableSlashCommands(
 			subcommands: subcommands?.map(({ name, description, usage }) => ({ name, description, usage })),
 			source: "builtin",
 			allowArgs: command.allowArgs === true,
-			textModeExecutable: command.handle !== undefined,
+			textModeExecutable,
 			// Dynamic candidates beyond static subcommands: MCP server names,
 			// /move directories (served by get_command_arg_completions).
 			hasDynamicArgCompletion: command.name === "mcp" || command.name === "move",

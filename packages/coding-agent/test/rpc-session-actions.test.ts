@@ -263,7 +263,7 @@ describe("applyRpcReloadPlugins", () => {
 		// the contract here is the reload pipeline, not the process-global manager.
 		vi.spyOn(MCPManager, "instance").mockReturnValue(undefined);
 		let refreshed: RpcAvailableSlashCommand[] | undefined;
-		const result = await applyRpcReloadPlugins(session, commands => {
+		const result = await applyRpcReloadPlugins(session, { plan: true, loop: true, goal: true }, commands => {
 			refreshed = commands;
 		});
 		expect(typeof result.plugins).toBe("number");

@@ -231,6 +231,43 @@ describe("loop mode over RPC", () => {
 	}, 60_000);
 });
 
+describe("`/loop` text command beside set_loop_mode", () => {
+	const loopState = async (client: FixtureRpc) =>
+		(await client.data<{ loop: { state: string } | null }>({ type: "get_state" })).loop?.state ?? "off";
+	const hostLoopState = async (client: FixtureRpc) =>
+		(await client.data<RpcLoopModeState>({ type: "get_loop_mode" })).state;
+	const commandOutput = (client: FixtureRpc, text: string) =>
+		client.waitFor(frame => frame.type === "command_output" && String(frame.text).includes(text));
+
+	test("a set_loop_mode loop answers /loop: a prompt is refused and a bare /loop ends it", async () => {
+		const client = await start();
+		await client.data({ type: "set_loop_mode", enabled: true, args: "3" });
+
+		await client.data({ type: "prompt", message: "/loop 2 say hi" });
+		await commandOutput(client, "Loop mode is already on.");
+		expect(await loopState(client)).toBe("off");
+		expect(await hostLoopState(client)).toBe("waiting");
+
+		await client.data({ type: "prompt", message: "/loop" });
+		await commandOutput(client, "Loop mode disabled.");
+		expect(await loopState(client)).toBe("off");
+		expect(await hostLoopState(client)).toBe("off");
+	}, 60_000);
+
+	test("a /loop loop blocks set_loop_mode from turning on, and set_loop_mode off ends it", async () => {
+		const client = await start();
+		await client.data({ type: "prompt", message: "/loop 3" });
+		expect(await loopState(client)).toBe("waiting");
+
+		const refused = await client.send({ type: "set_loop_mode", enabled: true });
+		expect(refused.success).toBe(false);
+		expect(await hostLoopState(client)).toBe("off");
+
+		await client.data({ type: "set_loop_mode", enabled: false });
+		expect(await loopState(client)).toBe("off");
+	}, 60_000);
+});
+
 describe("precise mode over RPC", () => {
 	test("reports support even when off and only journals and announces real changes", async () => {
 		const client = await start();
