@@ -2,8 +2,10 @@ import { afterEach, beforeEach, describe, expect, it } from "bun:test";
 import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
-import { Effort, type Model } from "@oh-my-pi/pi-ai";
+import { Effort, type FetchImpl, type Model } from "@oh-my-pi/pi-ai";
+import { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
 import {
+	findRpcModel,
 	handleOrynMarkSessionStart,
 	handleOrynSelectModel,
 	ORYN_MODEL_SOURCE_ENTRY,
@@ -13,6 +15,7 @@ import {
 import type { CustomEntry, ModelChangeEntry } from "@oh-my-pi/pi-coding-agent/session/session-entries";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import { getConfigRootDir, setAgentDir } from "@oh-my-pi/pi-utils";
+import { createInMemoryAuthStorage } from "./helpers/agent-session-setup";
 
 const SOL = { provider: "openai", id: "gpt-6.1-sol" } as Model;
 const OPUS = { provider: "anthropic", id: "claude-opus-5" } as Model;
@@ -27,6 +30,8 @@ interface Fixture {
 	/** 设置后 `setModel` 抛出这条消息（模拟没有凭据）。 */
 	setModelError?: string;
 	backgroundRefreshes: number;
+	/** `refreshProvider` 的调用，形如 `openai:online`。 */
+	providerRefreshes: string[];
 }
 
 /**
@@ -39,6 +44,7 @@ function fixture(manager: SessionManager, current: Model | null = SOL): Fixture 
 		roleValues: {},
 		roleModels: { default: SOL, Mare: SOL, Cyrene: OPUS, slow: OPUS },
 		backgroundRefreshes: 0,
+		providerRefreshes: [],
 		session: undefined as unknown as OrynModelSourceSession,
 	};
 	const setModel = async (next: Model, role = "default") => {
@@ -53,6 +59,9 @@ function fixture(manager: SessionManager, current: Model | null = SOL): Fixture 
 		modelRegistry: {
 			async awaitBackgroundRefresh() {
 				fx.backgroundRefreshes++;
+			},
+			async refreshProvider(providerId, strategy) {
+				fx.providerRefreshes.push(`${providerId}:${strategy}`);
 			},
 		},
 		get model() {
@@ -197,8 +206,9 @@ describe("oryn model source", () => {
 			await expect(handleOrynSelectModel(fx.session, { provider: "openai", modelId: "nope" })).rejects.toThrow(
 				"Model not found: openai/nope",
 			);
-			// 不在目录里时先等后台发现再查一次（同 set_model）。
+			// 不在目录里时先等后台发现，再强制刷新这一个 provider，仍没有才报错（同 set_model）。
 			expect(fx.backgroundRefreshes).toBe(1);
+			expect(fx.providerRefreshes).toEqual(["openai:online"]);
 			await expect(handleOrynSelectModel(fx.session, { role: "Empty" })).rejects.toThrow(
 				"Role has no available model: Empty",
 			);
@@ -262,6 +272,85 @@ describe("oryn model source", () => {
 			});
 			await handleOrynSelectModel(fx.session, { role: "Mare" });
 			expect(fx.backgroundRefreshes).toBe(0);
+		});
+	});
+
+	describe("findRpcModel with a live registry", () => {
+		const BASE_URL = "https://gateway.example.com/v1";
+		const OTHER_URL = "https://other.example.com/v1";
+		const provider = (name: string, baseUrl: string) => `  ${name}:
+    baseUrl: ${baseUrl}
+    api: openai-completions
+    auth: none
+    discovery:
+      type: openai-models-list
+`;
+
+		/** 注册表已按旧目录联网加载并写好新鲜缓存；之后改 `served` 即上游上架新模型。 */
+		async function staleRegistry() {
+			const served: Record<string, string[]> = {
+				[`${BASE_URL}/models`]: ["old-model"],
+				[`${OTHER_URL}/models`]: ["other-model"],
+			};
+			const requests: string[] = [];
+			const fetch: FetchImpl = async input => {
+				const url = String(input);
+				const ids = served[url];
+				if (!ids) return new Response("not found", { status: 404 });
+				requests.push(url);
+				return Response.json({ data: ids.map(id => ({ id })) });
+			};
+			const modelsPath = path.join(root, "models.yml");
+			await Bun.write(modelsPath, `providers:\n${provider("gateway", BASE_URL)}`);
+			const authStorage = createInMemoryAuthStorage();
+			const registry = new ModelRegistry(authStorage, modelsPath, { fetch });
+			await registry.refreshProvider("gateway", "online");
+			requests.length = 0;
+			const session = { getAvailableModels: () => registry.getAvailable(), modelRegistry: registry };
+			return { served, requests, modelsPath, authStorage, session };
+		}
+
+		it("finds a model the provider added after the catalog was loaded, past the fresh cache", async () => {
+			const { served, requests, authStorage, session } = await staleRegistry();
+			try {
+				served[`${BASE_URL}/models`] = ["old-model", "new-model"];
+
+				expect(await findRpcModel(session, "gateway", "new-model")).toMatchObject({
+					provider: "gateway",
+					id: "new-model",
+				});
+				expect(requests).toEqual([`${BASE_URL}/models`]);
+				// 刷新后已在目录里，命中时不再联网。
+				expect((await findRpcModel(session, "gateway", "new-model"))?.id).toBe("new-model");
+				expect((await findRpcModel(session, "gateway", "old-model"))?.id).toBe("old-model");
+				expect(requests).toHaveLength(1);
+			} finally {
+				authStorage.close();
+			}
+		});
+
+		it("finds a model of a provider added to models.yml after startup", async () => {
+			const { modelsPath, authStorage, session } = await staleRegistry();
+			try {
+				await Bun.write(
+					modelsPath,
+					`providers:\n${provider("gateway", BASE_URL)}${provider("other-gateway", OTHER_URL)}`,
+				);
+				expect((await findRpcModel(session, "other-gateway", "other-model"))?.id).toBe("other-model");
+			} finally {
+				authStorage.close();
+			}
+		});
+
+		it("reports a missing model and keeps the catalog when the refresh fails", async () => {
+			const { served, authStorage, session } = await staleRegistry();
+			try {
+				delete served[`${BASE_URL}/models`];
+				expect(await findRpcModel(session, "gateway", "new-model")).toBeUndefined();
+				expect((await findRpcModel(session, "gateway", "old-model"))?.id).toBe("old-model");
+			} finally {
+				authStorage.close();
+			}
 		});
 	});
 

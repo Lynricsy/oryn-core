@@ -309,7 +309,12 @@ import { OrynEntryCommit } from "./oryn-entry-commit";
 import { OrynIdleMaintenance } from "./oryn-idle-maintenance";
 import { persistRpcLeaf } from "./oryn-leaf";
 import { orynMentionLock } from "./oryn-mention-lock";
-import { handleOrynMarkSessionStart, handleOrynSelectModel } from "./oryn-model-source";
+import {
+	findRpcModel,
+	handleOrynMarkSessionStart,
+	handleOrynSelectModel,
+	type RpcModelLookupSession,
+} from "./oryn-model-source";
 import { type OrynModelSourceData } from "./oryn-model-source";
 import { OrynPlanModelController } from "./oryn-plan-model";
 import { createOrynPlanExecutionTiers } from "./oryn-plan-tiers";
@@ -1576,23 +1581,6 @@ export async function openRpcSession(
 		sessionId: session.sessionManager.getSessionId(),
 		sessionFile: session.sessionFile,
 	};
-}
-
-type RpcModelLookupSession = Pick<AgentSession, "getAvailableModels" | "modelRegistry">;
-
-/**
- * The available model with exactly this provider and id. Models missing from
- * the current catalog wait for in-flight background discovery first: on cold
- * start, discovery-backed providers (proxy / ollama / etc.) populate seconds
- * after session ready. Catalog hits skip the wait, so the RPC queue is not
- * stalled behind unrelated discovery.
- */
-async function findRpcModel(session: RpcModelLookupSession, provider: string, modelId: string) {
-	const find = () => session.getAvailableModels().find(m => m.provider === provider && m.id === modelId);
-	const model = find();
-	if (model) return model;
-	await session.modelRegistry.awaitBackgroundRefresh();
-	return find();
 }
 
 /**

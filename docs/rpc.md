@@ -866,6 +866,10 @@ turn, sent as a hidden `goal-continuation` message.
 When the agent completes the goal, the goal tool is removed again and
 `get_state.goal` becomes `null`.
 
+### Model lookup
+
+`set_model`, `oryn_select_model`, `open_session` and `switch_session` look the requested `provider` / `modelId` up in the loaded catalog. When it is missing, they wait for discovery already in flight, then re-read `models.yml` and refresh that one provider online, past its cache, before answering `Model not found`. A long-running process can therefore switch to a model released after it started.
+
 ### `/loop` over RPC
 
 Prompting `/loop` runs loop mode as in the interactive TUI: after every yield the loop prompt is sent again as a normal user message (a `/skill:` prompt runs as its skill each time), bounded by a count or duration or gated by a `--while`/`--until` command, with `loop.mode` deciding whether the session is compacted first. The `reset` loop mode is not supported over RPC: `/loop` is refused while it is set, and a loop ends if it is set while the loop runs.
