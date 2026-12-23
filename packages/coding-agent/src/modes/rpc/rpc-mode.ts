@@ -306,6 +306,7 @@ import { startRpcTan } from "./rpc-tan";
 import { OrynCommandDedupe } from "./oryn-command-dedupe";
 import { OrynComposerPredictor } from "./oryn-composer-prediction";
 import { OrynEntryCommit } from "./oryn-entry-commit";
+import { type OrynTurnRefusal, OrynTurns, recordStopNotice } from "./oryn-turn";
 import { OrynIdleMaintenance } from "./oryn-idle-maintenance";
 import { persistRpcLeaf } from "./oryn-leaf";
 import { orynMentionLock } from "./oryn-mention-lock";
@@ -2567,7 +2568,12 @@ export async function runRpcMode(session: AgentSession, options: RpcModeOptions 
 		scheduledTurn,
 		orynIdleMaintenance && (() => orynIdleMaintenance.settledDetails()),
 	);
-	const promptResults = new RpcPromptResults(session, output, scheduledTurn, {
+	const reportPromptResult: typeof output = frame => {
+		output(frame);
+		// Oryn：没有引起执行的 prompt 到此为止，不再占着回合标识（oryn-turn.ts）
+		orynTurns.settle();
+	};
+	const promptResults = new RpcPromptResults(session, reportPromptResult, scheduledTurn, {
 		costCapRefusal: () => session.costCapRefusal,
 		// A follow-up an IRC wake parks off the queue is put back after the wake turn, which never read it.
 		isQueued: message =>
@@ -2578,6 +2584,7 @@ export async function runRpcMode(session: AgentSession, options: RpcModeOptions 
 		settledWithoutRun: () => void settleWatcher.check(),
 	});
 	const orynEntryCommit = new OrynEntryCommit(session, output);
+	const orynTurns = new OrynTurns(session, output);
 	const sessionEvents = new RpcSessionEventForwarder(frame => orynEntryCommit.forward(frame));
 	const orynShellPseudo = new OrynShellPseudoProjector(() => session.obfuscator);
 
@@ -3617,6 +3624,7 @@ export async function runRpcMode(session: AgentSession, options: RpcModeOptions 
 				if (command.type === "prompt") {
 					if (!ticket) return "cancelled";
 					const promptTicket = ticket;
+					orynTurns.admitted();
 					const { streamingBehavior } = command;
 					// Runs `text` as a skill when it is one; nothing when it is not and the submission is still current.
 					const dispatchSkill = async (): Promise<OrderedInputOutcome | undefined> => {
@@ -3829,6 +3837,7 @@ export async function runRpcMode(session: AgentSession, options: RpcModeOptions 
 					const outcome = await dispatchOrderedUserInput(command, ticket, audios);
 					if (outcome === "local") {
 						promptResults.discard(ticket);
+						orynTurns.settle();
 						return success(id, "prompt", { agentInvoked: false });
 					}
 					if (outcome === "builtin-agent") return success(id, "prompt", { agentInvoked: true });
@@ -3836,6 +3845,7 @@ export async function runRpcMode(session: AgentSession, options: RpcModeOptions 
 					return success(id, "prompt");
 				} catch (promptSetupError) {
 					promptResults.discard(ticket);
+					orynTurns.settle();
 					throw promptSetupError;
 				}
 			}
@@ -3882,6 +3892,10 @@ export async function runRpcMode(session: AgentSession, options: RpcModeOptions 
 			}
 
 			case "abort": {
+				const refused = orynTurns.refuse(command.orynTurn);
+				if (refused) return error(id, "abort", refused.message, refused.code);
+				// 与中止在同一个同步段里受理：只有真的停了回合才留下记录
+				if (command.orynNotice && session.isStreaming) recordStopNotice(session, command.orynNotice);
 				// TUI Esc pauses the loop before aborting the current iteration.
 				loopModeController.pause();
 				goalController.stopForHostAbort();
@@ -3892,6 +3906,8 @@ export async function runRpcMode(session: AgentSession, options: RpcModeOptions 
 			}
 
 			case "abort_and_restore_queue": {
+				const refused = orynTurns.refuse(command.orynTurn);
+				if (refused) return error(id, command.type, refused.message, refused.code);
 				// Mirrors the TUI Esc restore: withdraw queued user input (including input the run
 				// dequeued but never recorded) before aborting, so neither the aborted turn nor
 				// abort()'s stranded-queue drain can run it.
@@ -3917,13 +3933,17 @@ export async function runRpcMode(session: AgentSession, options: RpcModeOptions 
 				}
 				// The TUI's empty Enter. Ordered behind earlier input, so a message sent just
 				// before is queued by the time this runs and is the one the continuation takes.
+				let refused: OrynTurnRefusal | undefined;
 				const aborted = await inputGate.enqueue(async () => {
 					if (!(await isCurrentInput(command)) || !session.isStreaming || !session.hasInterruptibleInput) {
 						return false;
 					}
+					refused = orynTurns.refuse(command.orynTurn);
+					if (refused) return false;
 					await session.abort({ reason: USER_INTERRUPT_LABEL, deliverQueuedMessages: true, detachTools: true });
 					return true;
 				});
+				if (refused) return error(id, command.type, refused.message, refused.code);
 				return success(id, "abort_and_deliver_queue", { aborted });
 			}
 
@@ -3955,6 +3975,8 @@ export async function runRpcMode(session: AgentSession, options: RpcModeOptions 
 						"Audio attachments are not supported in collaboration guest sessions",
 					);
 				}
+				const refused = orynTurns.refuse(command.orynTurn);
+				if (refused) return error(id, "abort_and_prompt", refused.message, refused.code);
 				loopModeController.pause();
 				if (collabController.sendAbort()) {
 					collabController.sendPrompt(command.message, command.images);
@@ -4346,6 +4368,7 @@ export async function runRpcMode(session: AgentSession, options: RpcModeOptions 
 					compactionCount: session.sessionManager.getCompactionCount(),
 					scheduledPrompts: [...session.scheduledPrompts.prompts],
 					preciseModeEnabled: preciseModeController.enabled,
+					orynTurn: orynTurns.current,
 					pendingColdCompaction: session.getPendingColdCompaction() ?? null,
 					activeModelPreset: buildRpcActiveModelPreset(session.settings),
 					defaultModelPreset: cfgModelPreset.get(session.settings) ?? null,
