@@ -290,6 +290,56 @@ impl<'de> Deserialize<'de> for RedactedThinkingContent {
 	}
 }
 
+/// Oryn: transcript record left by whoever stopped a turn on the user's behalf.
+///
+/// Open record: declared fields are decoded leniently (a value that does not fit stays
+/// in `extra`) and every other key is kept in `extra`.
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct OrynStopNotice {
+	pub custom_type: Option<String>,
+	pub content: Option<String>,
+	pub details: Option<Map<String, Value>>,
+	/// Every key not decoded into a declared field.
+	pub extra: Map<String, Value>,
+}
+
+impl Serialize for OrynStopNotice {
+	fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+		let mut map = serializer.serialize_map(None)?;
+		if let Some(value) = &self.custom_type {
+			map.serialize_entry("customType", value)?;
+		}
+		if let Some(value) = &self.content {
+			map.serialize_entry("content", value)?;
+		}
+		if let Some(value) = &self.details {
+			map.serialize_entry("details", value)?;
+		}
+		for (key, value) in &self.extra {
+			match key.as_str() {
+				"customType" if self.custom_type.is_some() => continue,
+				"content" if self.content.is_some() => continue,
+				"details" if self.details.is_some() => continue,
+				_ => {}
+			}
+			map.serialize_entry(key, value)?;
+		}
+		map.end()
+	}
+}
+
+impl<'de> Deserialize<'de> for OrynStopNotice {
+	fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+		let mut extra = Map::<String, Value>::deserialize(deserializer)?;
+		Ok(Self {
+			custom_type: take(&mut extra, "customType"),
+			content: take(&mut extra, "content"),
+			details: take(&mut extra, "details"),
+			extra,
+		})
+	}
+}
+
 /// Inline image; also the shape hosts send with prompts.
 ///
 /// Open record: declared fields are decoded leniently (a value that does not fit stays
@@ -3528,6 +3578,9 @@ pub struct SessionState {
 	/// Oryn: `/precise` is enabled. Absent on hosts without precise mode RPC.
 	#[serde(rename = "preciseModeEnabled", default, skip_serializing_if = "Option::is_none")]
 	pub precise_mode_enabled: Option<bool>,
+	/// Oryn: id of the running turn; null when none. Absent on hosts whose abort commands do not check `orynTurn`.
+	#[serde(rename = "orynTurn", default, skip_serializing_if = "Option::is_none")]
+	pub oryn_turn: Option<String>,
 	/// Current goal mode; null when the session has no goal.
 	#[serde(default = "default_session_state_goal")]
 	pub goal: Option<GoalModeState>,
@@ -6329,11 +6382,38 @@ pub struct PromoteQueuedMessageParams {
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct AbortParams {
+	/// Oryn: written to the transcript (never to the model context) when this command stops a turn.
+	#[serde(rename = "orynNotice", default, skip_serializing_if = "Option::is_none")]
+	pub oryn_notice: Option<OrynStopNotice>,
+	/// Oryn: only abort while this turn is running, else fail with code `turn_changed` or `turn_ended`.
+	#[serde(rename = "orynTurn", default, skip_serializing_if = "Option::is_none")]
+	pub oryn_turn: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct AbortAndPromptParams {
 	pub message: String,
 	/// Images attached to the message.
 	#[serde(default, skip_serializing_if = "Option::is_none")]
 	pub images: Option<Vec<ImageContent>>,
+	/// Oryn: only abort while this turn is running, else fail with code `turn_changed` or `turn_ended`.
+	#[serde(rename = "orynTurn", default, skip_serializing_if = "Option::is_none")]
+	pub oryn_turn: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct AbortAndRestoreQueueParams {
+	/// Oryn: only abort while this turn is running, else fail with code `turn_changed` or `turn_ended`.
+	#[serde(rename = "orynTurn", default, skip_serializing_if = "Option::is_none")]
+	pub oryn_turn: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct AbortAndDeliverQueueParams {
+	/// Oryn: only abort while this turn is running, else fail with code `turn_changed` or `turn_ended`.
+	#[serde(rename = "orynTurn", default, skip_serializing_if = "Option::is_none")]
+	pub oryn_turn: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -8166,7 +8246,14 @@ impl Command for PromoteQueuedMessageCommand {
 
 /// Abort the current run.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
-pub struct AbortCommand {}
+pub struct AbortCommand {
+	/// Oryn: written to the transcript (never to the model context) when this command stops a turn.
+	#[serde(rename = "orynNotice", default, skip_serializing_if = "Option::is_none")]
+	pub oryn_notice: Option<OrynStopNotice>,
+	/// Oryn: only abort while this turn is running, else fail with code `turn_changed` or `turn_ended`.
+	#[serde(rename = "orynTurn", default, skip_serializing_if = "Option::is_none")]
+	pub oryn_turn: Option<String>,
+}
 
 impl Command for AbortCommand {
 	const NAME: &'static str = "abort";
@@ -8189,6 +8276,9 @@ pub struct AbortAndPromptCommand {
 	/// Images attached to the message.
 	#[serde(default, skip_serializing_if = "Option::is_none")]
 	pub images: Option<Vec<ImageContent>>,
+	/// Oryn: only abort while this turn is running, else fail with code `turn_changed` or `turn_ended`.
+	#[serde(rename = "orynTurn", default, skip_serializing_if = "Option::is_none")]
+	pub oryn_turn: Option<String>,
 }
 
 impl Command for AbortAndPromptCommand {
@@ -8204,7 +8294,11 @@ impl Command for AbortAndPromptCommand {
 
 /// Withdraw queued user input, then abort the current run; returns the withdrawn input.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
-pub struct AbortAndRestoreQueueCommand {}
+pub struct AbortAndRestoreQueueCommand {
+	/// Oryn: only abort while this turn is running, else fail with code `turn_changed` or `turn_ended`.
+	#[serde(rename = "orynTurn", default, skip_serializing_if = "Option::is_none")]
+	pub oryn_turn: Option<String>,
+}
 
 impl Command for AbortAndRestoreQueueCommand {
 	const NAME: &'static str = "abort_and_restore_queue";
@@ -8218,7 +8312,11 @@ impl Command for AbortAndRestoreQueueCommand {
 
 /// Abort the current run and continue it with the queued user input (the TUI's empty Enter); `aborted` is false when no run was streaming with queued input.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
-pub struct AbortAndDeliverQueueCommand {}
+pub struct AbortAndDeliverQueueCommand {
+	/// Oryn: only abort while this turn is running, else fail with code `turn_changed` or `turn_ended`.
+	#[serde(rename = "orynTurn", default, skip_serializing_if = "Option::is_none")]
+	pub oryn_turn: Option<String>,
+}
 
 impl Command for AbortAndDeliverQueueCommand {
 	const NAME: &'static str = "abort_and_deliver_queue";

@@ -244,6 +244,10 @@ export const stateDefs = {
 		dumpTools: absentAs("ToolDescriptor[]", []),
 		"contextUsage?": "ContextUsage",
 		"preciseModeEnabled?": doc("boolean", "Oryn: `/precise` is enabled. Absent on hosts without precise mode RPC."),
+		"orynTurn?": doc(
+			"string | null",
+			"Oryn: id of the running turn; null when none. Absent on hosts whose abort commands do not check `orynTurn`.",
+		),
 		goal: absentAs(doc("GoalModeState | null", "Current goal mode; null when the session has no goal."), null),
 		loop: absentAs(doc("LoopState | null", "Loop mode; null when off. `/loop` switches it."), null),
 	},

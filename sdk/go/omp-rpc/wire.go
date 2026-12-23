@@ -156,6 +156,39 @@ func (v RedactedThinkingContent) MarshalJSON() ([]byte, error) {
 	return encodeObject(plain(v), `"type":"redactedThinking"`, v.Extra)
 }
 
+// Oryn: transcript record left by whoever stopped a turn on the user's behalf.
+type OrynStopNotice struct {
+	CustomType string                     `json:"customType"`
+	Content    string                     `json:"content"`
+	Details    map[string]json.RawMessage `json:"details,omitempty"`
+	// Extra holds undeclared keys and declared keys whose value did not decode (that field stays zero).
+	// Encoding writes them back, over a declared field with the same key.
+	Extra map[string]json.RawMessage `json:"-"`
+}
+
+func (v *OrynStopNotice) UnmarshalJSON(data []byte) error {
+	return decodeWith(data, "OrynStopNotice", v.decodeFrom)
+}
+
+func (v *OrynStopNotice) decodeFrom(raw map[string]json.RawMessage) error {
+	var out OrynStopNotice
+	d := fieldDecoder{raw: raw, owner: "OrynStopNotice", open: true}
+	d.required("customType", &out.CustomType)
+	d.required("content", &out.Content)
+	d.optional("details", &out.Details)
+	out.Extra = d.rest()
+	if d.err != nil {
+		return d.err
+	}
+	*v = out
+	return nil
+}
+
+func (v OrynStopNotice) MarshalJSON() ([]byte, error) {
+	type plain OrynStopNotice
+	return encodeObject(plain(v), "", v.Extra)
+}
+
 // Inline image; also the shape hosts send with prompts.
 type ImageContent struct {
 	// Base64-encoded image bytes.
@@ -3040,6 +3073,8 @@ type SessionState struct {
 	ContextUsage *ContextUsage    `json:"contextUsage,omitempty"`
 	// Oryn: `/precise` is enabled. Absent on hosts without precise mode RPC.
 	PreciseModeEnabled *bool `json:"preciseModeEnabled,omitempty"`
+	// Oryn: id of the running turn; null when none. Absent on hosts whose abort commands do not check `orynTurn`.
+	OrynTurn *string `json:"orynTurn,omitempty"`
 	// Current goal mode; null when the session has no goal.
 	Goal *GoalModeState `json:"goal"`
 	// Loop mode; null when off. `/loop` switches it.
@@ -3097,6 +3132,7 @@ func (v *SessionState) decodeFrom(raw map[string]json.RawMessage) error {
 	d.defaulted("dumpTools", &out.DumpTools, `[]`)
 	d.optional("contextUsage", &out.ContextUsage)
 	d.optional("preciseModeEnabled", &out.PreciseModeEnabled)
+	d.optional("orynTurn", &out.OrynTurn)
 	d.defaulted("goal", &out.Goal, `null`)
 	d.defaulted("loop", &out.Loop, `null`)
 	if d.err != nil {
@@ -10476,9 +10512,17 @@ func (c Commands) PromoteQueuedMessage(ctx context.Context, p PromoteQueuedMessa
 	return out, err
 }
 
+// AbortCommand holds the parameters of "abort".
+type AbortCommand struct {
+	// Oryn: written to the transcript (never to the model context) when this command stops a turn.
+	OrynNotice *OrynStopNotice `json:"orynNotice,omitempty"`
+	// Oryn: only abort while this turn is running, else fail with code `turn_changed` or `turn_ended`.
+	OrynTurn *string `json:"orynTurn,omitempty"`
+}
+
 // Abort sends "abort": Abort the current run.
-func (c Commands) Abort(ctx context.Context) error {
-	return c.call(ctx, "abort", nil, 0, nil)
+func (c Commands) Abort(ctx context.Context, p AbortCommand) error {
+	return c.call(ctx, "abort", p, 0, nil)
 }
 
 // AbortAndPromptCommand holds the parameters of "abort_and_prompt".
@@ -10486,6 +10530,8 @@ type AbortAndPromptCommand struct {
 	Message string `json:"message"`
 	// Images attached to the message.
 	Images []ImageContent `json:"images,omitempty"`
+	// Oryn: only abort while this turn is running, else fail with code `turn_changed` or `turn_ended`.
+	OrynTurn *string `json:"orynTurn,omitempty"`
 }
 
 // AbortAndPrompt sends "abort_and_prompt": Abort the current run and submit a prompt; completed by its `prompt_result`.
@@ -10494,17 +10540,29 @@ func (c Commands) AbortAndPrompt(ctx context.Context, p AbortAndPromptCommand) e
 	return c.call(ctx, "abort_and_prompt", p, 0, nil)
 }
 
+// AbortAndRestoreQueueCommand holds the parameters of "abort_and_restore_queue".
+type AbortAndRestoreQueueCommand struct {
+	// Oryn: only abort while this turn is running, else fail with code `turn_changed` or `turn_ended`.
+	OrynTurn *string `json:"orynTurn,omitempty"`
+}
+
 // AbortAndRestoreQueue sends "abort_and_restore_queue": Withdraw queued user input, then abort the current run; returns the withdrawn input.
-func (c Commands) AbortAndRestoreQueue(ctx context.Context) (AbortAndRestoreQueueResult, error) {
+func (c Commands) AbortAndRestoreQueue(ctx context.Context, p AbortAndRestoreQueueCommand) (AbortAndRestoreQueueResult, error) {
 	var out AbortAndRestoreQueueResult
-	err := c.call(ctx, "abort_and_restore_queue", nil, 0, &out)
+	err := c.call(ctx, "abort_and_restore_queue", p, 0, &out)
 	return out, err
 }
 
+// AbortAndDeliverQueueCommand holds the parameters of "abort_and_deliver_queue".
+type AbortAndDeliverQueueCommand struct {
+	// Oryn: only abort while this turn is running, else fail with code `turn_changed` or `turn_ended`.
+	OrynTurn *string `json:"orynTurn,omitempty"`
+}
+
 // AbortAndDeliverQueue sends "abort_and_deliver_queue": Abort the current run and continue it with the queued user input (the TUI's empty Enter); `aborted` is false when no run was streaming with queued input.
-func (c Commands) AbortAndDeliverQueue(ctx context.Context) (AbortAndDeliverQueueResult, error) {
+func (c Commands) AbortAndDeliverQueue(ctx context.Context, p AbortAndDeliverQueueCommand) (AbortAndDeliverQueueResult, error) {
 	var out AbortAndDeliverQueueResult
-	err := c.call(ctx, "abort_and_deliver_queue", nil, 0, &out)
+	err := c.call(ctx, "abort_and_deliver_queue", p, 0, &out)
 	return out, err
 }
 
