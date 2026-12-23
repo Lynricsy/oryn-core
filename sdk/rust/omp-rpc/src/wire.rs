@@ -6781,6 +6781,9 @@ pub struct SteerSubagentParams {
 	/// Images attached to the message.
 	#[serde(default, skip_serializing_if = "Option::is_none")]
 	pub images: Option<Vec<ImageContent>>,
+	/// Oryn: the host's own name for this message; `get_subagent_queue` lists it until the subagent reads it.
+	#[serde(rename = "orynKey", default, skip_serializing_if = "Option::is_none")]
+	pub oryn_key: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -8956,6 +8959,9 @@ pub struct SteerSubagentCommand {
 	/// Images attached to the message.
 	#[serde(default, skip_serializing_if = "Option::is_none")]
 	pub images: Option<Vec<ImageContent>>,
+	/// Oryn: the host's own name for this message; `get_subagent_queue` lists it until the subagent reads it.
+	#[serde(rename = "orynKey", default, skip_serializing_if = "Option::is_none")]
+	pub oryn_key: Option<String>,
 }
 
 impl Command for SteerSubagentCommand {

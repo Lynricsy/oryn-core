@@ -11014,6 +11014,8 @@ type SteerSubagentCommand struct {
 	Message    string `json:"message"`
 	// Images attached to the message.
 	Images []ImageContent `json:"images,omitempty"`
+	// Oryn: the host's own name for this message; `get_subagent_queue` lists it until the subagent reads it.
+	OrynKey *string `json:"orynKey,omitempty"`
 }
 
 // SteerSubagent sends "steer_subagent": Send a message to a running subagent as its user.

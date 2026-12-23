@@ -321,7 +321,7 @@ import { OrynPlanModelController } from "./oryn-plan-model";
 import { createOrynPlanExecutionTiers } from "./oryn-plan-tiers";
 import { findRpcResumeFile, OrynPreciseModeController } from "./oryn-precise";
 import { handleOrynRegisterSecret, handleOrynUnregisterSecret } from "./oryn-secrets";
-import { orynGetSubagentQueue, orynSubagentQueueRemove } from "./oryn-subagent-queue";
+import { orynGetSubagentQueue, orynNameQueued, orynSubagentQueueRemove } from "./oryn-subagent-queue";
 import { OrynShellPseudoProjector } from "./oryn-shell-pseudo";
 import { OrynToolExecutor } from "./oryn-tool-exec";
 import {
@@ -1375,6 +1375,7 @@ export async function handleRpcSteerSubagent(
 	subagentId: string,
 	message: string,
 	images?: ImageContent[],
+	orynKey?: string,
 ): Promise<string | undefined> {
 	const notRunning = `Subagent not running: ${subagentId}`;
 	// An agent an extension runs elsewhere takes the message through its bus receiver, as Agent Hub chat does.
@@ -1405,16 +1406,23 @@ export async function handleRpcSteerSubagent(
 	const unsubscribe = session.subscribe(event => {
 		if (event.type === "agent_start") accepted.resolve();
 	});
-	session.prompt(message, { streamingBehavior: "steer", throwOnDrop: true, images }).then(
-		() => accepted.resolve(),
-		err => {
-			accepted.reject(err);
-			logger.warn("steer_subagent message failed", {
-				subagentId,
-				error: String(err),
-			});
-		},
-	);
+	session
+		.prompt(message, {
+			streamingBehavior: "steer",
+			throwOnDrop: true,
+			images,
+			...(orynKey && { onPromptQueued: queued => orynNameQueued(orynKey, queued) }),
+		})
+		.then(
+			() => accepted.resolve(),
+			err => {
+				accepted.reject(err);
+				logger.warn("steer_subagent message failed", {
+					subagentId,
+					error: String(err),
+				});
+			},
+		);
 	try {
 		await accepted.promise;
 		return undefined;
@@ -4990,6 +4998,7 @@ export async function runRpcMode(session: AgentSession, options: RpcModeOptions 
 					command.subagentId,
 					command.message,
 					command.images,
+					command.orynKey,
 				);
 				return failure ? error(id, "steer_subagent", failure) : success(id, "steer_subagent");
 			}

@@ -354,7 +354,15 @@ export const rpcCommands: readonly RpcCommandSpec[] = [
 	{
 		name: "steer_subagent",
 		doc: "Send a message to a running subagent as its user.",
-		params: { subagentId: "string", message: "string", "images?": IMAGES },
+		params: {
+			subagentId: "string",
+			message: "string",
+			"images?": IMAGES,
+			"orynKey?": doc(
+				"string",
+				"Oryn: the host's own name for this message; `get_subagent_queue` lists it until the subagent reads it.",
+			),
+		},
 	},
 	{
 		name: "live_start",

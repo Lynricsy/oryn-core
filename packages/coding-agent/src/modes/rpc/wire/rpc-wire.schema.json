@@ -9093,6 +9093,10 @@
 						"$ref": "#/$defs/ImageContent"
 					},
 					"description": "Images attached to the message."
+				},
+				"orynKey": {
+					"type": "string",
+					"description": "Oryn: the host's own name for this message; `get_subagent_queue` lists it until the subagent reads it."
 				}
 			},
 			"required": [

@@ -202,7 +202,14 @@ export type RpcCommand =
 			fromByte?: number;
 	  }
 	| { id?: string; type: "cancel_subagent"; subagentId: string }
-	| { id?: string; type: "steer_subagent"; subagentId: string; message: string; images?: ImageContent[] }
+	| {
+			id?: string;
+			type: "steer_subagent";
+			subagentId: string;
+			message: string;
+			images?: ImageContent[];
+			orynKey?: string;
+	  }
 	| { id?: string; type: "set_subagent_selection"; subagentId: string; field: "model" | "effort"; value: string }
 	// Live voice (GPT live bound to this session)
 	| { id?: string; type: "live_start"; voice?: string; instructions?: string }
@@ -1443,6 +1450,12 @@ export interface RpcGetQueueResult {
 /** Result of a `queue_edit` command. Unknown/read-only ids produce an error response. */
 export interface RpcQueueEditResult {
 	updated: true;
+}
+
+/** Oryn: result of `get_subagent_queue`. `orynKey` is the one its `steer_subagent` carried. */
+export interface RpcSubagentQueueResult {
+	steering: (RpcQueuedMessage & { orynKey?: string })[];
+	followUp: (RpcQueuedMessage & { orynKey?: string })[];
 }
 
 /**
@@ -2959,7 +2972,7 @@ export type RpcResponse =
 			type: "response";
 			command: "get_subagent_queue";
 			success: true;
-			data: RpcGetQueueResult;
+			data: RpcSubagentQueueResult;
 	  }
 	| {
 			id?: string;
