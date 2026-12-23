@@ -708,4 +708,15 @@ describe("回合绑定的中止（orynTurn）", () => {
 		expect(userTexts(messages)).toEqual(["first", "second"]);
 		expect(messages.at(-1)).toMatchObject({ role: "assistant", stopReason: "stop" });
 	}, 30_000);
+
+	test("上一条刚结束时用户又发了一条：针对上一条的中止被拒绝，新的一条照常执行", async () => {
+		const client = await start();
+		await client.data({ type: "prompt", message: "first" });
+		const first = turnOf(await client.waitFor(f => f.type === "oryn_turn" && turnOf(f) !== null));
+		await client.waitFor(f => f.type === "oryn_turn" && turnOf(f) === null);
+		const second = client.send({ type: "prompt", message: "second" });
+		expect(await client.send({ type: "abort", orynTurn: first })).toMatchObject({ success: false });
+		expect(await second).toMatchObject({ success: true });
+		await client.waitFor(f => f.type === "message_end" && userTexts([f.message as AgentMessage]).includes("second"));
+	}, 30_000);
 });

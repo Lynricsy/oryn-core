@@ -78,6 +78,7 @@ export class OrynTurns {
 	#turn: string | null = null;
 	/** 当前回合已经有输入开始执行：再来一条就是下一个回合。 */
 	#hasInput = false;
+	#cancelInput: (() => void) | undefined;
 	/** 刚结束的回合；它的 `agent_end` 还没处理完，不知道接下来会不会自动续跑。 */
 	#ending: string | null = null;
 	#next: (OrynNextTurn & { key: string }) | null = null;
@@ -119,9 +120,19 @@ export class OrynTurns {
 		return after === undefined ? { id, kind } : { id, kind, after };
 	}
 
-	/** 一条输入在会话空闲时受理，即将开始执行。忙时受理的只是排队，等它的 message_start。 */
-	admitted(): void {
-		if (!this.#session.isStreaming) this.#open();
+	/**
+	 * 一条输入在会话空闲时受理，即将开始执行。忙时受理的只是排队，等它的 message_start。
+	 * `cancel` 作废这条输入：它还在准备、没有开始执行时，中止靠它停住。
+	 */
+	admitted(cancel?: () => void): void {
+		if (this.#session.isStreaming) return;
+		this.#open();
+		this.#cancelInput = cancel;
+	}
+
+	/** 核对过的中止命令调用：作废当前回合那条还在准备的输入。 */
+	cancelInput(): void {
+		this.#cancelInput?.();
 	}
 
 	/** 受理的输入没有引起执行（本地命令、被取消、失败），或 run 结束：没有别的在跑就不再有回合。 */
@@ -129,6 +140,7 @@ export class OrynTurns {
 		if (this.#turn === null || this.#session.isStreaming || this.#session.isRunActive) return;
 		this.#turn = null;
 		this.#hasInput = false;
+		this.#cancelInput = undefined;
 		this.#output({ type: "oryn_turn", turn: null });
 	}
 
@@ -169,6 +181,7 @@ export class OrynTurns {
 
 	#open(): void {
 		this.#turn = this.#id();
+		this.#cancelInput = undefined;
 		this.#hasInput = false;
 		this.#ending = null;
 		this.#next = null;

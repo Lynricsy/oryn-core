@@ -6,6 +6,7 @@ import {
 	OrynTurns,
 	type ScheduledContinuation,
 } from "@oh-my-pi/pi-coding-agent/modes/rpc/oryn-turn";
+import { RpcUserInputGate } from "@oh-my-pi/pi-coding-agent/modes/rpc/rpc-mode";
 
 class FakeSession {
 	isStreaming = false;
@@ -175,4 +176,29 @@ describe("OrynTurns", () => {
 			expect(turns.refuse(turns.next?.id)).toBeUndefined();
 		});
 	});
+
+	test("只作废当前回合自己那条还在准备的输入；换了回合就不再指向它", () => {
+		const cancelled: string[] = [];
+		turns.admitted(() => cancelled.push("first"));
+		turns.cancelInput();
+		expect(cancelled).toEqual(["first"]);
+		turns.settle();
+		turns.cancelInput();
+		session.run(true);
+		turns.admitted(() => cancelled.push("queued"));
+		turns.cancelInput();
+		expect(cancelled).toEqual(["first"]);
+	});
+});
+
+test("带回合标识的中止读到时不作废更早的输入，受理后只作废指定的那条", () => {
+	const gate = new RpcUserInputGate();
+	const first = { type: "prompt", message: "first" } as const;
+	const second = { type: "prompt", message: "second" } as const;
+	gate.accept(first);
+	gate.accept(second);
+	gate.accept({ type: "abort", orynTurn: "t1" });
+	expect([gate.isCurrent(first), gate.isCurrent(second)]).toEqual([true, true]);
+	gate.cancel(first);
+	expect([gate.isCurrent(first), gate.isCurrent(second)]).toEqual([false, true]);
 });
