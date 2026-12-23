@@ -2397,8 +2397,8 @@ export interface SteerSubagentParams {
 	message: string;
 	/** Images attached to the message. */
 	images?: ImageContent[];
-	/** Oryn: the host's own name for this message; `get_subagent_queue` lists it until the subagent reads it. */
-	orynKey?: string;
+	/** Oryn: the host's unique id for this message; `subagent_queue_remove` withdraws it by this id, and sending the same id again delivers nothing. */
+	orynMessageId?: string;
 }
 
 export interface LiveStartParams {

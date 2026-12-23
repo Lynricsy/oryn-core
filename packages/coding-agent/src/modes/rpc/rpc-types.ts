@@ -208,7 +208,7 @@ export type RpcCommand =
 			subagentId: string;
 			message: string;
 			images?: ImageContent[];
-			orynKey?: string;
+			orynMessageId?: string;
 	  }
 	| { id?: string; type: "set_subagent_selection"; subagentId: string; field: "model" | "effort"; value: string }
 	// Live voice (GPT live bound to this session)
@@ -323,7 +323,7 @@ export type RpcCommand =
 	| { id?: string; type: "queue_clear"; lane?: "steering" | "followUp" }
 	// Oryn: a running subagent's own queue (messages from steer_subagent it hasn't read yet).
 	| { id?: string; type: "get_subagent_queue"; subagentId: string }
-	| { id?: string; type: "subagent_queue_remove"; subagentId: string; queueId: string }
+	| { id?: string; type: "subagent_queue_remove"; subagentId: string; messageId: string }
 
 	// Compaction
 	| { id?: string; type: "compact"; customInstructions?: string }
@@ -1452,20 +1452,20 @@ export interface RpcQueueEditResult {
 	updated: true;
 }
 
-/** Oryn: result of `get_subagent_queue`. `orynKey` is the one its `steer_subagent` carried. */
+/** Oryn: result of `get_subagent_queue`. `orynMessageId` is the one its `steer_subagent` carried. */
 export interface RpcSubagentQueueResult {
-	steering: (RpcQueuedMessage & { orynKey?: string })[];
-	followUp: (RpcQueuedMessage & { orynKey?: string })[];
+	steering: (RpcQueuedMessage & { orynMessageId?: string })[];
+	followUp: (RpcQueuedMessage & { orynMessageId?: string })[];
 }
 
 /**
- * Oryn: result of `subagent_queue_remove`. `removed`: the model will not read it (repeating the call
- * answers the same). `taken`: it was listed by
- * `get_subagent_queue` and has left the queue since; nothing changed. `unknown`: no such id was ever listed.
+ * Oryn: result of `subagent_queue_remove`. `removed`: the model will not read it; carries the withdrawn content, and
+ * repeating the call answers the same. `taken`: it already went, or is going, to the model; nothing changed.
+ * `unknown`: no message by that id, or the session that accepted it has ended.
  */
-export interface RpcSubagentQueueRemoveResult {
-	status: "removed" | "taken" | "unknown";
-}
+export type RpcSubagentQueueRemoveResult =
+	| { status: "removed"; text: string; images?: ImageContent[] }
+	| { status: "taken" | "unknown" };
 
 /** Result of a `queue_remove` command. Unknown ids produce an error response instead. */
 export interface RpcQueueRemoveResult {
