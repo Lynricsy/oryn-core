@@ -1051,7 +1051,13 @@ export class RpcUserInputGate {
 		}
 		const sequence = ++this.#sequence;
 		this.#acceptedAt.set(command, sequence);
-		if (isAbort) this.#validFrom = sequence;
+		// Oryn：带回合标识的中止这时还不知道会不会被拒绝，受理后只作废它要停的那个回合的输入（cancel）
+		if (isAbort && !("orynTurn" in command && command.orynTurn !== undefined)) this.#validFrom = sequence;
+	}
+
+	/** Oryn：作废一条已受理的输入，别的输入不受影响。 */
+	cancel(command: RpcCommand): void {
+		this.#acceptedAt.delete(command);
 	}
 
 	/** A session change succeeded: invalidate input accepted before its frame. */
@@ -3650,7 +3656,7 @@ export async function runRpcMode(session: AgentSession, options: RpcModeOptions 
 				if (command.type === "prompt") {
 					if (!ticket) return "cancelled";
 					const promptTicket = ticket;
-					orynTurns.admitted();
+					orynTurns.admitted(() => inputGate.cancel(command));
 					const { streamingBehavior } = command;
 					// Runs `text` as a skill when it is one; nothing when it is not and the submission is still current.
 					const dispatchSkill = async (): Promise<OrderedInputOutcome | undefined> => {
@@ -3920,6 +3926,7 @@ export async function runRpcMode(session: AgentSession, options: RpcModeOptions 
 			case "abort": {
 				const refused = orynTurns.refuse(command.orynTurn);
 				if (refused) return error(id, "abort", refused.message, refused.code);
+				orynTurns.cancelInput();
 				// 与中止在同一个同步段里受理：只有真的停了回合、或取消了自动续跑才留下记录
 				const cancelled = orynTurns.next?.kind;
 				if (command.orynNotice && (session.isStreaming || cancelled)) recordStopNotice(session, command.orynNotice);
@@ -3936,6 +3943,7 @@ export async function runRpcMode(session: AgentSession, options: RpcModeOptions 
 			case "abort_and_restore_queue": {
 				const refused = orynTurns.refuse(command.orynTurn);
 				if (refused) return error(id, command.type, refused.message, refused.code);
+				orynTurns.cancelInput();
 				// Mirrors the TUI Esc restore: withdraw queued user input (including input the run
 				// dequeued but never recorded) before aborting, so neither the aborted turn nor
 				// abort()'s stranded-queue drain can run it.
@@ -4007,6 +4015,7 @@ export async function runRpcMode(session: AgentSession, options: RpcModeOptions 
 				}
 				const refused = orynTurns.refuse(command.orynTurn);
 				if (refused) return error(id, "abort_and_prompt", refused.message, refused.code);
+				orynTurns.cancelInput();
 				loopModeController.pause();
 				if (collabController.sendAbort()) {
 					collabController.sendPrompt(command.message, command.images);
