@@ -42,7 +42,7 @@ async function withCli(
 		events: AgentEvent[];
 		sessionEvents: AgentSessionEvent[];
 	}) => Promise<void>,
-	options: { idle?: number; websockets?: boolean | "default"; modelPreference?: boolean } = {},
+	options: { idle?: number; websockets?: boolean | "default"; modelPreference?: boolean; predictions?: boolean } = {},
 ): Promise<void> {
 	using tempDir = TempDir.createSync("omp-responses-rpc-");
 	const home = tempDir.join("home");
@@ -88,6 +88,8 @@ async function withCli(
 				cacheWarming: "off",
 			},
 			compaction: { enabled: false },
+			// Oryn predicts the next message in RPC mode after every turn; most cases count the turn's own requests.
+			composer: { predictions: options.predictions ?? false },
 			bash: { allowCompoundCommands: true, direnv: "off" },
 		}),
 	);
@@ -349,6 +351,44 @@ describe("real CLI Responses WebSocket recovery", () => {
 				expect(replacement.httpRequests).toHaveLength(1);
 				expect(assistantText(await client.getMessages())).toBe("WS");
 			});
+		},
+		testTimeout,
+	);
+
+	test(
+		"recovers after an outage with next-message prediction on, keeping predictions out of the transcript",
+		async () => {
+			const fixture = endpoint();
+			const port = fixture.server.port;
+			const sent = (from: ReturnType<typeof endpoint>) => [
+				...from.requests.map(request => JSON.stringify(request.body.input)),
+				...from.httpRequests.map(request => JSON.stringify(request.input)),
+			];
+			const predicts = (input: string) => input.includes("composer-prediction");
+
+			await withCli(
+				fixture,
+				async ({ client, prompt }) => {
+					await prompt("BEFORE_OUTAGE");
+					const deadline = Date.now() + promptTimeout;
+					while (!sent(fixture).some(predicts)) {
+						if (Date.now() > deadline) throw new Error("No prediction followed the turn");
+						await Bun.sleep(5);
+					}
+					await fixture.server.stop(true);
+					const replacement = endpoint(undefined, { port });
+
+					await prompt("AFTER_OUTAGE");
+					const turns = sent(replacement).filter(input => !predicts(input));
+					expect(turns).toHaveLength(1);
+					expect(turns[0]).toContain("AFTER_OUTAGE");
+					const messages = await client.getMessages();
+					expect(messages.filter(message => message.role === "user")).toHaveLength(2);
+					expect(assistantMessages(messages).filter(message => message.stopReason === "stop")).toHaveLength(2);
+					expect(JSON.stringify(messages)).not.toContain("composer-prediction");
+				},
+				{ predictions: true },
+			);
 		},
 		testTimeout,
 	);

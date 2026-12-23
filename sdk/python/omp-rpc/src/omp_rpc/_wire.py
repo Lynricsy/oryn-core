@@ -242,6 +242,20 @@ class RedactedThinkingContent(TypedDict):
     data: str
 
 
+class OrynStopNotice(TypedDict):
+    """Oryn: transcript record left by whoever stopped a turn on the user's behalf."""
+    customType: str
+    content: str
+    details: NotRequired[JsonObject]
+
+
+class OrynNextTurn(TypedDict):
+    """Oryn: an automatic turn that is scheduled and has not started; `after` is the turn whose end scheduled it."""
+    id: str
+    kind: Literal["goal", "loop"]
+    after: NotRequired[str]
+
+
 class ImageContent(TypedDict):
     """Inline image; also the shape hosts send with prompts."""
     type: Literal["image"]
@@ -832,6 +846,10 @@ class SessionState:
     context_usage: ContextUsage | None = None
     precise_mode_enabled: bool | None = None
     """Oryn: `/precise` is enabled. Absent on hosts without precise mode RPC."""
+    oryn_turn: str | None = None
+    """Oryn: id of the running turn; null when none. Absent on hosts whose abort commands do not check `orynTurn`."""
+    oryn_next: OrynNextTurn | None = None
+    """Oryn: the scheduled automatic turn while no turn runs; an abort with its `id` cancels it."""
     goal: GoalModeState | None = None
     """Current goal mode; null when the session has no goal."""
     loop: LoopState | None = None
@@ -2401,6 +2419,14 @@ parse_redacted_thinking_content = cast("Decoder[RedactedThinkingContent]", open_
 """Decodes a `RedactedThinkingContent` open record: checks the discriminator and keeps every key."""
 
 
+parse_oryn_stop_notice = cast("Decoder[OrynStopNotice]", open_record(None, None))
+"""Decodes a `OrynStopNotice` open record: checks the discriminator and keeps every key."""
+
+
+parse_oryn_next_turn = cast("Decoder[OrynNextTurn]", open_record(None, None))
+"""Decodes a `OrynNextTurn` open record: checks the discriminator and keeps every key."""
+
+
 parse_image_content = cast("Decoder[ImageContent]", open_record("type", frozenset({"image"})))
 """Decodes a `ImageContent` open record: checks the discriminator and keeps every key."""
 
@@ -2840,6 +2866,8 @@ def parse_session_state(value: object, path: str = "SessionState") -> SessionSta
         dump_tools=defaulted(payload, "dumpTools", array(parse_tool_descriptor), path, ()),
         context_usage=optional(payload, "contextUsage", parse_context_usage, path),
         precise_mode_enabled=optional(payload, "preciseModeEnabled", decode_bool, path),
+        oryn_turn=optional(payload, "orynTurn", nullable(decode_str), path),
+        oryn_next=optional(payload, "orynNext", parse_oryn_next_turn, path),
         goal=defaulted(payload, "goal", nullable(parse_goal_mode_state), path, None),
         loop=defaulted(payload, "loop", nullable(parse_loop_state), path, None),
     )
@@ -4739,19 +4767,27 @@ class WireClient:
         params["message"] = message
         return parse_promote_queued_message_result(self._command("promote_queued_message", params), "promote_queued_message")
 
-    def abort(self) -> None:
+    def abort(self, *, oryn_notice: OrynStopNotice | None = None, oryn_turn: str | None = None) -> None:
         """Abort the current run."""
         params: dict[str, object] = {}
+        if oryn_notice is not None:
+            params["orynNotice"] = oryn_notice
+        if oryn_turn is not None:
+            params["orynTurn"] = oryn_turn
         self._command("abort", params)
 
-    def abort_and_restore_queue(self) -> AbortAndRestoreQueueResult:
+    def abort_and_restore_queue(self, oryn_turn: str | None = None) -> AbortAndRestoreQueueResult:
         """Withdraw queued user input, then abort the current run; returns the withdrawn input."""
         params: dict[str, object] = {}
+        if oryn_turn is not None:
+            params["orynTurn"] = oryn_turn
         return parse_abort_and_restore_queue_result(self._command("abort_and_restore_queue", params), "abort_and_restore_queue")
 
-    def abort_and_deliver_queue(self) -> AbortAndDeliverQueueResult:
+    def abort_and_deliver_queue(self, oryn_turn: str | None = None) -> AbortAndDeliverQueueResult:
         """Abort the current run and continue it with the queued user input (the TUI's empty Enter); `aborted` is false when no run was streaming with queued input."""
         params: dict[str, object] = {}
+        if oryn_turn is not None:
+            params["orynTurn"] = oryn_turn
         return parse_abort_and_deliver_queue_result(self._command("abort_and_deliver_queue", params), "abort_and_deliver_queue")
 
     def resume(self) -> None:
@@ -4958,13 +4994,17 @@ class WireClient:
         params["value"] = value
         return parse_set_subagent_selection_result(self._command("set_subagent_selection", params), "set_subagent_selection")
 
-    def steer_subagent(self, subagent_id: str, message: str, *, images: Sequence[ImageContent] | None = None) -> None:
+    def steer_subagent(self, subagent_id: str, message: str, *, images: Sequence[ImageContent] | None = None, oryn_message_id: str | None = None, oryn_instance: str | None = None) -> None:
         """Send a message to a running subagent as its user."""
         params: dict[str, object] = {}
         params["subagentId"] = subagent_id
         params["message"] = message
         if images is not None:
             params["images"] = list(images)
+        if oryn_message_id is not None:
+            params["orynMessageId"] = oryn_message_id
+        if oryn_instance is not None:
+            params["orynInstance"] = oryn_instance
         self._command("steer_subagent", params)
 
     def live_start(self, *, voice: str | None = None, instructions: str | None = None) -> str:
@@ -5781,8 +5821,10 @@ __all__ = [
     "OpenSessionResult",
     "OpenUrlUiRequest",
     "OrynMarkSessionStartResult",
+    "OrynNextTurn",
     "OrynRegisterSecretResult",
     "OrynSelectModelResult",
+    "OrynStopNotice",
     "ParentIrc",
     "PromoteQueuedMessageResult",
     "PromptAck",
@@ -6029,8 +6071,10 @@ __all__ = [
     "parse_open_session_result",
     "parse_open_url_ui_request",
     "parse_oryn_mark_session_start_result",
+    "parse_oryn_next_turn",
     "parse_oryn_register_secret_result",
     "parse_oryn_select_model_result",
+    "parse_oryn_stop_notice",
     "parse_parent_irc",
     "parse_promote_queued_message_result",
     "parse_prompt_ack",

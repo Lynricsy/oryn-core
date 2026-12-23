@@ -30,6 +30,20 @@ export interface RedactedThinkingContent {
 	data: string;
 }
 
+/** Oryn: transcript record left by whoever stopped a turn on the user's behalf. */
+export interface OrynStopNotice {
+	customType: string;
+	content: string;
+	details?: Record<string, unknown>;
+}
+
+/** Oryn: an automatic turn that is scheduled and has not started; `after` is the turn whose end scheduled it. */
+export interface OrynNextTurn {
+	id: string;
+	kind: "goal" | "loop";
+	after?: string;
+}
+
 /** Inline image; also the shape hosts send with prompts. */
 export interface ImageContent {
 	type: "image";
@@ -660,6 +674,10 @@ export interface SessionState {
 	contextUsage?: ContextUsage;
 	/** Oryn: `/precise` is enabled. Absent on hosts without precise mode RPC. */
 	preciseModeEnabled?: boolean;
+	/** Oryn: id of the running turn; null when none. Absent on hosts whose abort commands do not check `orynTurn`. */
+	orynTurn?: string | null;
+	/** Oryn: the scheduled automatic turn while no turn runs; an abort with its `id` cancels it. */
+	orynNext?: OrynNextTurn;
 	/** Current goal mode; null when the session has no goal. */
 	goal?: GoalModeState | null;
 	/** Loop mode; null when off. `/loop` switches it. */
@@ -2132,10 +2150,29 @@ export interface PromoteQueuedMessageParams {
 	message: string;
 }
 
+export interface AbortParams {
+	/** Oryn: written to the transcript (never to the model context) when this command stops a turn. */
+	orynNotice?: OrynStopNotice;
+	/** Oryn: only abort while this turn is running, else fail with code `turn_changed` or `turn_ended`. */
+	orynTurn?: string;
+}
+
 export interface AbortAndPromptParams {
 	message: string;
 	/** Images attached to the message. */
 	images?: ImageContent[];
+	/** Oryn: only abort while this turn is running, else fail with code `turn_changed` or `turn_ended`. */
+	orynTurn?: string;
+}
+
+export interface AbortAndRestoreQueueParams {
+	/** Oryn: only abort while this turn is running, else fail with code `turn_changed` or `turn_ended`. */
+	orynTurn?: string;
+}
+
+export interface AbortAndDeliverQueueParams {
+	/** Oryn: only abort while this turn is running, else fail with code `turn_changed` or `turn_ended`. */
+	orynTurn?: string;
 }
 
 export interface AbortAndDeliverQueueResult {
@@ -2360,6 +2397,10 @@ export interface SteerSubagentParams {
 	message: string;
 	/** Images attached to the message. */
 	images?: ImageContent[];
+	/** Oryn: the host's unique id for this message; `subagent_queue_remove` withdraws it by this id, and sending the same id again delivers nothing. */
+	orynMessageId?: string;
+	/** Oryn: the subagent session this message is for (`instance` of `subagent_queue_remove`); refused with code `subagent_changed` when that session is no longer the one running. Without it the message goes to whichever session runs under this id. */
+	orynInstance?: string;
 }
 
 export interface LiveStartParams {
@@ -2693,10 +2734,10 @@ export interface RpcWireCommands {
 	follow_up: { params: FollowUpParams; result: undefined };
 	remove_queued_message: { params: RemoveQueuedMessageParams; result: RemoveQueuedMessageResult };
 	promote_queued_message: { params: PromoteQueuedMessageParams; result: PromoteQueuedMessageResult };
-	abort: { params: undefined; result: undefined };
+	abort: { params: AbortParams; result: undefined };
 	abort_and_prompt: { params: AbortAndPromptParams; result: undefined };
-	abort_and_restore_queue: { params: undefined; result: AbortAndRestoreQueueResult };
-	abort_and_deliver_queue: { params: undefined; result: AbortAndDeliverQueueResult };
+	abort_and_restore_queue: { params: AbortAndRestoreQueueParams; result: AbortAndRestoreQueueResult };
+	abort_and_deliver_queue: { params: AbortAndDeliverQueueParams; result: AbortAndDeliverQueueResult };
 	resume: { params: undefined; result: undefined };
 	new_session: { params: NewSessionParams; result: CancellationResult };
 	clear_context: { params: undefined; result: ClearContextResult };

@@ -16,8 +16,12 @@ import { AgentRegistry } from "@oh-my-pi/pi-coding-agent/registry/agent-registry
 import type { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
 import { installInMemoryRelay, uninstallInMemoryRelay } from "./helpers/in-memory-relay";
 
-function makeSession(): AgentSession {
+/** `replica` records whether the session mirrors a host now; the real one refuses local turns while it does. */
+function makeSession(replica: { value: boolean }): AgentSession {
 	return {
+		setCollabReplica: (value: boolean) => {
+			replica.value = value;
+		},
 		settings: Settings.isolated(),
 		sessionManager: {
 			getSessionFile: () => null,
@@ -82,8 +86,9 @@ describe("RpcCollabController as a guest", () => {
 
 		const sent: { type?: string }[] = [];
 		const forwarded = Promise.withResolvers<void>();
+		const replica = { value: false };
 		const controller = new RpcCollabController({
-			session: makeSession(),
+			session: makeSession(replica),
 			output: event => {
 				sent.push(event as { type?: string });
 				if ((event as { type?: string }).type === "agent_start") forwarded.resolve();
@@ -97,6 +102,7 @@ describe("RpcCollabController as a guest", () => {
 			const joined = await controller.join(formatCollabLink("ws://localhost:8788", roomId, roomKey));
 			expect(joined.role).toBe("guest");
 			expect(controller.isGuest).toBe(true);
+			expect(replica.value).toBe(true);
 
 			hostSocket.send({ t: "event", event: { type: "agent_start" } } as CollabFrame);
 			await forwarded.promise;
@@ -105,6 +111,7 @@ describe("RpcCollabController as a guest", () => {
 			const left = await controller.leave();
 			expect(left.role).toBeNull();
 			expect(controller.isGuest).toBe(false);
+			expect(replica.value).toBe(false);
 		} finally {
 			hostSocket.close();
 			writeSpy.mockRestore();
