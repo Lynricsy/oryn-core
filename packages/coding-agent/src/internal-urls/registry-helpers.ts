@@ -12,7 +12,7 @@ import { ensurePersistedRoster, isSessionTreeRef } from "../registry/persisted-a
 import { customSessionStorage, type SessionStorage } from "../session/session-storage";
 import { listSubSessionFiles } from "../session/sub-sessions";
 import type { ResolveContext } from "./types";
-import { isAdvisorTranscriptName } from "../advisor/transcript-recorder";
+import { isAdvisorTranscriptName } from "../advisor/transcript-names";
 import { isCommitJournal, isSidecarDir } from "../session/oryn-artifact-sidecars";
 
 const extraArtifactsDirs = new Set<string>();

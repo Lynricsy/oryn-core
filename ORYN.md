@@ -95,6 +95,7 @@ scripts/oryn/sync.sh
 - **Core 19.8.10 同步适配**：合并 `upstream/main`（19.8.10；`nornzach/main` 没有新提交）后的适配：① `memories/index.ts` 的快照缓存改用上游的 `MemoryCacheKey`（会话文件、根目录、会话 id），刷新时仍一并保留项目笔记 `notes`；② `prompts/tools/bash-promoted.md` 采用上游的精简文案，保留 `desktop` 分支；③ `config/models-config-schema-bundle.ts` 沿用 `PROVIDER_CONFIG_APIS`，名单补上游新增的 `ollama-systemone`；④ 上游 `5ff36c513a` 删除了 `tools/bash-host-urls.ts`，对应测试一并删除；⑤ `test/fixtures/fork-rpc-agent.ts` 关掉 `composer.predictions`：Oryn 在 RPC 下回合结束会发预测的旁路请求，夹具把任何旁路请求都当成分支摘要开始，`rpc-fork` 的「holds a waiting goal continuation through the navigation」因此一直失败（测试夹具问题，导航期间扣留续跑的行为正常）。
 - **Core 19.8.11 同步适配**：合并 `upstream/main`（19.8.11，`6259f6795b7c0f28665ff973957047270044e850`；`nornzach/main` 没有新提交）后的适配：测试夹具 `test/fixtures/btw-rpc-agent.ts` 改回与上游一致，`test/rpc-btw.test.ts` 中 Oryn 的两条注入用例改用上游的 `BTW_INJECT_SETTING`。行为变化：上游把 `btw.inject` 改为默认开启，Oryn 的旁路提问会更常给出可发回主对话的草稿，仍要用户点击才发送。
 - **子 agent 的收尾文字不再二次解码**（`oryn-v19.8.11-1`）：合并上游时留下了旧写法，`task/executor.ts` 给没有正常交卷的子 agent 兜底时，把已经解出的字符串又解一次，要求输出字符串的子 agent 回 `"[]"` 会被当成数组、误判不合格式。恢复为上游写法 `fallback.data ?? null`；`test/task/executor-warnings.test.ts` 与上游一致，合并 `task/executor.ts` 后必须跑它。
+- **启动不再多加载顾问转录模块**（`oryn-v19.8.11-1`）：`internal-urls/registry-helpers.ts` 从 `advisor/transcript-names` 取 `isAdvisorTranscriptName`，不经 `advisor/transcript-recorder`；`test/startup-composer-graph.test.ts` 守着启动时的模块图。
 
 ## 脚本
 
