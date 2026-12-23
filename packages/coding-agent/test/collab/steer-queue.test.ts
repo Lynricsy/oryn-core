@@ -28,6 +28,8 @@ function createRpcHost(output: (event: object) => void = () => {}): RpcCollabCon
 		settings: ctx.settings,
 		sessionManager: ctx.sessionManager,
 		getContextUsage: () => ({ tokens: 250, contextWindow: 1000, percent: 25 }),
+		// Hosting runs the turns here, so the session must never be marked as a guest's replica.
+		setCollabReplica: (replica: boolean) => expect(replica).toBe(false),
 	});
 	const controller = new RpcCollabController({
 		session,
