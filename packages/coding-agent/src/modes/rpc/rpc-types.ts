@@ -86,7 +86,7 @@ import type { RpcPlanExecutionTier } from "./oryn-plan-tiers";
 import type { OrynPreciseRpcCommand, OrynPreciseRpcResponse } from "./oryn-precise";
 import type { OrynSecretsRpcCommand, OrynSecretsRpcResponse } from "./oryn-secrets";
 import type { OrynUiParityRpcCommand, OrynUiParityRpcResponse } from "./oryn-ui-parity";
-import type { OrynStopNotice } from "./oryn-turn";
+import type { OrynNextTurn, OrynStopNotice } from "./oryn-turn";
 import type { OrynToolExecRpcCommand, OrynToolExecRpcResponse } from "./oryn-tool-exec";
 export type { OrynComposerPredictionFrame } from "./oryn-composer-prediction";
 export type { OrynToolUpdateFrame } from "./oryn-tool-exec";
@@ -918,6 +918,8 @@ export interface RpcSessionState {
 	preciseModeEnabled?: boolean;
 	/** Oryn：当前回合的标识，没有回合为 null；旧版没有该字段，也不核对中止命令的 `orynTurn`（见 oryn-turn.ts）。 */
 	orynTurn?: string | null;
+	/** Oryn：没有回合在跑、但已经排好的自动续跑（目标或循环的下一轮）；中止命令带它的 `id` 会取消它。 */
+	orynNext?: OrynNextTurn;
 	/** Deferred cold-resume or model-switch compaction queued for the next user turn, if any. */
 	pendingColdCompaction?: PendingColdCompaction | null;
 	/** Active session model preset status, if this session is bound to a preset. */
@@ -2765,7 +2767,14 @@ export type RpcResponse =
 			success: true;
 			data: { promoted: boolean };
 	  }
-	| { id?: string; type: "response"; command: "abort"; success: true }
+	| {
+			id?: string;
+			type: "response";
+			command: "abort";
+			success: true;
+			/** Oryn：没有回合在跑，取消的是排好的自动续跑 */
+			data?: { orynCancelled: OrynNextTurn["kind"] };
+	  }
 	| { id?: string; type: "response"; command: "sync_editor_draft"; success: true }
 	| { id?: string; type: "response"; command: "ensure_local_directory"; success: true; data: { directory: string } }
 	| {

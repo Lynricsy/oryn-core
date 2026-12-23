@@ -340,6 +340,56 @@ impl<'de> Deserialize<'de> for OrynStopNotice {
 	}
 }
 
+/// Oryn: an automatic turn that is scheduled and has not started; `after` is the turn whose end scheduled it.
+///
+/// Open record: declared fields are decoded leniently (a value that does not fit stays
+/// in `extra`) and every other key is kept in `extra`.
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct OrynNextTurn {
+	pub id: Option<String>,
+	pub kind: Option<OrynNextTurnKind>,
+	pub after: Option<String>,
+	/// Every key not decoded into a declared field.
+	pub extra: Map<String, Value>,
+}
+
+impl Serialize for OrynNextTurn {
+	fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+		let mut map = serializer.serialize_map(None)?;
+		if let Some(value) = &self.id {
+			map.serialize_entry("id", value)?;
+		}
+		if let Some(value) = &self.kind {
+			map.serialize_entry("kind", value)?;
+		}
+		if let Some(value) = &self.after {
+			map.serialize_entry("after", value)?;
+		}
+		for (key, value) in &self.extra {
+			match key.as_str() {
+				"id" if self.id.is_some() => continue,
+				"kind" if self.kind.is_some() => continue,
+				"after" if self.after.is_some() => continue,
+				_ => {}
+			}
+			map.serialize_entry(key, value)?;
+		}
+		map.end()
+	}
+}
+
+impl<'de> Deserialize<'de> for OrynNextTurn {
+	fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+		let mut extra = Map::<String, Value>::deserialize(deserializer)?;
+		Ok(Self {
+			id: take(&mut extra, "id"),
+			kind: take(&mut extra, "kind"),
+			after: take(&mut extra, "after"),
+			extra,
+		})
+	}
+}
+
 /// Inline image; also the shape hosts send with prompts.
 ///
 /// Open record: declared fields are decoded leniently (a value that does not fit stays
@@ -3581,6 +3631,9 @@ pub struct SessionState {
 	/// Oryn: id of the running turn; null when none. Absent on hosts whose abort commands do not check `orynTurn`.
 	#[serde(rename = "orynTurn", default, skip_serializing_if = "Option::is_none")]
 	pub oryn_turn: Option<String>,
+	/// Oryn: the scheduled automatic turn while no turn runs; an abort with its `id` cancels it.
+	#[serde(rename = "orynNext", default, skip_serializing_if = "Option::is_none")]
+	pub oryn_next: Option<OrynNextTurn>,
 	/// Current goal mode; null when the session has no goal.
 	#[serde(default = "default_session_state_goal")]
 	pub goal: Option<GoalModeState>,
@@ -7184,6 +7237,24 @@ pub struct ComposerPredictionFeedbackParams {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct AbortCompactionResult {
 	pub aborted: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum OrynNextTurnKind {
+	#[serde(rename = "goal")]
+	Goal,
+	#[serde(rename = "loop")]
+	Loop,
+}
+
+impl OrynNextTurnKind {
+	/// Wire value.
+	pub fn as_str(self) -> &'static str {
+		match self {
+			Self::Goal => "goal",
+			Self::Loop => "loop",
+		}
+	}
 }
 
 /// The constant `"image"`.

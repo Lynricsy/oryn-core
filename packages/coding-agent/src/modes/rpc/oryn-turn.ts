@@ -12,14 +12,33 @@
  * - 用户的下一条输入（排队的后续消息，含技能）开始执行时换成新回合，哪怕 Core 在同一次 run 里接着跑；
  * - 输入受理后、写进会话前的准备阶段（扩展钩子、压缩）已经算新回合，这时也停得住。
  *
+ * 回合结束后，目标或循环的下一轮可能已经排好、还没开始（`set_loop_mode` 要等 800 毫秒）。这段时间没有回合在跑，但用户要停的
+ * 就是它：帧里的 `next` 报出排好的那一轮，中止命令带 `next.id`、或带它紧接着的那个回合（`next.after`）都算核对一致，中止会取消它。
+ * `after` 只在这一轮是那个回合结束时自动排上的才有：之后由用户重新排上的（恢复目标、改预算），迟到的停止取消不了。
+ *
  * 标识由 Core 发放而不取输入的时间戳：同一毫秒里排进队列的几条消息时间戳相同。
  */
 import type { AgentEvent, AgentMessage } from "@oh-my-pi/pi-agent-core";
 import type { AgentSession } from "../../session/agent-session";
 
+/** 排好、还没开始的自动续跑。 */
+export interface OrynNextTurn {
+	id: string;
+	kind: "goal" | "loop";
+	/** 紧接着哪个回合自动排上的；用户重新排上的没有。 */
+	after?: string;
+}
+
 export interface OrynTurnFrame {
 	type: "oryn_turn";
 	turn: string | null;
+	next?: OrynNextTurn;
+}
+
+/** 此刻排好的自动续跑；`key` 换了就是另一次。 */
+export interface ScheduledContinuation {
+	kind: OrynNextTurn["kind"];
+	key: string;
 }
 
 /** 核对用到的会话表面。 */
@@ -53,15 +72,24 @@ function startsTurn(message: AgentMessage): boolean {
 export class OrynTurns {
 	readonly #session: OrynTurnSession;
 	readonly #output: (frame: OrynTurnFrame) => void;
+	readonly #scheduled: () => ScheduledContinuation | undefined;
 	readonly #prefix = crypto.randomUUID().slice(0, 8);
 	#seq = 0;
 	#turn: string | null = null;
 	/** 当前回合已经有输入开始执行：再来一条就是下一个回合。 */
 	#hasInput = false;
+	/** 刚结束的回合；它的 `agent_end` 还没处理完，不知道接下来会不会自动续跑。 */
+	#ending: string | null = null;
+	#next: (OrynNextTurn & { key: string }) | null = null;
 
-	constructor(session: OrynTurnSession, output: (frame: OrynTurnFrame) => void) {
+	constructor(
+		session: OrynTurnSession,
+		output: (frame: OrynTurnFrame) => void,
+		scheduled: () => ScheduledContinuation | undefined = () => undefined,
+	) {
 		this.#session = session;
 		this.#output = output;
+		this.#scheduled = scheduled;
 		// agent 的事件在循环里同步发出；会话层的转发可能晚到，不能用来判断现在跑的是哪一条
 		session.agent.subscribe(event => {
 			if (event.type !== "message_start") return;
@@ -70,13 +98,25 @@ export class OrynTurns {
 			if (next) this.#hasInput = true;
 		});
 		session.subscribeRunState(state => {
-			if (state === "idle") this.settle();
-			else if (this.#turn === null) this.#open();
+			if (state === "running") {
+				if (this.#turn === null) this.#open();
+				return;
+			}
+			const ended = this.#turn;
+			this.settle();
+			if (this.#turn === null && ended !== null) this.#ending = ended;
 		});
 	}
 
 	get current(): string | null {
 		return this.#turn;
+	}
+
+	/** 排好、还没开始的自动续跑；有回合在跑时没有。 */
+	get next(): OrynNextTurn | undefined {
+		if (!this.#next) return undefined;
+		const { id, kind, after } = this.#next;
+		return after === undefined ? { id, kind } : { id, kind, after };
 	}
 
 	/** 一条输入在会话空闲时受理，即将开始执行。忙时受理的只是排队，等它的 message_start。 */
@@ -92,17 +132,50 @@ export class OrynTurns {
 		this.#output({ type: "oryn_turn", turn: null });
 	}
 
+	/** 目标与循环都处理过 `agent_end` 之后调用：这时才知道这个回合之后有没有自动续跑。 */
+	yielded(): void {
+		const after = this.#ending ?? undefined;
+		this.#ending = null;
+		this.#sync(after);
+	}
+
+	/** 自动续跑可能排上、取消或换过之后调用。 */
+	refresh(): void {
+		if (this.#ending === null) this.#sync(undefined);
+	}
+
 	/** 中止命令带的标识与当前回合不一致时返回拒绝的原因；调用方须在同一个同步段里接着中止。 */
 	refuse(expected: string | undefined): OrynTurnRefusal | undefined {
 		if (expected === undefined || expected === this.#turn) return undefined;
-		return this.#turn === null
-			? { code: "turn_ended", message: "The turn to stop has already ended; nothing was stopped." }
-			: { code: "turn_changed", message: "Another turn is running now; nothing was stopped." };
+		if (this.#turn === null) {
+			// 刚结束、还没轮到目标与循环排下一轮：这时的中止会让它们不再排
+			if (expected === this.#ending) return undefined;
+			this.refresh();
+			if (this.#next === null)
+				return { code: "turn_ended", message: "The turn to stop has already ended; nothing was stopped." };
+			if (expected === this.#next.id || expected === this.#next.after) return undefined;
+		}
+		return { code: "turn_changed", message: "Another turn is running now; nothing was stopped." };
+	}
+
+	#sync(after: string | undefined): void {
+		if (this.#turn !== null) return;
+		const scheduled = this.#scheduled();
+		if (scheduled?.key === this.#next?.key) return;
+		this.#next = scheduled ? { id: this.#id(), kind: scheduled.kind, after, key: scheduled.key } : null;
+		const next = this.next;
+		this.#output({ type: "oryn_turn", turn: null, ...(next ? { next } : {}) });
 	}
 
 	#open(): void {
-		this.#turn = `${this.#prefix}-${++this.#seq}`;
+		this.#turn = this.#id();
 		this.#hasInput = false;
+		this.#ending = null;
+		this.#next = null;
 		this.#output({ type: "oryn_turn", turn: this.#turn });
+	}
+
+	#id(): string {
+		return `${this.#prefix}-${++this.#seq}`;
 	}
 }

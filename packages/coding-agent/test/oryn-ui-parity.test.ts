@@ -655,6 +655,44 @@ describe("回合绑定的中止（orynTurn）", () => {
 		expect(client.frames.filter(f => f.type === "agent_start")).toHaveLength(1);
 	}, 30_000);
 
+	for (const [name, begin] of [
+		["set_loop_mode", { type: "set_loop_mode", enabled: true }],
+		["/loop", undefined],
+	] as const) {
+		for (const by of ["刚结束的回合", "排好的下一轮"] as const) {
+			test(`${name} 的下一轮排好、还没开始：带${by}的中止取消它，之后的消息照常执行`, async () => {
+				const client = await start();
+				if (begin) await client.data(begin);
+				const scheduled = client.waitFor(f => f.type === "oryn_turn" && "next" in f);
+				await client.data({ type: "prompt", message: begin ? "again" : "/loop again" });
+				const { next } = (await scheduled) as unknown as { next: { id: string; kind: string; after: string } };
+				expect(next.kind).toBe("loop");
+				const answer = await client.send({
+					type: "abort",
+					orynTurn: by === "刚结束的回合" ? next.after : next.id,
+				});
+				// `/loop` 不等 800 毫秒，中止到达时下一轮可能已经开始：那就如实说换了回合，再带现在的标识停
+				if (answer.success) {
+					expect(answer.data).toEqual({ orynCancelled: "loop" });
+				} else {
+					expect(name).toBe("/loop");
+					expect(answer.code).toBe("turn_changed");
+					await client.data({ type: "abort" });
+				}
+				const runs = () => client.frames.filter(f => f.type === "agent_start").length;
+				const before = runs();
+				await Bun.sleep(1_200);
+				expect(runs()).toBe(before);
+				expect(await client.data<{ orynTurn: null }>({ type: "get_state" })).toMatchObject({ orynTurn: null });
+
+				await client.data({ type: "prompt", message: "after stop" });
+				await client.waitFor(
+					f => f.type === "message_end" && userTexts([f.message as AgentMessage]).includes("after stop"),
+				);
+			}, 30_000);
+		}
+	}
+
 	test("上一条结束、排队的下一条开始执行时换标识：迟到的中止停不到下一条", async () => {
 		const client = await start({ ORYN_RPC_HOLD_FIRST_TURN: "1" });
 		await client.data({ type: "prompt", message: "first" });

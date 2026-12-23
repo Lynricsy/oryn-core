@@ -141,6 +141,16 @@ export class RpcGoalController {
 	}
 
 	/**
+	 * Oryn: identifies the continuation that is decided, or admitted and not yet running; changes whenever a host
+	 * action voids and re-decides it.
+	 */
+	get scheduledKey(): string | undefined {
+		return this.continuationPending || this.#pendingContinuationTurns > 0
+			? `goal:${this.#continuationGeneration}`
+			: undefined;
+	}
+
+	/**
 	 * The host interrupted the session (`abort`). Stop automatic continuation until
 	 * the host acts again. Called before the abort starts, so the aborted run's own
 	 * `agent_end` cannot schedule another goal turn. The runtime separately pauses the

@@ -37,6 +37,13 @@ export interface OrynStopNotice {
 	details?: Record<string, unknown>;
 }
 
+/** Oryn: an automatic turn that is scheduled and has not started; `after` is the turn whose end scheduled it. */
+export interface OrynNextTurn {
+	id: string;
+	kind: "goal" | "loop";
+	after?: string;
+}
+
 /** Inline image; also the shape hosts send with prompts. */
 export interface ImageContent {
 	type: "image";
@@ -669,6 +676,8 @@ export interface SessionState {
 	preciseModeEnabled?: boolean;
 	/** Oryn: id of the running turn; null when none. Absent on hosts whose abort commands do not check `orynTurn`. */
 	orynTurn?: string | null;
+	/** Oryn: the scheduled automatic turn while no turn runs; an abort with its `id` cancels it. */
+	orynNext?: OrynNextTurn;
 	/** Current goal mode; null when the session has no goal. */
 	goal?: GoalModeState | null;
 	/** Loop mode; null when off. `/loop` switches it. */
