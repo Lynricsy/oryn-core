@@ -6781,6 +6781,12 @@ pub struct SteerSubagentParams {
 	/// Images attached to the message.
 	#[serde(default, skip_serializing_if = "Option::is_none")]
 	pub images: Option<Vec<ImageContent>>,
+	/// Oryn: the host's unique id for this message; `subagent_queue_remove` withdraws it by this id, and sending the same id again delivers nothing.
+	#[serde(rename = "orynMessageId", default, skip_serializing_if = "Option::is_none")]
+	pub oryn_message_id: Option<String>,
+	/// Oryn: the subagent session this message is for (`instance` of `subagent_queue_remove`); refused with code `subagent_changed` when that session is no longer the one running. Without it the message goes to whichever session runs under this id.
+	#[serde(rename = "orynInstance", default, skip_serializing_if = "Option::is_none")]
+	pub oryn_instance: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -8956,6 +8962,12 @@ pub struct SteerSubagentCommand {
 	/// Images attached to the message.
 	#[serde(default, skip_serializing_if = "Option::is_none")]
 	pub images: Option<Vec<ImageContent>>,
+	/// Oryn: the host's unique id for this message; `subagent_queue_remove` withdraws it by this id, and sending the same id again delivers nothing.
+	#[serde(rename = "orynMessageId", default, skip_serializing_if = "Option::is_none")]
+	pub oryn_message_id: Option<String>,
+	/// Oryn: the subagent session this message is for (`instance` of `subagent_queue_remove`); refused with code `subagent_changed` when that session is no longer the one running. Without it the message goes to whichever session runs under this id.
+	#[serde(rename = "orynInstance", default, skip_serializing_if = "Option::is_none")]
+	pub oryn_instance: Option<String>,
 }
 
 impl Command for SteerSubagentCommand {
