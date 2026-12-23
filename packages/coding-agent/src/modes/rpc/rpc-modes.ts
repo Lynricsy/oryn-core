@@ -243,9 +243,17 @@ export class RpcLoopModeController {
 	#prompt: string | undefined;
 	#limit: LoopLimitRuntime | undefined;
 	#timer: NodeJS.Timeout | undefined;
+	/** Oryn: the iteration between its `agent_end` and its prompt being sent; a pause, new prompt or end voids it. */
+	#iteration: number | undefined;
+	#iterations = 0;
 
 	constructor(deps: RpcLoopModeControllerDeps) {
 		this.#deps = deps;
+	}
+
+	/** Oryn: identifies the iteration that is decided and has not started its turn. */
+	get scheduledKey(): string | undefined {
+		return this.#iteration === undefined ? undefined : `loop_mode:${this.#iteration}`;
 	}
 
 	get state(): RpcLoopModeState {
@@ -290,6 +298,7 @@ export class RpcLoopModeController {
 	 */
 	onHostPrompt(text: string): void {
 		if (!this.#enabled) return;
+		if (text !== this.#prompt) this.#iteration = undefined;
 		this.#prompt = text;
 		this.#paused = false;
 		this.#emit();
@@ -300,6 +309,7 @@ export class RpcLoopModeController {
 		if (!this.#enabled) return;
 		this.#prompt = undefined;
 		this.#paused = true;
+		this.#iteration = undefined;
 		this.#cancelTimer();
 		this.#emit();
 	}
@@ -310,6 +320,7 @@ export class RpcLoopModeController {
 		this.#paused = false;
 		this.#prompt = undefined;
 		this.#limit = undefined;
+		this.#iteration = undefined;
 		this.#cancelTimer();
 		if (wasEnabled) this.#emit();
 	}
@@ -345,6 +356,7 @@ export class RpcLoopModeController {
 	onAgentEnd(): void {
 		if (!this.#enabled || !this.#prompt) return;
 		const text = this.#prompt;
+		this.#iteration = ++this.#iterations;
 		this.#defer(() => void this.#runIteration(text));
 	}
 
@@ -390,6 +402,7 @@ export class RpcLoopModeController {
 			this.#defer(() => this.#submitWhenReady(text));
 			return;
 		}
+		this.#iteration = undefined;
 		this.#dispatchTurn(text);
 	}
 }

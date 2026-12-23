@@ -306,6 +306,7 @@ import { startRpcTan } from "./rpc-tan";
 import { OrynCommandDedupe } from "./oryn-command-dedupe";
 import { OrynComposerPredictor } from "./oryn-composer-prediction";
 import { OrynEntryCommit } from "./oryn-entry-commit";
+import { type OrynTurnRefusal, OrynTurns, recordStopNotice } from "./oryn-turn";
 import { OrynIdleMaintenance } from "./oryn-idle-maintenance";
 import { persistRpcLeaf } from "./oryn-leaf";
 import { orynMentionLock } from "./oryn-mention-lock";
@@ -1050,7 +1051,13 @@ export class RpcUserInputGate {
 		}
 		const sequence = ++this.#sequence;
 		this.#acceptedAt.set(command, sequence);
-		if (isAbort) this.#validFrom = sequence;
+		// Oryn：带回合标识的中止这时还不知道会不会被拒绝，受理后只作废它要停的那个回合的输入（cancel）
+		if (isAbort && !("orynTurn" in command && command.orynTurn !== undefined)) this.#validFrom = sequence;
+	}
+
+	/** Oryn：作废一条已受理的输入，别的输入不受影响。 */
+	cancel(command: RpcCommand): void {
+		this.#acceptedAt.delete(command);
 	}
 
 	/** A session change succeeded: invalidate input accepted before its frame. */
@@ -2519,11 +2526,15 @@ export async function runRpcMode(session: AgentSession, options: RpcModeOptions 
 	const loopController = new RpcLoopController(session, {
 		onUpdate: loop => {
 			output({ type: "loop_updated", loop });
+			orynTurns.refresh();
 			// The loop's last yield held goal continuation back; with the loop gone, the goal may go on.
 			if (loop === null) goalController.continuationUnblocked();
 		},
 		onNotice: (level, message) => output({ type: "notice", level, message, source: "loop" }),
 		onIterationDropped: () => {
+			// Oryn：没有开始的这一轮不再占着回合标识（oryn-turn.ts）
+			orynTurns.settle();
+			orynTurns.refresh();
 			void settleWatcher.check();
 			session.refreshIdleMaintenance();
 		},
@@ -2531,11 +2542,20 @@ export async function runRpcMode(session: AgentSession, options: RpcModeOptions 
 			// A skill loop prompt is built (its file read) before the send, so the send itself admits at once.
 			const invocation = resolveRpcSkillInvocation(session, prompt);
 			// A drop rejects, so the loop sees that no turn will follow.
-			if (!invocation) return () => session.prompt(prompt, { throwOnDrop: true });
+			// Oryn：送出时就算新回合，准备阶段也停得住（oryn-turn.ts）
+			if (!invocation) {
+				return () => {
+					orynTurns.admitted();
+					return session.prompt(prompt, { throwOnDrop: true });
+				};
+			}
 			// A build the loop left behind stops before rendering, which can write to the transcript.
 			const built = await buildRpcSkillPrompt(session, invocation, () => !stale());
 			if (built === "cancelled") return null;
-			return () => runRpcSkillCommand(session, invocation, "steer", built);
+			return () => {
+				orynTurns.admitted();
+				return runRpcSkillCommand(session, invocation, "steer", built);
+			};
 		},
 	});
 	// A continuation abandoned while waiting leaves nothing to end the activity stretch: re-check settlement.
@@ -2543,6 +2563,7 @@ export async function runRpcMode(session: AgentSession, options: RpcModeOptions 
 	const goalController = new RpcGoalController(
 		session,
 		() => {
+			orynTurns.refresh();
 			void settleWatcher.check();
 			session.refreshIdleMaintenance();
 		},
@@ -2567,7 +2588,12 @@ export async function runRpcMode(session: AgentSession, options: RpcModeOptions 
 		scheduledTurn,
 		orynIdleMaintenance && (() => orynIdleMaintenance.settledDetails()),
 	);
-	const promptResults = new RpcPromptResults(session, output, scheduledTurn, {
+	const reportPromptResult: typeof output = frame => {
+		output(frame);
+		// Oryn：没有引起执行的 prompt 到此为止，不再占着回合标识（oryn-turn.ts）
+		orynTurns.settle();
+	};
+	const promptResults = new RpcPromptResults(session, reportPromptResult, scheduledTurn, {
 		costCapRefusal: () => session.costCapRefusal,
 		// A follow-up an IRC wake parks off the queue is put back after the wake turn, which never read it.
 		isQueued: message =>
@@ -2578,6 +2604,12 @@ export async function runRpcMode(session: AgentSession, options: RpcModeOptions 
 		settledWithoutRun: () => void settleWatcher.check(),
 	});
 	const orynEntryCommit = new OrynEntryCommit(session, output);
+	const orynTurns = new OrynTurns(session, output, () => {
+		const loop = loopController.scheduledKey ?? loopModeController.scheduledKey;
+		const goal = loop === undefined ? goalController.scheduledKey : undefined;
+		if (loop !== undefined) return { kind: "loop", key: loop };
+		return goal === undefined ? undefined : { kind: "goal", key: goal };
+	});
 	const sessionEvents = new RpcSessionEventForwarder(frame => orynEntryCommit.forward(frame));
 	const orynShellPseudo = new OrynShellPseudoProjector(() => session.obfuscator);
 
@@ -2783,8 +2815,13 @@ export async function runRpcMode(session: AgentSession, options: RpcModeOptions 
 		onError: err => output(error(undefined, "loop", err.message)),
 		// Oryn：与 TUI `submitInteractiveInput` 一致，每轮重走 skill 派发，非 skill 才作普通 prompt。
 		submit: async text => {
-			if (!(await tryRunRpcSkillCommand(session, text, "followUp")))
-				await session.prompt(text, { streamingBehavior: "followUp" });
+			orynTurns.admitted();
+			try {
+				if (!(await tryRunRpcSkillCommand(session, text, "followUp")))
+					await session.prompt(text, { streamingBehavior: "followUp" });
+			} finally {
+				orynTurns.settle();
+			}
 		},
 	});
 
@@ -3378,6 +3415,8 @@ export async function runRpcMode(session: AgentSession, options: RpcModeOptions 
 					);
 				}
 				loopModeController.onAgentEnd();
+				// Oryn：目标与两套循环都已决定要不要自动续跑（oryn-turn.ts）
+				orynTurns.yielded();
 				if (planModelController.hasPendingSwitch) {
 					void planModelController.flushPendingSwitch();
 				}
@@ -3614,6 +3653,7 @@ export async function runRpcMode(session: AgentSession, options: RpcModeOptions 
 				if (command.type === "prompt") {
 					if (!ticket) return "cancelled";
 					const promptTicket = ticket;
+					orynTurns.admitted(() => inputGate.cancel(command));
 					const { streamingBehavior } = command;
 					// Runs `text` as a skill when it is one; nothing when it is not and the submission is still current.
 					const dispatchSkill = async (): Promise<OrderedInputOutcome | undefined> => {
@@ -3826,6 +3866,7 @@ export async function runRpcMode(session: AgentSession, options: RpcModeOptions 
 					const outcome = await dispatchOrderedUserInput(command, ticket, audios);
 					if (outcome === "local") {
 						promptResults.discard(ticket);
+						orynTurns.settle();
 						return success(id, "prompt", { agentInvoked: false });
 					}
 					if (outcome === "builtin-agent") return success(id, "prompt", { agentInvoked: true });
@@ -3833,6 +3874,7 @@ export async function runRpcMode(session: AgentSession, options: RpcModeOptions 
 					return success(id, "prompt");
 				} catch (promptSetupError) {
 					promptResults.discard(ticket);
+					orynTurns.settle();
 					throw promptSetupError;
 				}
 			}
@@ -3879,20 +3921,32 @@ export async function runRpcMode(session: AgentSession, options: RpcModeOptions 
 			}
 
 			case "abort": {
+				const refused = orynTurns.refuse(command.orynTurn);
+				if (refused) return error(id, "abort", refused.message, refused.code);
+				orynTurns.cancelInput();
+				// 与中止在同一个同步段里受理：只有真的停了回合、或取消了自动续跑才留下记录
+				const cancelled = orynTurns.next?.kind;
+				if (command.orynNotice && (session.isStreaming || cancelled)) recordStopNotice(session, command.orynNotice);
 				// TUI Esc pauses the loop before aborting the current iteration.
 				loopModeController.pause();
 				goalController.stopForHostAbort();
 				loopController.stopForHostAbort();
 				abortBuiltinCommands("RPC command aborted by host");
 				if (!collabController.sendAbort()) await session.abort({ reason: USER_INTERRUPT_LABEL });
-				return success(id, "abort");
+				orynTurns.refresh();
+				return success(id, "abort", cancelled ? { orynCancelled: cancelled } : undefined);
 			}
 
 			case "abort_and_restore_queue": {
+				const refused = orynTurns.refuse(command.orynTurn);
+				if (refused) return error(id, command.type, refused.message, refused.code);
+				orynTurns.cancelInput();
 				// Mirrors the TUI Esc restore: withdraw queued user input (including input the run
 				// dequeued but never recorded) before aborting, so neither the aborted turn nor
 				// abort()'s stranded-queue drain can run it.
 				const restored = promptResults.withdraw(() => session.clearQueue({ forInterrupt: true }));
+				// Oryn：与 `abort` 一致，`set_loop_mode` 的循环也停下，否则 800 毫秒后又自己开始下一轮
+				loopModeController.pause();
 				goalController.stopForHostAbort();
 				loopController.stopForHostAbort();
 				abortBuiltinCommands("RPC command aborted by host");
@@ -3914,13 +3968,17 @@ export async function runRpcMode(session: AgentSession, options: RpcModeOptions 
 				}
 				// The TUI's empty Enter. Ordered behind earlier input, so a message sent just
 				// before is queued by the time this runs and is the one the continuation takes.
+				let refused: OrynTurnRefusal | undefined;
 				const aborted = await inputGate.enqueue(async () => {
 					if (!(await isCurrentInput(command)) || !session.isStreaming || !session.hasInterruptibleInput) {
 						return false;
 					}
+					refused = orynTurns.refuse(command.orynTurn);
+					if (refused) return false;
 					await session.abort({ reason: USER_INTERRUPT_LABEL, deliverQueuedMessages: true, detachTools: true });
 					return true;
 				});
+				if (refused) return error(id, command.type, refused.message, refused.code);
 				return success(id, "abort_and_deliver_queue", { aborted });
 			}
 
@@ -3952,6 +4010,9 @@ export async function runRpcMode(session: AgentSession, options: RpcModeOptions 
 						"Audio attachments are not supported in collaboration guest sessions",
 					);
 				}
+				const refused = orynTurns.refuse(command.orynTurn);
+				if (refused) return error(id, "abort_and_prompt", refused.message, refused.code);
+				orynTurns.cancelInput();
 				loopModeController.pause();
 				if (collabController.sendAbort()) {
 					collabController.sendPrompt(command.message, command.images);
@@ -3993,6 +4054,7 @@ export async function runRpcMode(session: AgentSession, options: RpcModeOptions 
 					}
 					await btw.close();
 					inputGate.commitSessionChange(command);
+					orynTurns.refresh();
 					// Clearing can close a paused run without an agent_end for its prompts or settle subscribers.
 					promptResults.abortOpen();
 					void settleWatcher.check();
@@ -4091,6 +4153,7 @@ export async function runRpcMode(session: AgentSession, options: RpcModeOptions 
 				}
 				if (!result.data.cancelled) {
 					inputGate.commitSessionChange(command);
+					orynTurns.refresh();
 					if (rpcRuntimeOverriddenPaths.size > 0 && command.type !== "branch" && command.type !== "fork") {
 						for (const settingPath of rpcRuntimeOverriddenPaths) {
 							lookupSetting(settingPath)?.clearOverride(session.settings);
@@ -4214,6 +4277,7 @@ export async function runRpcMode(session: AgentSession, options: RpcModeOptions 
 				}
 				if (!result.cancelled) {
 					inputGate.commitSessionChange(command);
+					orynTurns.refresh();
 					// Opening the session that is already open switches nothing and leaves a live run
 					// going. Any real open (switch or new) changes the file, even when an aliased path
 					// reopens a transcript with the same id.
@@ -4343,6 +4407,8 @@ export async function runRpcMode(session: AgentSession, options: RpcModeOptions 
 					compactionCount: session.sessionManager.getCompactionCount(),
 					scheduledPrompts: [...session.scheduledPrompts.prompts],
 					preciseModeEnabled: preciseModeController.enabled,
+					orynTurn: orynTurns.current,
+					...(orynTurns.next ? { orynNext: orynTurns.next } : {}),
 					pendingColdCompaction: session.getPendingColdCompaction() ?? null,
 					activeModelPreset: buildRpcActiveModelPreset(session.settings),
 					defaultModelPreset: cfgModelPreset.get(session.settings) ?? null,

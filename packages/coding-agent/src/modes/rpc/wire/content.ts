@@ -36,6 +36,14 @@ export const messageDefs = {
 		"duration?": doc("number", "Wall-clock duration of this thinking block in milliseconds."),
 	},
 	RedactedThinkingContent: { type: "'redactedThinking'", data: "string" },
+	OrynStopNotice: doc(
+		{ customType: "string", content: "string", "details?": "Record<string, unknown>" },
+		"Oryn: transcript record left by whoever stopped a turn on the user's behalf.",
+	),
+	OrynNextTurn: doc(
+		{ id: "string", kind: "'goal' | 'loop'", "after?": "string" },
+		"Oryn: an automatic turn that is scheduled and has not started; `after` is the turn whose end scheduled it.",
+	),
 	ImageContent: doc(
 		{
 			type: "'image'",

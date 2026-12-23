@@ -613,3 +613,110 @@ describe("idle compaction plan over rpc-ui", () => {
 		expect(state.idleMaintenance).toBeUndefined();
 	}, 60_000);
 });
+
+describe("回合绑定的中止（orynTurn）", () => {
+	const turnOf = (frame: Frame) => (frame as unknown as { turn: string | null }).turn;
+
+	test("别的回合的中止不生效；当前回合的停得住循环模式，并只在真的停了时留下不进上下文的记录", async () => {
+		const client = await start({ ORYN_RPC_HOLD_FIRST_TURN: "1" });
+		await client.data({ type: "set_loop_mode", enabled: true });
+		await client.data({ type: "prompt", message: "first" });
+		const turn = turnOf(await client.waitFor(f => f.type === "oryn_turn" && turnOf(f) !== null));
+		await client.waitFor(f => f.type === "message_start" && (f.message as AgentMessage).role === "user");
+		const notice = { customType: "stop-note", content: "stopped by test" };
+
+		// abort_and_deliver_queue 没有排队的消息时本来就什么也不做
+		for (const type of ["abort", "abort_and_restore_queue", "abort_and_prompt"]) {
+			const extra =
+				type === "abort_and_prompt" ? { message: "never" } : type === "abort" ? { orynNotice: notice } : {};
+			const refused = await client.send({ type, orynTurn: "other", ...extra });
+			expect(refused).toMatchObject({ success: false, code: "turn_changed" });
+		}
+		const running = await client.data<{ isStreaming: boolean; orynTurn: string }>({ type: "get_state" });
+		expect(running).toMatchObject({ isStreaming: true, orynTurn: turn });
+
+		await client.data({ type: "abort", orynTurn: turn, orynNotice: notice });
+		await client.waitFor(f => f.type === "session_settled");
+		const state = await client.data<{ orynTurn: string | null; loopMode?: { paused: boolean } }>({
+			type: "get_state",
+		});
+		expect(state.orynTurn).toBeNull();
+		const messages = (await client.data<{ messages: AgentMessage[] }>({ type: "get_messages" })).messages;
+		expect(userTexts(messages)).toEqual(["first"]);
+		const notes = messages.filter(m => m.role === "custom" && m.customType === "stop-note");
+		expect(notes).toHaveLength(1);
+		expect(notes[0]).toMatchObject({ content: "stopped by test", excludeFromContext: true });
+		expect(await client.send({ type: "abort", orynTurn: turn })).toMatchObject({
+			success: false,
+			code: "turn_ended",
+		});
+		// 循环已暂停：没有再开始一轮
+		await Bun.sleep(1_200);
+		expect(client.frames.filter(f => f.type === "agent_start")).toHaveLength(1);
+	}, 30_000);
+
+	for (const [name, begin] of [
+		["set_loop_mode", { type: "set_loop_mode", enabled: true }],
+		["/loop", undefined],
+	] as const) {
+		for (const by of ["刚结束的回合", "排好的下一轮"] as const) {
+			test(`${name} 的下一轮排好、还没开始：带${by}的中止取消它，之后的消息照常执行`, async () => {
+				const client = await start();
+				if (begin) await client.data(begin);
+				const scheduled = client.waitFor(f => f.type === "oryn_turn" && "next" in f);
+				await client.data({ type: "prompt", message: begin ? "again" : "/loop again" });
+				const { next } = (await scheduled) as unknown as { next: { id: string; kind: string; after: string } };
+				expect(next.kind).toBe("loop");
+				const answer = await client.send({
+					type: "abort",
+					orynTurn: by === "刚结束的回合" ? next.after : next.id,
+				});
+				// `/loop` 不等 800 毫秒，中止到达时下一轮可能已经开始：那就如实说换了回合，再带现在的标识停
+				if (answer.success) {
+					expect(answer.data).toEqual({ orynCancelled: "loop" });
+				} else {
+					expect(name).toBe("/loop");
+					expect(answer.code).toBe("turn_changed");
+					await client.data({ type: "abort" });
+				}
+				const runs = () => client.frames.filter(f => f.type === "agent_start").length;
+				const before = runs();
+				await Bun.sleep(1_200);
+				expect(runs()).toBe(before);
+				expect(await client.data<{ orynTurn: null }>({ type: "get_state" })).toMatchObject({ orynTurn: null });
+
+				await client.data({ type: "prompt", message: "after stop" });
+				await client.waitFor(
+					f => f.type === "message_end" && userTexts([f.message as AgentMessage]).includes("after stop"),
+				);
+			}, 30_000);
+		}
+	}
+
+	test("上一条结束、排队的下一条开始执行时换标识：迟到的中止停不到下一条", async () => {
+		const client = await start({ ORYN_RPC_HOLD_FIRST_TURN: "1" });
+		await client.data({ type: "prompt", message: "first" });
+		const first = turnOf(await client.waitFor(f => f.type === "oryn_turn" && turnOf(f) !== null));
+		await client.waitFor(f => f.type === "message_start" && (f.message as AgentMessage).role === "user");
+		await client.data({ type: "follow_up", message: "second" });
+		await client.data({ type: "prompt", message: "/oryntest-release" });
+		await client.waitFor(f => f.type === "oryn_turn" && turnOf(f) !== null && turnOf(f) !== first);
+		const late = await client.send({ type: "abort", orynTurn: first });
+		expect(late.success).toBe(false);
+		await client.waitFor(f => f.type === "session_settled");
+		const messages = (await client.data<{ messages: AgentMessage[] }>({ type: "get_messages" })).messages;
+		expect(userTexts(messages)).toEqual(["first", "second"]);
+		expect(messages.at(-1)).toMatchObject({ role: "assistant", stopReason: "stop" });
+	}, 30_000);
+
+	test("上一条刚结束时用户又发了一条：针对上一条的中止被拒绝，新的一条照常执行", async () => {
+		const client = await start();
+		await client.data({ type: "prompt", message: "first" });
+		const first = turnOf(await client.waitFor(f => f.type === "oryn_turn" && turnOf(f) !== null));
+		await client.waitFor(f => f.type === "oryn_turn" && turnOf(f) === null);
+		const second = client.send({ type: "prompt", message: "second" });
+		expect(await client.send({ type: "abort", orynTurn: first })).toMatchObject({ success: false });
+		expect(await second).toMatchObject({ success: true });
+		await client.waitFor(f => f.type === "message_end" && userTexts([f.message as AgentMessage]).includes("second"));
+	}, 30_000);
+});
