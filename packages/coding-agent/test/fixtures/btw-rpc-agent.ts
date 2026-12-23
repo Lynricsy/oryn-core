@@ -14,10 +14,9 @@ import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manage
 // `runEphemeralTurn` (the provider stream is covered by AgentSession tests): a question
 // containing "slow" streams one chunk, then waits for its abort signal, where it writes
 // `btw-aborted` and emits a late chunk that must never reach the host; "fail" rejects;
-// a question containing "steer" answers with an `<inject>` block only when its prompt carries the
-// btw.inject steering instruction (`BTW_INJECT=1` turns the setting on); any other prompt carrying
-// the `</inject>` instruction (checked before "fail" because its example mentions a failing build)
-// answers with a steering block; anything else streams two chunks naming the number of replayed context messages.
+// a prompt carrying the `<inject>` instruction (checked first: its example mentions a failing
+// build) answers with a steering block; anything else streams two chunks naming the number of
+// replayed context messages.
 const cwd = process.cwd();
 const authStorage = await AuthStorage.create(path.join(cwd, "auth.db"));
 authStorage.keys.setRuntime("anthropic", "test-key");
@@ -25,7 +24,8 @@ const modelRegistry = new ModelRegistry(authStorage, path.join(cwd, "models.yml"
 const settings = await Settings.init({
 	inMemory: true,
 	cwd,
-	overrides: process.env.BTW_INJECT === "1" || process.env.BTW_INJECT_SETTING ? { "btw.inject": true } : {},
+	overrides:
+		process.env.BTW_INJECT_SETTING !== undefined ? { "btw.inject": process.env.BTW_INJECT_SETTING === "1" } : {},
 });
 const { session } = await createAgentSession({
 	cwd,
@@ -73,19 +73,9 @@ session.runEphemeralTurn = async args => {
 		},
 		messages: [],
 	});
-	if (args.promptText.includes("steer the main agent")) {
-		const instructed = args.promptText.includes("<inject>");
-		return reply(instructed ? "Try this: <inject>Fix the failing build first.</inject>" : "Fix the build first.");
-	}
-	if (args.promptText.includes("</inject>")) {
-		const text = args.promptText.includes("steer the main agent")
-			? "Try this: <inject>Fix the failing build first.</inject>"
-			: "Draft below.\n<inject>\tFix the build first.  </inject>";
-		args.onTextDelta?.(text);
-		return reply(text);
-	}
-	if (args.promptText.includes("fail")) throw new Error("provider exploded");
-	if (args.promptText.includes("slow")) {
+	const question = args.promptText.split("Question:\n").at(-1) ?? args.promptText;
+	if (question.includes("fail")) throw new Error("provider exploded");
+	if (question.includes("slow")) {
 		args.onTextDelta?.("Thinking");
 		const { promise, reject } = Promise.withResolvers<never>();
 		args.signal?.addEventListener(
@@ -98,6 +88,11 @@ session.runEphemeralTurn = async args => {
 			{ once: true },
 		);
 		return promise;
+	}
+	if (args.promptText.includes("</inject>") && question.includes("tell it")) {
+		const text = "Draft below.\n<inject>\tFix the build first.  </inject>";
+		args.onTextDelta?.(text);
+		return reply(text);
 	}
 	const text = `Answer with ${args.history?.length ?? 0} context messages.`;
 	args.onTextDelta?.(text.slice(0, 7));
