@@ -321,6 +321,12 @@ import { OrynPlanModelController } from "./oryn-plan-model";
 import { createOrynPlanExecutionTiers } from "./oryn-plan-tiers";
 import { findRpcResumeFile, OrynPreciseModeController } from "./oryn-precise";
 import { handleOrynRegisterSecret, handleOrynUnregisterSecret } from "./oryn-secrets";
+import {
+	ORYN_SUBAGENT_CHANGED,
+	ORYN_SUBAGENT_CHANGED_CODE,
+	orynSubagentInstance,
+	OrynSubagentSteers,
+} from "./oryn-subagent-queue";
 import { OrynShellPseudoProjector } from "./oryn-shell-pseudo";
 import { OrynToolExecutor } from "./oryn-tool-exec";
 import {
@@ -1374,10 +1380,14 @@ export async function handleRpcSteerSubagent(
 	subagentId: string,
 	message: string,
 	images?: ImageContent[],
+	onAccepted?: (session: AgentSessionHandle, queued: readonly AgentMessage[]) => void,
+	// Oryn：只发给这个会话实例，换了会话就拒收
+	instance?: string,
 ): Promise<string | undefined> {
-	const notRunning = `Subagent not running: ${subagentId}`;
+	const notRunning = instance ? ORYN_SUBAGENT_CHANGED : `Subagent not running: ${subagentId}`;
 	// An agent an extension runs elsewhere takes the message through its bus receiver, as Agent Hub chat does.
 	if (resolveOwnedRunningSubagent(subagentRegistry, subagentId)?.runsElsewhere) {
+		if (instance) return notRunning;
 		// Oryn：总线接收方只收文本，带图的引导不能静默丢图
 		if (images?.length) return "Subagent refused the message: it runs elsewhere and does not accept images";
 		try {
@@ -1399,21 +1409,30 @@ export async function handleRpcSteerSubagent(
 	// or the subagent may have finished in the meantime.
 	const current = resolveOwnedLiveSubagent(subagentRegistry, subagentId);
 	if (current?.ref !== owned.ref || current.session !== session) return notRunning;
+	if (instance && orynSubagentInstance(session) !== instance) return notRunning;
 
 	const accepted = Promise.withResolvers<void>();
 	const unsubscribe = session.subscribe(event => {
 		if (event.type === "agent_start") accepted.resolve();
 	});
-	session.prompt(message, { streamingBehavior: "steer", throwOnDrop: true, images }).then(
-		() => accepted.resolve(),
-		err => {
-			accepted.reject(err);
-			logger.warn("steer_subagent message failed", {
-				subagentId,
-				error: String(err),
-			});
-		},
-	);
+	onAccepted?.(session, []);
+	session
+		.prompt(message, {
+			streamingBehavior: "steer",
+			throwOnDrop: true,
+			images,
+			...(onAccepted && { onPromptQueued: queued => onAccepted(session, queued) }),
+		})
+		.then(
+			() => accepted.resolve(),
+			err => {
+				accepted.reject(err);
+				logger.warn("steer_subagent message failed", {
+					subagentId,
+					error: String(err),
+				});
+			},
+		);
 	try {
 		await accepted.promise;
 		return undefined;
@@ -2521,6 +2540,7 @@ export async function runRpcMode(session: AgentSession, options: RpcModeOptions 
 	const composerPredictor = new OrynComposerPredictor(session, output);
 	const orynToolExec = new OrynToolExecutor(session, output);
 	const orynCommandDedupe = new OrynCommandDedupe();
+	const orynSubagentSteers = new OrynSubagentSteers();
 	const composerPrediction = new RpcComposerPrediction(session, output);
 	// Loop mode re-sends its prompt after each yield; an iteration abandoned while waiting re-checks settlement.
 	const loopController = new RpcLoopController(session, {
@@ -4987,13 +5007,13 @@ export async function runRpcMode(session: AgentSession, options: RpcModeOptions 
 				if (typeof command.message !== "string" || (!command.message.trim() && !command.images?.length)) {
 					return error(id, "steer_subagent", "`message` is required for steer_subagent.");
 				}
-				const failure = await handleRpcSteerSubagent(
-					subagentRegistry,
-					command.subagentId,
-					command.message,
-					command.images,
+				const { subagentId, message, images } = command;
+				const failure = await orynSubagentSteers.send(command.orynMessageId, subagentId, onAccepted =>
+					handleRpcSteerSubagent(subagentRegistry, subagentId, message, images, onAccepted, command.orynInstance),
 				);
-				return failure ? error(id, "steer_subagent", failure) : success(id, "steer_subagent");
+				if (failure === undefined) return success(id, "steer_subagent");
+				const code = failure === ORYN_SUBAGENT_CHANGED ? ORYN_SUBAGENT_CHANGED_CODE : undefined;
+				return error(id, "steer_subagent", failure, code);
 			}
 
 			// =================================================================
@@ -5333,6 +5353,22 @@ export async function runRpcMode(session: AgentSession, options: RpcModeOptions 
 
 			case "queue_clear": {
 				return success(id, "queue_clear", applyRpcQueueClear(session, command.lane));
+			}
+
+			case "get_subagent_queue":
+			case "subagent_queue_remove": {
+				if (!subagentRegistry) return error(id, command.type, "Subagent event bus is unavailable");
+				try {
+					return command.type === "get_subagent_queue"
+						? success(id, command.type, orynSubagentSteers.list(subagentRegistry, command.subagentId))
+						: success(
+								id,
+								command.type,
+								await orynSubagentSteers.remove(subagentRegistry, command.subagentId, command.messageId),
+							);
+				} catch (err) {
+					return error(id, command.type, err instanceof Error ? err.message : String(err));
+				}
 			}
 
 			// =================================================================
