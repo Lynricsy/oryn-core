@@ -2,10 +2,6 @@
 
 ## [Unreleased]
 
-## [19.6.0] - 2026-12-12
-### Breaking Changes
-
-- `/reload-plugins` is replaced by `/reload keep`, which reloads the same sources without breaking the prompt cache.
 ## [19.8.11] - 2026-12-23
 
 ### Added
