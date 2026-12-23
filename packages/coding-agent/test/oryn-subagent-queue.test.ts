@@ -6,7 +6,7 @@ import { createMockModel, type MockModel } from "@oh-my-pi/pi-ai/providers/mock"
 import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
 import { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
-import { orynGetSubagentQueue, orynSubagentQueueRemove } from "@oh-my-pi/pi-coding-agent/modes/rpc/oryn-subagent-queue";
+import { OrynSubagentSteers } from "@oh-my-pi/pi-coding-agent/modes/rpc/oryn-subagent-queue";
 import { handleRpcSteerSubagent } from "@oh-my-pi/pi-coding-agent/modes/rpc/rpc-mode";
 import { RpcSubagentRegistry } from "@oh-my-pi/pi-coding-agent/modes/rpc/rpc-subagents";
 import { AgentLifecycleManager } from "@oh-my-pi/pi-coding-agent/registry/agent-lifecycle";
@@ -29,6 +29,9 @@ let tmp: TempDir;
 let authStorage: AuthStorage;
 let session: AgentSession;
 let mock: MockModel;
+let steers: OrynSubagentSteers;
+let eventBus: EventBus;
+let sessionFile: string;
 let release: () => void;
 let running: Promise<unknown>;
 
@@ -63,8 +66,9 @@ beforeEach(async () => {
 		modelRegistry: new ModelRegistry(authStorage, path.join(tmp.path(), "models.yml")),
 		toolRegistry: new Map(),
 	});
-	const sessionFile = path.join(tmp.path(), "Scout.jsonl");
-	const eventBus = new EventBus();
+	sessionFile = path.join(tmp.path(), "Scout.jsonl");
+	eventBus = new EventBus();
+	steers = new OrynSubagentSteers();
 	registry = new RpcSubagentRegistry(eventBus, () => {});
 	eventBus.emit(TASK_SUBAGENT_LIFECYCLE_CHANNEL, {
 		id: "Scout",
@@ -97,8 +101,43 @@ afterEach(async () => {
 	tmp.removeSync();
 });
 
-async function steer(text: string, images?: ImageContent[], key?: string): Promise<void> {
-	expect(await handleRpcSteerSubagent(registry, "Scout", text, images, key)).toBeUndefined();
+/** 发一条插话，返回它的标识。 */
+async function steer(text: string, images?: ImageContent[], messageId: string = crypto.randomUUID()): Promise<string> {
+	expect(
+		await steers.send(messageId, "Scout", onQueued =>
+			handleRpcSteerSubagent(registry, "Scout", text, images, onQueued),
+		),
+	).toBeUndefined();
+	return messageId;
+}
+
+const remove = (messageId: string, subagentId = "Scout") => steers.remove(registry, subagentId, messageId);
+const texts = () => steers.list(registry, "Scout").steering.map(entry => entry.text);
+
+/** 同名的子 agent 换成另一个会话（复活、重建），队列 id 从头数。 */
+function rebuild(): AgentSession {
+	const next = new AgentSession({
+		agent: new Agent({
+			getApiKey: () => "test-key",
+			initialState: { model: session.agent.state.model, systemPrompt: ["Test"], tools: [], messages: [] },
+			convertToLlm,
+			streamFn: mock.stream,
+		}),
+		sessionManager: SessionManager.inMemory(tmp.path()),
+		settings: Settings.isolated({ "compaction.enabled": false }),
+		modelRegistry: session.modelRegistry,
+		toolRegistry: new Map(),
+	});
+	next.agent.steer({ role: "user", content: "innocent", attribution: "user", timestamp: 1 });
+	AgentRegistry.global().register({
+		id: "Scout",
+		displayName: "Scout",
+		kind: "sub",
+		session: next,
+		sessionFile,
+		status: "running",
+	});
+	return next;
 }
 
 /** 模型在全部请求里收到过的内容。 */
@@ -109,57 +148,50 @@ async function received(): Promise<string> {
 	return JSON.stringify(mock.calls.map(call => call.context.messages));
 }
 
-test("撤回的插话不会到模型，其余的照常按顺序送到", async () => {
+test("撤回的插话不会到模型，其余的照常按顺序送到；重复撤回结果相同", async () => {
 	await steer("first");
-	await steer("look", [SECRET]);
+	const id = await steer("look", [SECRET]);
 	await steer("last");
-	const { steering, followUp } = orynGetSubagentQueue(registry, "Scout");
-	expect(followUp).toEqual([]);
-	expect(steering.map(entry => entry.text)).toEqual(["first", "look", "last"]);
-	expect(steering[1]?.images).toMatchObject([SECRET]);
+	expect(texts()).toEqual(["first", "look", "last"]);
+	expect(steers.list(registry, "Scout").steering[1]?.orynMessageId).toBe(id);
 
-	const id = steering[1]!.id;
-	expect(orynSubagentQueueRemove(registry, "Scout", id)).toEqual({ status: "removed" });
-	expect(orynSubagentQueueRemove(registry, "Scout", id)).toEqual({ status: "removed" });
-	expect(orynGetSubagentQueue(registry, "Scout").steering.map(entry => entry.text)).toEqual(["first", "last"]);
+	const removed = await remove(id);
+	expect(removed).toMatchObject({ status: "removed", text: "look", images: [SECRET] });
+	expect(await remove(id)).toEqual(removed);
+	expect(texts()).toEqual(["first", "last"]);
 
 	const seen = await received();
 	expect(seen).not.toContain(SECRET.data);
 	expect(seen).not.toContain("look");
+	expect(seen).not.toContain(id);
 	expect(seen.indexOf("first")).toBeGreaterThan(-1);
 	expect(seen.indexOf("last")).toBeGreaterThan(seen.indexOf("first"));
-	// 模型读完之后再问，撤回过的仍然是撤回
-	expect(orynSubagentQueueRemove(registry, "Scout", id)).toEqual({ status: "removed" });
+	expect(await remove(id)).toEqual(removed);
 });
 
-test("正文相同的几条按宿主起的名字分得清，只撤回点名的那条", async () => {
+test("正文相同的几条只撤点名的那条", async () => {
 	const image = (data: string): ImageContent => ({ type: "image", data, mimeType: "image/png" });
-	await steer("look", [image("b25l")], "k1");
-	await steer("look", [SECRET], "k2");
+	await steer("look", [image("b25l")]);
+	const id = await steer("look", [SECRET]);
 	await steer("look", [image("dHdv")]);
-	const { steering } = orynGetSubagentQueue(registry, "Scout");
-	expect(steering.map(entry => entry.orynKey)).toEqual(["k1", "k2", undefined]);
-	const id = steering.find(entry => entry.orynKey === "k2")!.id;
-	expect(orynSubagentQueueRemove(registry, "Scout", id)).toEqual({ status: "removed" });
+	expect((await remove(id)).status).toBe("removed");
 	const seen = await received();
 	expect(seen).not.toContain(SECRET.data);
 	expect(seen).toContain("b25l");
 	expect(seen).toContain("dHdv");
-	// 宿主的名字不进模型上下文
-	expect(seen).not.toContain("k1");
 });
 
-test("已经被取走的如实说取走，没列出过的是找不到", async () => {
-	await steer("look", [SECRET]);
-	const id = orynGetSubagentQueue(registry, "Scout").steering[0]!.id;
+test("已经被取走的如实说取走；不认识的标识、指错子 agent 的找不到", async () => {
+	const id = await steer("look", [SECRET]);
+	expect(await remove(id, "Other")).toEqual({ status: "unknown" });
+	expect(await remove("s0")).toEqual({ status: "unknown" });
+	expect(texts()).toEqual(["look"]);
 	expect(await received()).toContain(SECRET.data);
-	expect(orynSubagentQueueRemove(registry, "Scout", id)).toEqual({ status: "taken" });
-	expect(orynSubagentQueueRemove(registry, "Scout", "s999")).toEqual({ status: "unknown" });
+	expect(await remove(id)).toEqual({ status: "taken" });
 });
 
 test("取走之前的准备做到一半时撤回，准备作废，模型读不到", async () => {
-	await steer("look", [SECRET]);
-	const id = orynGetSubagentQueue(registry, "Scout").steering[0]!.id;
+	const id = await steer("look", [SECRET]);
 	const preparing = Promise.withResolvers<void>();
 	const finish = Promise.withResolvers<void>();
 	session.agent.prepareQueuedMessages = async () => {
@@ -169,27 +201,89 @@ test("取走之前的准备做到一半时撤回，准备作废，模型读不�
 	};
 	release();
 	await preparing.promise;
-	expect(orynGetSubagentQueue(registry, "Scout").steering.map(entry => entry.id)).toEqual([id]);
-	expect(orynSubagentQueueRemove(registry, "Scout", id)).toEqual({ status: "removed" });
+	expect((await remove(id)).status).toBe("removed");
 	finish.resolve();
 	expect(await received()).not.toContain(SECRET.data);
 });
 
+test("还在受理时就撤回：等它进了队列再撤，不会先说找不到、之后又送到", async () => {
+	const id = crypto.randomUUID();
+	const sent = steer("look", [SECRET], id);
+	const removed = remove(id);
+	await sent;
+	expect((await removed).status).toBe("removed");
+	expect(await received()).not.toContain(SECRET.data);
+});
+
+test("同一个标识再发一次不重复投递", async () => {
+	const id = await steer("look", [SECRET]);
+	await steer("look", [SECRET], id);
+	expect(texts()).toEqual(["look"]);
+	await remove(id);
+	await steer("look", [SECRET], id);
+	expect(texts()).toEqual([]);
+});
+
 // 每一轮在不同的微任务时刻撤回：返回 removed 时模型一定没收到，返回 taken 时一定收到了。
 test.each(Array.from({ length: 40 }, (_, i) => i))("撤回与读取同时发生，结果与模型收到的一致（%i）", async ticks => {
-	await steer("look", [SECRET]);
-	const id = orynGetSubagentQueue(registry, "Scout").steering[0]!.id;
+	const id = await steer("look", [SECRET]);
 	release();
 	for (let i = 0; i < ticks * 4; i++) await Promise.resolve();
-	const { status } = orynSubagentQueueRemove(registry, "Scout", id);
+	const { status } = await remove(id);
 	expect(["removed", "taken"]).toContain(status);
 	expect((await received()).includes(SECRET.data)).toBe(status === "taken");
 });
 
-test("子 agent 不在运行时报错，不当成空队列", async () => {
-	await steer("look", [SECRET]);
+// 队列里的 s1、s2 每个会话从头数：应答丢失后重试，不能删掉新会话里同号的那条。
+test("撤回的应答丢失后同名重建，重试仍说已撤回，新会话的消息不动", async () => {
+	const id = await steer("look", [SECRET]);
+	const removed = await remove(id);
+	expect(removed.status).toBe("removed");
+	const next = rebuild();
+	expect(await remove(id)).toEqual(removed);
+	expect(texts()).toEqual(["innocent"]);
+	await next.dispose();
+});
+
+test("撤回的请求没送到、子 agent 已经换了会话：找不到，新会话的消息不动", async () => {
+	const id = await steer("look", [SECRET]);
+	const next = rebuild();
+	expect(await remove(id)).toEqual({ status: "unknown" });
+	expect(texts()).toEqual(["innocent"]);
+	expect(steers.list(registry, "Scout").steering[0]?.orynMessageId).toBeUndefined();
+	await next.dispose();
+});
+
+test("没有排队、直接开了一轮的插话，换了会话之后也不算那个会话读到的", async () => {
+	const id = crypto.randomUUID();
+	// deliver 没有报告入队：它自己开了一轮
+	expect(await steers.send(id, "Scout", async onStarted => onStarted(session, []) as undefined)).toBeUndefined();
+	expect(await remove(id)).toEqual({ status: "taken" });
+	const next = rebuild();
+	expect(await remove(id)).toEqual({ status: "unknown" });
+	await next.dispose();
+});
+
+test("子 agent 结束、主会话换了会话：查询报错，撤回说找不到", async () => {
+	const id = await steer("look", [SECRET]);
 	AgentRegistry.global().setStatus("Scout", "idle");
-	expect(() => orynGetSubagentQueue(registry, "Scout")).toThrow("Subagent not running");
-	expect(() => orynSubagentQueueRemove(registry, "Scout", "s0")).toThrow("Subagent not running");
-	expect(() => orynGetSubagentQueue(registry, "Other")).toThrow("Subagent not running");
+	expect(() => steers.list(registry, "Scout")).toThrow("Subagent not running");
+	expect(await remove(id)).toEqual({ status: "unknown" });
+	AgentRegistry.global().setStatus("Scout", "running");
+	registry.clear(); // new_session、switch_session、fork 之后
+	expect(() => steers.list(registry, "Scout")).toThrow("Subagent not running");
+	expect(await remove(id)).toEqual({ status: "unknown" });
+});
+
+test("没被受理的插话可以用同一个标识重发", async () => {
+	const id = crypto.randomUUID();
+	AgentRegistry.global().setStatus("Scout", "idle");
+	expect(
+		await steers.send(id, "Scout", onQueued =>
+			handleRpcSteerSubagent(registry, "Scout", "look", undefined, onQueued),
+		),
+	).toContain("Subagent not running");
+	AgentRegistry.global().setStatus("Scout", "running");
+	await steer("look", undefined, id);
+	expect(texts()).toEqual(["look"]);
 });

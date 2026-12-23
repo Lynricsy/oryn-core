@@ -321,7 +321,7 @@ import { OrynPlanModelController } from "./oryn-plan-model";
 import { createOrynPlanExecutionTiers } from "./oryn-plan-tiers";
 import { findRpcResumeFile, OrynPreciseModeController } from "./oryn-precise";
 import { handleOrynRegisterSecret, handleOrynUnregisterSecret } from "./oryn-secrets";
-import { orynGetSubagentQueue, orynNameQueued, orynSubagentQueueRemove } from "./oryn-subagent-queue";
+import { OrynSubagentSteers } from "./oryn-subagent-queue";
 import { OrynShellPseudoProjector } from "./oryn-shell-pseudo";
 import { OrynToolExecutor } from "./oryn-tool-exec";
 import {
@@ -1369,7 +1369,7 @@ export async function handleRpcSteerSubagent(
 	subagentId: string,
 	message: string,
 	images?: ImageContent[],
-	orynKey?: string,
+	onAccepted?: (session: AgentSessionHandle, queued: readonly AgentMessage[]) => void,
 ): Promise<string | undefined> {
 	const notRunning = `Subagent not running: ${subagentId}`;
 	// An agent an extension runs elsewhere takes the message through its bus receiver, as Agent Hub chat does.
@@ -1400,12 +1400,13 @@ export async function handleRpcSteerSubagent(
 	const unsubscribe = session.subscribe(event => {
 		if (event.type === "agent_start") accepted.resolve();
 	});
+	onAccepted?.(session, []);
 	session
 		.prompt(message, {
 			streamingBehavior: "steer",
 			throwOnDrop: true,
 			images,
-			...(orynKey && { onPromptQueued: queued => orynNameQueued(orynKey, queued) }),
+			...(onAccepted && { onPromptQueued: queued => onAccepted(session, queued) }),
 		})
 		.then(
 			() => accepted.resolve(),
@@ -2524,6 +2525,7 @@ export async function runRpcMode(session: AgentSession, options: RpcModeOptions 
 	const composerPredictor = new OrynComposerPredictor(session, output);
 	const orynToolExec = new OrynToolExecutor(session, output);
 	const orynCommandDedupe = new OrynCommandDedupe();
+	const orynSubagentSteers = new OrynSubagentSteers();
 	const composerPrediction = new RpcComposerPrediction(session, output);
 	// Loop mode re-sends its prompt after each yield; an iteration abandoned while waiting re-checks settlement.
 	const loopController = new RpcLoopController(session, {
@@ -4956,12 +4958,9 @@ export async function runRpcMode(session: AgentSession, options: RpcModeOptions 
 				if (typeof command.message !== "string" || (!command.message.trim() && !command.images?.length)) {
 					return error(id, "steer_subagent", "`message` is required for steer_subagent.");
 				}
-				const failure = await handleRpcSteerSubagent(
-					subagentRegistry,
-					command.subagentId,
-					command.message,
-					command.images,
-					command.orynKey,
+				const { subagentId, message, images } = command;
+				const failure = await orynSubagentSteers.send(command.orynMessageId, subagentId, onAccepted =>
+					handleRpcSteerSubagent(subagentRegistry, subagentId, message, images, onAccepted),
 				);
 				return failure ? error(id, "steer_subagent", failure) : success(id, "steer_subagent");
 			}
@@ -5310,11 +5309,11 @@ export async function runRpcMode(session: AgentSession, options: RpcModeOptions 
 				if (!subagentRegistry) return error(id, command.type, "Subagent event bus is unavailable");
 				try {
 					return command.type === "get_subagent_queue"
-						? success(id, command.type, orynGetSubagentQueue(subagentRegistry, command.subagentId))
+						? success(id, command.type, orynSubagentSteers.list(subagentRegistry, command.subagentId))
 						: success(
 								id,
 								command.type,
-								orynSubagentQueueRemove(subagentRegistry, command.subagentId, command.queueId),
+								await orynSubagentSteers.remove(subagentRegistry, command.subagentId, command.messageId),
 							);
 				} catch (err) {
 					return error(id, command.type, err instanceof Error ? err.message : String(err));

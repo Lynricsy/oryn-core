@@ -358,9 +358,9 @@ export const rpcCommands: readonly RpcCommandSpec[] = [
 			subagentId: "string",
 			message: "string",
 			"images?": IMAGES,
-			"orynKey?": doc(
+			"orynMessageId?": doc(
 				"string",
-				"Oryn: the host's own name for this message; `get_subagent_queue` lists it until the subagent reads it.",
+				"Oryn: the host's unique id for this message; `subagent_queue_remove` withdraws it by this id, and sending the same id again delivers nothing.",
 			),
 		},
 	},
