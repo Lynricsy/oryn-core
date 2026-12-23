@@ -40,7 +40,7 @@ import type { ModelKind } from "@oh-my-pi/pi-catalog/types";
 import type { GoalStatus } from "../../tools/details/goal";
 import type { FormBlock, FormSpan } from "../../tools/html-form/parse";
 import type { CopyTarget } from "../view-model/overlays/copy-targets";
-import type { LoopLimitRuntime } from "../view-model/status-line/loop";
+import type { LoopConditionConfig, LoopLimitRuntime } from "../view-model/status-line/loop";
 import type { ManagedSkillProvenance } from "../../autolearn/managed-skills";
 import type { ProviderDiscoveryState } from "../../config/model-provider-discovery";
 import type { BashResult } from "../../exec/bash-executor";
@@ -1145,6 +1145,10 @@ export interface RpcResetCreditAccount {
 	error?: string;
 	unavailableReason?: string;
 	expiresAt?: string;
+	/** Human-readable detail line for a single-credit selector row (multi-grant accounts). */
+	creditLine?: string;
+	/** Per-credit detail lines for a single-row account. */
+	creditLines?: string[];
 }
 
 /** `redeem_reset_credit`: whether a reset was applied, plus the TUI's human-facing summary. */
@@ -1431,6 +1435,8 @@ export interface RpcUsageLimit {
 	usedFraction?: number;
 	used?: number;
 	limit?: number;
+	/** Remaining balance in `unit`; negative values represent overdrawn debt (e.g. USD debt). */
+	remaining?: number;
 	unit?: string;
 	remainingFraction?: number;
 	windowLabel?: string;
@@ -1657,6 +1663,7 @@ export interface RpcLoopModeState {
 	state: RpcLoopModeRunState;
 	prompt?: string;
 	limit?: LoopLimitRuntime;
+	condition?: LoopConditionConfig;
 }
 
 /** Emitted on every loop-mode transition, including auto-disable on limit exhaustion. */
@@ -1717,6 +1724,8 @@ export interface RpcModelRolesResult {
 	roles: RpcModelRoleEntry[];
 	activeModelPreset?: RpcActiveModelPreset | null;
 	defaultModelPreset?: string | null;
+	modelRoleStorage?: "global" | "project" | "session";
+	hasSessionRoleEdits?: boolean;
 }
 
 export interface RpcSearchSelectItem {
@@ -3539,7 +3548,7 @@ export type RpcResponse =
 			command: "set_model_role";
 			success: true;
 			/** `modelId` is the stored role value, `:level` suffix included. */
-			data: { role: string; modelId: string | null; savedToPreset?: string };
+			data: { role: string; modelId: string | null; savedToPreset?: string; savedToSession?: boolean };
 	  }
 	| {
 			id?: string;

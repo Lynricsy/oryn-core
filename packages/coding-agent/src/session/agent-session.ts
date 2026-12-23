@@ -330,7 +330,6 @@ import {
 	newSessionThinkingLevel,
 	parseConfiguredThinkingLevel,
 	shouldDisableReasoning,
-	toReasoningEffort,
 } from "../thinking/levels";
 import { isAttachmentOnlyTitleInput, isLowSignalTitleInput } from "../tiny/text";
 import type { ImageAttachmentEntry, ToolSession } from "../tools";

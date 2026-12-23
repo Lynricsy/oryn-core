@@ -13,7 +13,13 @@
  */
 import * as fs from "node:fs";
 import * as path from "node:path";
-import { type AgentMessage, type AgentTool, agentPauseGate, ThinkingLevel } from "@oh-my-pi/pi-agent-core";
+import {
+	AgentBusyError,
+	type AgentMessage,
+	type AgentTool,
+	agentPauseGate,
+	ThinkingLevel,
+} from "@oh-my-pi/pi-agent-core";
 import {
 	type Api,
 	type AudioContent,
@@ -90,7 +96,12 @@ import {
 } from "../view-model/prompt/word-completion";
 import { requestTextPrediction, textPredictionBackend } from "../../predict/client";
 import { AgentLifecycleManager } from "../../registry/agent-lifecycle";
-import { type AgentSession, type NavigateTreeResult, SessionBusyError } from "../../session/agent-session";
+import {
+	type AgentSession,
+	type NavigateTreeResult,
+	PromptDroppedError,
+	SessionBusyError,
+} from "../../session/agent-session";
 import type { AgentSessionHandle } from "../../session/agent-session-handle";
 import { agentMesh } from "../../irc/mesh";
 import { disposeLocalMcpHost } from "../../mcp/host/local";
@@ -118,7 +129,7 @@ import { executeAcpBuiltinSlashCommand } from "../../slash-commands/acp-builtins
 import { buildAvailableSlashCommands } from "../../slash-commands/available-commands";
 import type { SlashCommandHostFeature } from "../../slash-commands/types";
 import { listLogoutAccounts, logoutCredential } from "../../slash-commands/helpers/logout";
-import { describeRedeemOutcome, toResetUsageAccounts } from "../../slash-commands/helpers/reset-usage";
+import { describeRedeemOutcome, toResetSelectorAccounts } from "../../slash-commands/helpers/reset-usage";
 import { sttClient } from "../../stt/asr-client";
 import { resolveSttModelSpec } from "../../stt/models";
 import type { ToolSession } from "../../tools";
@@ -167,7 +178,7 @@ import {
 	saveSessionModelPreset,
 	sessionModelPresetInEffect,
 } from "../../config/model-presets";
-import { cfgModelPreset } from "../../config/model-settings";
+import { cfgModelPreset, cfgModelRoleStorage } from "../../config/model-settings";
 import type { ExtensionUISearchSource } from "../../extensibility/extensions/search-select";
 import { createModelBrowserSource } from "../model-browser-source";
 import { reviewForeignConfig } from "../foreign-config-migration";
@@ -228,7 +239,7 @@ import {
 	buildRpcModelRoles,
 	rpcModelRoleValue,
 } from "./rpc-model-roles";
-import { RpcGoalModeController, RpcLoopModeController, RpcVibeModeController } from "./rpc-modes";
+import { projectRpcGoalState, RpcVibeModeController } from "./rpc-modes";
 import { runRpcOmfg } from "./rpc-omfg";
 import {
 	buildRpcOmpUpdate,
@@ -322,6 +333,7 @@ import type {
 	RpcHostUriCancelRequest,
 	RpcHostUriRequest,
 	RpcHostUriResult,
+	RpcLoopModeState,
 	RpcModelCatalogUpdateFrame,
 	RpcOpenSessionResult,
 	RpcReloadPluginsResult,
@@ -990,6 +1002,7 @@ const SESSION_CHANGE_TYPES: Record<string, true> = {
 	new_session: true,
 	switch_session: true,
 	branch: true,
+	btw_branch: true,
 	fork: true,
 	open_session: true,
 };
@@ -2668,6 +2681,21 @@ export async function runRpcMode(session: AgentSession, options: RpcModeOptions 
 		loopController.checkSession();
 		await planApprovalController.resetForSessionSwitch();
 	});
+	const hasActiveOrPausedGoal = (): boolean => {
+		const state = session.getGoalModeState();
+		return state?.enabled === true || state?.goal.status === "paused";
+	};
+	const projectRpcLoopModeState = (): RpcLoopModeState => {
+		const state = loopController.state;
+		if (!state) return { enabled: false, state: "off" };
+		return {
+			enabled: true,
+			state: state.state,
+			...(loopController.prompt !== undefined ? { prompt: loopController.prompt } : {}),
+			...(state.limit ? { limit: state.limit } : {}),
+			...(state.condition ? { condition: state.condition } : {}),
+		};
+	};
 	const setPlanModeUnified = async (
 		enabled: boolean,
 	): Promise<{ ok: true; state: PlanModeState | undefined } | { ok: false; message: string; code?: string }> => {
@@ -2703,7 +2731,7 @@ export async function runRpcMode(session: AgentSession, options: RpcModeOptions 
 			if (vibeModeController.enabled) {
 				return { ok: false, message: "Exit vibe mode first." };
 			}
-			if (goalModeController.state.enabled || goalModeController.state.status === "paused") {
+			if (hasActiveOrPausedGoal()) {
 				return { ok: false, message: "Exit goal mode first." };
 			}
 			await planApprovalController.enter({ steerIfStreaming: true });
@@ -2713,15 +2741,6 @@ export async function runRpcMode(session: AgentSession, options: RpcModeOptions 
 		return { ok: true, state: session.getPlanModeState() };
 	};
 	const vibeModeController = new RpcVibeModeController(session);
-	const goalModeController = new RpcGoalModeController({
-		session,
-		onError: err => output(error(undefined, "goal", err.message)),
-	});
-	const loopModeController = new RpcLoopModeController({
-		session,
-		output,
-		onError: err => output(error(undefined, "loop", err.message)),
-	});
 
 	// Shutdown request flag (wrapped in object to allow mutation with const)
 	const shutdownState = { requested: false };
@@ -3164,8 +3183,14 @@ export async function runRpcMode(session: AgentSession, options: RpcModeOptions 
 	});
 	session.scheduledPrompts.start();
 
+	let watchedCatalogRefresh: Promise<void> | undefined;
+	let unsubscribeCatalogLanded: (() => void) | undefined;
+
 	const disposeAndExit = async (exitCode = 0): Promise<never> => {
 		try {
+			unsubscribeCatalogLanded?.();
+			unsubscribeCatalogLanded = undefined;
+			watchedCatalogRefresh = undefined;
 			unsubscribeScheduledPrompts();
 			session.scheduledPrompts.stop();
 			// The process ends regardless; report an unsaved side answer instead of skipping dispose.
@@ -3290,7 +3315,7 @@ export async function runRpcMode(session: AgentSession, options: RpcModeOptions 
 			settleWatcher.observe(event);
 		});
 
-		// Fork-specific event observers (plan/goal/loop/aside controllers).
+		// Fork-specific event observers (plan approval + aside tracking).
 		session.subscribeRunState(state => {
 			if (state === "running") btw.beginWorkingRun();
 		});
@@ -3298,17 +3323,9 @@ export async function runRpcMode(session: AgentSession, options: RpcModeOptions 
 			void planApprovalController.handleSessionEvent(event).catch(err => {
 				output(error(undefined, "plan_approval", err instanceof Error ? err.message : String(err)));
 			});
-			void goalModeController.handleSessionEvent(event).catch(err => {
-				output(error(undefined, "goal", err instanceof Error ? err.message : String(err)));
-			});
-			if (event.type === "agent_end") {
-				if (!session.isRunActive) {
-					const last = event.messages.findLast(message => message.role === "assistant");
-					btw.endWorkingSpan(
-						last?.stopReason === "aborted" || last?.stopReason === "error" ? "stopped" : "finished",
-					);
-				}
-				loopModeController.onAgentEnd();
+			if (event.type === "agent_end" && !session.isRunActive) {
+				const last = event.messages.findLast(message => message.role === "assistant");
+				btw.endWorkingSpan(last?.stopReason === "aborted" || last?.stopReason === "error" ? "stopped" : "finished");
 			}
 		});
 		// A desktop client keeps the session open between turns, so `compaction.idle*` applies as it does in the TUI.
@@ -3384,8 +3401,7 @@ export async function runRpcMode(session: AgentSession, options: RpcModeOptions 
 			!session.restrictToolNames &&
 			!session.getPlanModeState()?.enabled &&
 			!vibeModeController.enabled &&
-			!goalModeController.state.enabled &&
-			goalModeController.state.status !== "paused";
+			!hasActiveOrPausedGoal();
 		session.setPreciseModeState(canEnable ? { enabled: true } : undefined);
 	};
 
@@ -3432,26 +3448,39 @@ export async function runRpcMode(session: AgentSession, options: RpcModeOptions 
 		refreshPending,
 		generation: session.modelRegistry.getCatalogGeneration(),
 	});
-	const modelCatalogUpdateFrame = (): RpcModelCatalogUpdateFrame => ({
+	const modelCatalogUpdateFrame = (refreshPending = false): RpcModelCatalogUpdateFrame => ({
 		type: "model_catalog_update",
-		...modelCatalogSnapshot(false),
+		...modelCatalogSnapshot(refreshPending),
 		...buildRpcProvidersResult(session),
 	});
 	let lastCatalogEventGeneration = -1;
-	const emitModelCatalogUpdate = (): void => {
+	let lastCatalogRefreshPending = false;
+	const emitModelCatalogUpdate = (refreshPending = watchedCatalogRefresh !== undefined, force = false): void => {
 		if (collabController.isGuest) return;
-		const frame = modelCatalogUpdateFrame();
-		if (frame.generation <= lastCatalogEventGeneration) return;
-		lastCatalogEventGeneration = frame.generation;
+		const frame = modelCatalogUpdateFrame(refreshPending);
+		const settledTransition = lastCatalogRefreshPending && !refreshPending;
+		if (!force && !settledTransition && frame.generation <= lastCatalogEventGeneration) return;
+		lastCatalogEventGeneration = Math.max(lastCatalogEventGeneration, frame.generation);
+		lastCatalogRefreshPending = refreshPending;
 		output(frame);
 	};
-	let watchedCatalogRefresh: Promise<void> | undefined;
 	const watchCatalogRefresh = (refresh: Promise<void>): void => {
 		if (watchedCatalogRefresh === refresh) return;
+		unsubscribeCatalogLanded?.();
+		unsubscribeCatalogLanded = undefined;
 		watchedCatalogRefresh = refresh;
+		lastCatalogRefreshPending = true;
+		lastCatalogEventGeneration = Math.max(lastCatalogEventGeneration, session.modelRegistry.getCatalogGeneration());
+		const unsubscribe = session.modelRegistry.onCatalogLanded(() => {
+			if (watchedCatalogRefresh === refresh) emitModelCatalogUpdate(true, true);
+		});
+		unsubscribeCatalogLanded = unsubscribe;
 		void refresh.finally(() => {
-			if (watchedCatalogRefresh === refresh) watchedCatalogRefresh = undefined;
-			emitModelCatalogUpdate();
+			if (watchedCatalogRefresh !== refresh) return;
+			unsubscribeCatalogLanded?.();
+			unsubscribeCatalogLanded = undefined;
+			watchedCatalogRefresh = undefined;
+			emitModelCatalogUpdate(false);
 		});
 	};
 	const refreshModelCatalog = async (forceRefresh: boolean): Promise<RpcAvailableModelsResult> => {
@@ -3803,7 +3832,6 @@ export async function runRpcMode(session: AgentSession, options: RpcModeOptions 
 
 			case "abort": {
 				// TUI Esc pauses the loop before aborting the current iteration.
-				loopModeController.pause();
 				goalController.stopForHostAbort();
 				loopController.stopForHostAbort();
 				abortBuiltinCommands("RPC command aborted by host");
@@ -3875,7 +3903,6 @@ export async function runRpcMode(session: AgentSession, options: RpcModeOptions 
 						"Audio attachments are not supported in collaboration guest sessions",
 					);
 				}
-				loopModeController.pause();
 				if (collabController.sendAbort()) {
 					collabController.sendPrompt(command.message, command.images);
 					return success(id, "abort_and_prompt");
@@ -3885,7 +3912,6 @@ export async function runRpcMode(session: AgentSession, options: RpcModeOptions 
 				abortBuiltinCommands("RPC command aborted by host");
 				await session.abort({ reason: USER_INTERRUPT_LABEL });
 				// After the abort so the aborted run's terminal agent_end cannot settle this prompt.
-				loopModeController.onHostPrompt(command.message);
 				const ticket = promptResults.begin(id);
 				void dispatchOrderedUserInput(command, ticket, audios).then(
 					outcome => {
@@ -3967,7 +3993,7 @@ export async function runRpcMode(session: AgentSession, options: RpcModeOptions 
 				await stopDictationForSessionChange();
 				await btw.close();
 				await goalController.beginSessionChange();
-				if (command.type === "branch" && command.interrupt) loopModeController.pause();
+				if (command.type === "branch" && command.interrupt) loopController.stopForHostAbort();
 				using runEnd = watchRunEnd(session);
 				let result: RpcSessionChangeResult | undefined;
 				try {
@@ -4995,7 +5021,9 @@ export async function runRpcMode(session: AgentSession, options: RpcModeOptions 
 					const hostModel = collabController.guestState?.model ?? session.model;
 					const efforts = hostModel ? getSupportedEfforts(hostModel) : [];
 					if (efforts.length === 0) return success(id, "cycle_thinking_level", null);
-					const levels: Array<ThinkingLevel | "auto"> = [ThinkingLevel.Off, "auto", ...efforts];
+					const levels: Array<ThinkingLevel | "auto"> = canTurnThinkingOff(hostModel)
+						? [ThinkingLevel.Off, "auto", ...efforts]
+						: ["auto", ...efforts];
 					const rawCurrent = collabController.guestState
 						? (collabController.guestState.thinkingConfigured ??
 							collabController.guestState.thinkingLevel ??
@@ -5023,9 +5051,13 @@ export async function runRpcMode(session: AgentSession, options: RpcModeOptions 
 				if (collabController.isGuest) {
 					const hostModel = collabController.guestState?.model ?? session.model;
 					const efforts = hostModel ? getSupportedEfforts(hostModel) : [];
-					return success(id, "get_available_thinking_levels", {
-						levels: efforts.length > 0 ? [ThinkingLevel.Off, ...efforts] : [ThinkingLevel.Off],
-					});
+					const levels =
+						efforts.length > 0
+							? canTurnThinkingOff(hostModel)
+								? [ThinkingLevel.Off, ...efforts]
+								: [...efforts]
+							: [ThinkingLevel.Off];
+					return success(id, "get_available_thinking_levels", { levels });
 				}
 				// Pi-compatible discovery: the selectable levels for the live model,
 				// including `off` where the model can stop thinking (the
@@ -5061,7 +5093,7 @@ export async function runRpcMode(session: AgentSession, options: RpcModeOptions 
 				// Preserve delivery lanes and cross-lane enqueue order so a remote
 				// editor can pull back the newest message and re-queue the rest
 				// without demoting steers to follow-ups.
-				const messages = session.clearQueueWithDelivery();
+				const messages = promptResults.withdraw(() => session.clearQueueWithDelivery());
 				return success(id, "dequeue", { messages });
 			}
 
@@ -5079,7 +5111,11 @@ export async function runRpcMode(session: AgentSession, options: RpcModeOptions 
 
 			case "queue_remove": {
 				try {
-					return success(id, "queue_remove", applyRpcQueueRemove(session, command.queueId));
+					return success(
+						id,
+						"queue_remove",
+						promptResults.withdraw(() => applyRpcQueueRemove(session, command.queueId)),
+					);
 				} catch (err) {
 					return error(id, "queue_remove", err instanceof Error ? err.message : String(err));
 				}
@@ -5098,7 +5134,11 @@ export async function runRpcMode(session: AgentSession, options: RpcModeOptions 
 			}
 
 			case "queue_clear": {
-				return success(id, "queue_clear", applyRpcQueueClear(session, command.lane));
+				return success(
+					id,
+					"queue_clear",
+					promptResults.withdraw(() => applyRpcQueueClear(session, command.lane)),
+				);
 			}
 
 			// =================================================================
@@ -5369,7 +5409,7 @@ export async function runRpcMode(session: AgentSession, options: RpcModeOptions 
 			}
 
 			case "list_reset_credits": {
-				const accounts = toResetUsageAccounts(await session.listResetCredits()).map(account => ({
+				const accounts = toResetSelectorAccounts(await session.listResetCredits()).map(account => ({
 					label: account.label,
 					provider: account.provider,
 					providerLabel: account.providerLabel,
@@ -5380,6 +5420,8 @@ export async function runRpcMode(session: AgentSession, options: RpcModeOptions 
 					error: account.error,
 					unavailableReason: account.unavailableReason,
 					expiresAt: account.expiresAt,
+					...(account.creditLine ? { creditLine: account.creditLine } : {}),
+					...(account.creditLines?.length ? { creditLines: account.creditLines } : {}),
 				}));
 				return success(id, "list_reset_credits", { accounts });
 			}
@@ -6048,7 +6090,7 @@ export async function runRpcMode(session: AgentSession, options: RpcModeOptions 
 						},
 					});
 					await session.refreshAfterLogin(command.providerId);
-					emitModelCatalogUpdate();
+					emitModelCatalogUpdate(undefined, true);
 					return success(id, "login", { providerId: command.providerId });
 				} catch (err: unknown) {
 					// After a host cancel, whichever rejection reaches here first is the cancel.
@@ -6091,7 +6133,7 @@ export async function runRpcMode(session: AgentSession, options: RpcModeOptions 
 						error: toError(err).message,
 					});
 				}
-				emitModelCatalogUpdate();
+				emitModelCatalogUpdate(undefined, true);
 				return success(id, "set_api_key", { providerId: command.providerId });
 			}
 
@@ -6128,7 +6170,7 @@ export async function runRpcMode(session: AgentSession, options: RpcModeOptions 
 				if (!removed) {
 					return error(id, "logout", `Credential ${command.credentialId} is not stored for ${command.providerId}`);
 				}
-				emitModelCatalogUpdate();
+				emitModelCatalogUpdate(undefined, true);
 				return success(id, "logout", { remainingSource, ...(signOutError === undefined ? {} : { signOutError }) });
 			}
 
@@ -6578,7 +6620,8 @@ export async function runRpcMode(session: AgentSession, options: RpcModeOptions 
 			}
 
 			case "get_goal": {
-				return success(id, "get_goal", goalModeController.state);
+				await goalController.settled();
+				return success(id, "get_goal", projectRpcGoalState(session.getGoalModeState()));
 			}
 
 			case "guided_goal": {
@@ -6594,7 +6637,47 @@ export async function runRpcMode(session: AgentSession, options: RpcModeOptions 
 					return error(id, "guided_goal", "Exit precise mode first.");
 				}
 				try {
-					return success(id, "guided_goal", await goalModeController.startGuidedInterview(command.initial));
+					const kickoff = await goalController.startGuided(command.initial ?? "", { queued: true });
+					const guidedToken = goalController.captureGuidedStartToken();
+					try {
+						if (session.isStreaming) {
+							await session.followUp(kickoff, undefined, { synthetic: true });
+						} else {
+							let wasAdmitted = false;
+							const admitted = Promise.withResolvers<void>();
+							const run = session.prompt(kickoff, {
+								synthetic: true,
+								throwOnDrop: true,
+								onPromptAdmitted: () => {
+									wasAdmitted = true;
+									admitted.resolve();
+								},
+							});
+							try {
+								await Promise.race([admitted.promise, run]);
+							} catch (dispatchError) {
+								if (!(dispatchError instanceof AgentBusyError)) throw dispatchError;
+								await session.followUp(kickoff, undefined, { synthetic: true });
+								wasAdmitted = true;
+							}
+							if (!wasAdmitted) {
+								throw new Error("Guided goal interview prompt was not admitted.");
+							}
+							void run.catch(dispatchError => {
+								if (dispatchError instanceof AgentBusyError) return;
+								logger.warn("Guided goal interview turn failed", { error: String(dispatchError) });
+								void goalController.cancelGuidedStart(guidedToken).catch(cleanupError => {
+									logger.warn("Failed to restore tools after guided goal kickoff failure", {
+										error: String(cleanupError),
+									});
+								});
+							});
+						}
+					} catch (dispatchError) {
+						await goalController.cancelGuidedStart(guidedToken);
+						throw dispatchError;
+					}
+					return success(id, "guided_goal", { started: true });
 				} catch (err: unknown) {
 					return error(id, "guided_goal", err instanceof Error ? err.message : String(err));
 				}
@@ -6613,18 +6696,35 @@ export async function runRpcMode(session: AgentSession, options: RpcModeOptions 
 			}
 
 			case "btw_branch": {
-				try {
-					const result = await btw.branch();
-					if (!result.cancelled) {
-						subagentRegistry?.clear();
-						await emitAvailableCommandsUpdate();
-						planApprovalController.syncArmed();
-						syncPreciseModeFromSession();
-					}
-					return success(id, "btw_branch", result);
-				} catch (err: unknown) {
-					return error(id, "btw_branch", err instanceof Error ? err.message : String(err));
+				if (!btw.hasCompleted) {
+					return error(id, "btw_branch", "No completed /btw answer is available to branch.");
 				}
+				if (session.isBusyForSnapshot) {
+					return error(id, "btw_branch", new SessionBusyError("branch /btw").message, "session_busy");
+				}
+				await stopDictationForSessionChange();
+				await goalController.beginSessionChange();
+				let result: { cancelled: boolean; sessionFile: string | undefined } | undefined;
+				try {
+					result = await btw.branch();
+				} catch (err: unknown) {
+					if (err instanceof SessionBusyError) return error(id, "btw_branch", err.message, "session_busy");
+					return error(id, "btw_branch", err instanceof Error ? err.message : String(err));
+				} finally {
+					await goalController.endSessionChange({ detachedRun: false });
+					await goalController.settled();
+				}
+				if (!result.cancelled) {
+					inputGate.commitSessionChange(command);
+					promptResults.abortOpen();
+					subagentRegistry?.clear();
+					void settleWatcher.check();
+					await emitAvailableCommandsUpdate();
+					emitSessionInfoUpdate();
+					planApprovalController.syncArmed();
+					syncPreciseModeFromSession();
+				}
+				return success(id, "btw_branch", result);
 			}
 
 			case "tan": {
@@ -6651,15 +6751,58 @@ export async function runRpcMode(session: AgentSession, options: RpcModeOptions 
 						"mode_unavailable_in_chat",
 					);
 				}
+				let releaseFirstTurn: (() => void) | undefined;
+				let dispatchedFirstTurn = false;
 				try {
-					return success(id, "set_goal", await goalModeController.setGoal(command));
+					const result = await goalController.setGoalFromHost(command, {
+						queued: true,
+						onFirstTurnReserved: release => {
+							releaseFirstTurn = release;
+						},
+					});
+					if (result.prompt) {
+						const release = releaseFirstTurn;
+						dispatchedFirstTurn = true;
+						let wasAdmitted = false;
+						const admitted = Promise.withResolvers<void>();
+						const run = session.prompt(result.prompt, {
+							streamingBehavior: "followUp",
+							runCommands: false,
+							expandPromptTemplates: false,
+							throwOnDrop: true,
+							onPromptAdmitted: () => {
+								wasAdmitted = true;
+								release?.();
+								admitted.resolve();
+							},
+						});
+						try {
+							await Promise.race([admitted.promise, run]);
+						} catch (dispatchError) {
+							release?.();
+							if (!(dispatchError instanceof PromptDroppedError)) throw dispatchError;
+						}
+						if (wasAdmitted) {
+							void run
+								.catch(dispatchError => {
+									if (dispatchError instanceof PromptDroppedError) return;
+									logger.warn("Goal first turn failed", { error: String(dispatchError) });
+								})
+								.finally(() => release?.());
+						} else {
+							release?.();
+						}
+					}
+					return success(id, "set_goal", projectRpcGoalState(result.state));
 				} catch (err: unknown) {
 					return error(id, "set_goal", err instanceof Error ? err.message : String(err));
+				} finally {
+					if (!dispatchedFirstTurn) releaseFirstTurn?.();
 				}
 			}
 
 			case "get_loop_mode": {
-				return success(id, "get_loop_mode", loopModeController.state);
+				return success(id, "get_loop_mode", projectRpcLoopModeState());
 			}
 
 			case "set_loop_mode": {
@@ -6672,7 +6815,96 @@ export async function runRpcMode(session: AgentSession, options: RpcModeOptions 
 					);
 				}
 				try {
-					return success(id, "set_loop_mode", loopModeController.setEnabled(command.enabled, command.args));
+					if (!command.enabled) {
+						loopController.command("off");
+						return success(id, "set_loop_mode", projectRpcLoopModeState());
+					}
+					const rawArgs = command.args?.trim() ?? "";
+					const wasEnabled = loopController.enabled;
+					let configuredGen: number | undefined;
+					const releaseSettle = settleWatcher.hold();
+					try {
+						const result = loopController.configure(rawArgs, { queued: true });
+						if ("error" in result) throw new Error(result.error);
+						configuredGen = loopController.generation;
+						if (result.prompt) {
+							const promptText = result.prompt;
+							const transcriptId = session.sessionManager.getSessionId();
+							const loopGen = configuredGen;
+							const isLoopStillCurrent = (): boolean =>
+								loopController.enabled &&
+								loopController.generation === loopGen &&
+								session.sessionManager.getSessionId() === transcriptId;
+							const invocation = resolveRpcSkillInvocation(session, promptText);
+							if (invocation) {
+								const built = await buildRpcSkillPrompt(session, invocation, isLoopStillCurrent);
+								if (built !== "cancelled" && isLoopStillCurrent()) {
+									let wasAdmitted = false;
+									const admitted = Promise.withResolvers<void>();
+									const run = loopController.capture(promptText, (onPromptReachedAgent, giveBack) =>
+										runRpcSkillCommand(
+											session,
+											invocation,
+											"followUp",
+											built,
+											() => {
+												wasAdmitted = true;
+												onPromptReachedAgent();
+												admitted.resolve();
+											},
+											undefined,
+											queued => promptResults.watchQueued(queued, giveBack),
+										),
+									);
+									try {
+										await Promise.race([admitted.promise, run]);
+									} catch (dispatchError) {
+										if (!(dispatchError instanceof PromptDroppedError)) throw dispatchError;
+									}
+									if (wasAdmitted) {
+										void run.catch(dispatchError => {
+											if (dispatchError instanceof PromptDroppedError) return;
+											logger.warn("Loop skill prompt failed", { error: String(dispatchError) });
+										});
+									}
+								}
+							} else {
+								let wasAdmitted = false;
+								const admitted = Promise.withResolvers<void>();
+								const run = loopController.capture(promptText, (onPromptReachedAgent, giveBack) =>
+									session.prompt(promptText, {
+										streamingBehavior: "followUp",
+										onPromptAdmitted: () => {
+											wasAdmitted = true;
+											admitted.resolve();
+										},
+										onPromptReachedAgent,
+										onPromptQueued: queued => promptResults.watchQueued(queued, giveBack),
+										throwOnDrop: true,
+									}),
+								);
+								try {
+									await Promise.race([admitted.promise, run]);
+								} catch (dispatchError) {
+									if (!(dispatchError instanceof PromptDroppedError)) throw dispatchError;
+								}
+								if (wasAdmitted) {
+									void run.catch(dispatchError => {
+										if (dispatchError instanceof PromptDroppedError) return;
+										logger.warn("Loop prompt failed", { error: String(dispatchError) });
+									});
+								}
+							}
+						}
+					} catch (setupError) {
+						if (!wasEnabled && loopController.enabled && loopController.generation === configuredGen) {
+							loopController.command("off");
+						}
+						throw setupError;
+					} finally {
+						releaseSettle();
+					}
+					return success(id, "set_loop_mode", projectRpcLoopModeState());
 				} catch (err: unknown) {
 					return error(id, "set_loop_mode", err instanceof Error ? err.message : String(err));
 				}
@@ -6704,7 +6936,7 @@ export async function runRpcMode(session: AgentSession, options: RpcModeOptions 
 				if (command.enabled) {
 					if (session.getPlanModeState()?.enabled) return error(id, "set_precise_mode", "Exit plan mode first.");
 					if (vibeModeController.enabled) return error(id, "set_precise_mode", "Exit vibe mode first.");
-					if (goalModeController.state.enabled || goalModeController.state.status === "paused") {
+					if (hasActiveOrPausedGoal()) {
 						return error(id, "set_precise_mode", "Exit goal mode first.");
 					}
 					if (!session.getPreciseModeState()?.enabled) {
@@ -6758,9 +6990,16 @@ export async function runRpcMode(session: AgentSession, options: RpcModeOptions 
 						session.modelRegistry,
 					);
 					const activePreset = sessionModelPresetInEffect(session.settings);
+					const storage = cfgModelRoleStorage.get(session.settings);
 					let savedToPreset: string | undefined;
-					if (activePreset && editSessionModelRole(session.settings, session, command.role, roleValue)) {
-						savedToPreset = activePreset.preset;
+					let savedToSession = false;
+					if (activePreset || storage === "session") {
+						editSessionModelRole(session.settings, session, command.role, roleValue);
+						savedToPreset = activePreset?.preset;
+						savedToSession = savedToPreset === undefined;
+					} else if (storage === "project") {
+						if (roleValue === undefined) session.settings.clearProjectModelRole(command.role);
+						else session.settings.setProjectModelRole(command.role, roleValue);
 					} else {
 						session.settings.setModelRole(command.role, roleValue);
 					}
@@ -6774,6 +7013,7 @@ export async function runRpcMode(session: AgentSession, options: RpcModeOptions 
 						role: command.role,
 						modelId: roleValue ?? null,
 						...(savedToPreset ? { savedToPreset } : {}),
+						...(savedToSession ? { savedToSession: true } : {}),
 					});
 				} catch (err: unknown) {
 					return error(id, "set_model_role", err instanceof Error ? err.message : String(err));

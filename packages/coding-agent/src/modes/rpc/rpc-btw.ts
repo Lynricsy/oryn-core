@@ -169,6 +169,11 @@ export class RpcBtwController {
 		this.#output = output;
 	}
 
+	/** Whether a completed /btw answer is currently available to promote via {@link branch}. */
+	get hasCompleted(): boolean {
+		return this.#completed !== undefined;
+	}
+
 	/**
 	 * Promote the last completed answer into a session branch (fork-only
 	 * `btw_branch` command; the TUI branches from its own controller).
@@ -471,7 +476,10 @@ export class RpcBtwController {
 			spanMessage.state = { ...spanMessage.state, recordId: record.id };
 			this.#emitAside(spanMessage);
 			this.#output({ type: "btw_record", record: toRpcRecord(record), branchable: false });
-			setTimeout(() => void this.#run(running, spanMessage.question, history, conversationKey, spanMessage.images), 0);
+			setTimeout(
+				() => void this.#run(running, spanMessage.question, history, conversationKey, spanMessage.images),
+				0,
+			);
 			return true;
 		} catch (error) {
 			logger.warn("Failed to start /btw aside turn", { error: toError(error).message });
@@ -968,7 +976,10 @@ export class RpcBtwController {
 			// Cancelled (or superseded) while the reply resolved: the turn is not
 			// complete, so it must not become branchable.
 			if (this.#running !== running) return;
-			replay?.push(btwPromptMessage(question, images, { inject: running.inject, working: true }, startedAt), ...messages);
+			replay?.push(
+				btwPromptMessage(question, images, { inject: running.inject, working: true }, startedAt),
+				...messages,
+			);
 			this.#finish(running, {
 				answer: replyText,
 				status: "complete",

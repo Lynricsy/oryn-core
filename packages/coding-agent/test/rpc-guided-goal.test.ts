@@ -1,63 +1,58 @@
 import { describe, expect, it, vi } from "bun:test";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
-import { RpcGoalModeController } from "@oh-my-pi/pi-coding-agent/modes/rpc/rpc-modes";
-import type { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
+import { RpcGoalController, type RpcGoalSession } from "@oh-my-pi/pi-coding-agent/modes/rpc/rpc-goal";
 
 function createSession(overrides: Record<string, unknown> = {}) {
-	const prompt = vi.fn(async (_message: string, _options?: { synthetic?: boolean }) => true);
-	const followUp = vi.fn(async (_message: string, _images?: unknown, _options?: { synthetic?: boolean }) => {});
-	const setActiveToolsByName = vi.fn(async () => {});
+	let enabledTools = ["read"];
+	const setActiveToolsByName = vi.fn(async (names: string[]) => {
+		enabledTools = [...names];
+	});
 	const session = {
 		settings: Settings.isolated({ "goal.enabled": true }),
+		sessionManager: { getSessionId: () => "session-1" },
+		goalRuntime: {},
 		getPlanModeState: vi.fn(() => undefined),
 		getVibeModeState: vi.fn(() => undefined),
+		getPreciseModeState: vi.fn(() => undefined),
 		getGoalModeState: vi.fn(() => undefined),
-		getEnabledToolNames: vi.fn(() => ["read"]),
+		setGoalModeState: vi.fn(),
+		restrictToolNames: false,
+		getEnabledToolNames: vi.fn(() => [...enabledTools]),
 		setActiveToolsByName,
+		sendGoalModeContext: vi.fn(async () => {}),
+		getTodoPhases: vi.fn(() => []),
+		promptCustomMessage: vi.fn(async () => {}),
+		waitForIdle: vi.fn(async () => {}),
 		isStreaming: false,
-		prompt,
-		followUp,
+		isRunActive: false,
+		isDisposed: false,
+		isSessionTransitioning: false,
+		hasAdmittedSubmission: false,
+		queuedMessageCount: 0,
 		...overrides,
-	} as unknown as AgentSession;
-	return { session, prompt, followUp, setActiveToolsByName };
+	} as unknown as RpcGoalSession;
+	return { session, setActiveToolsByName, getEnabledTools: () => enabledTools };
 }
 
-describe("RpcGoalModeController guided interview", () => {
-	it("exposes the goal tool and starts a synthetic interview with the rough objective", async () => {
+describe("RpcGoalController guided interview", () => {
+	it("exposes the goal tool with modeSwitch and renders the guided interview kickoff", async () => {
 		const fixture = createSession();
-		const controller = new RpcGoalModeController({ session: fixture.session, onError: vi.fn() });
+		const controller = new RpcGoalController(fixture.session);
 
-		expect(await controller.startGuidedInterview("ship reliable sync")).toEqual({ started: true });
-		expect(fixture.setActiveToolsByName).toHaveBeenCalledWith(["read", "goal"]);
-		expect(fixture.prompt).toHaveBeenCalledTimes(1);
-		const [kickoff, options] = fixture.prompt.mock.calls[0] ?? [];
+		const kickoff = await controller.startGuided("ship reliable sync", { queued: true });
 		expect(kickoff).toContain("ship reliable sync");
-		expect(options).toMatchObject({ synthetic: true });
-		expect(fixture.followUp).not.toHaveBeenCalled();
+		expect(fixture.setActiveToolsByName).toHaveBeenCalledWith(["read", "goal"], { modeSwitch: true });
 	});
 
-	it("answers once the interview turn is admitted, without waiting for the turn to end", async () => {
-		const turn = Promise.withResolvers<boolean>();
-		const prompt = vi.fn(async (_message: string, options?: { onPromptAdmitted?: () => void }) => {
-			options?.onPromptAdmitted?.();
-			return turn.promise;
-		});
-		const fixture = createSession({ prompt });
-		const controller = new RpcGoalModeController({ session: fixture.session, onError: vi.fn() });
+	it("restores the prior tool set when cancelGuidedStart runs after dispatch failure", async () => {
+		const fixture = createSession();
+		const controller = new RpcGoalController(fixture.session);
 
-		expect(await controller.startGuidedInterview("ship reliable sync")).toEqual({ started: true });
-		turn.resolve(true);
-	});
+		await controller.startGuided("ship reliable sync", { queued: true });
+		expect(fixture.getEnabledTools()).toEqual(["read", "goal"]);
 
-	it("restores the prior tool set when the interview cannot be dispatched", async () => {
-		const prompt = vi.fn(async () => {
-			throw new Error("dispatch failed");
-		});
-		const fixture = createSession({ prompt });
-		const controller = new RpcGoalModeController({ session: fixture.session, onError: vi.fn() });
-
-		await expect(controller.startGuidedInterview()).rejects.toThrow("dispatch failed");
-		expect(fixture.setActiveToolsByName).toHaveBeenNthCalledWith(1, ["read", "goal"]);
+		await controller.cancelGuidedStart();
 		expect(fixture.setActiveToolsByName).toHaveBeenNthCalledWith(2, ["read"]);
+		expect(fixture.getEnabledTools()).toEqual(["read"]);
 	});
 });

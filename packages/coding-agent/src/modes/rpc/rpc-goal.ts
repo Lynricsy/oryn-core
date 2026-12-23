@@ -76,6 +76,9 @@ export class RpcGoalController {
 	readonly #session: RpcGoalSession;
 	/** Whether goal mode added `goal` to the live roster; exit strips only that tool. */
 	#goalToolAddedByMode = false;
+	/** Monotonic token for each `startGuided()` so stale async failures never strip a newer interview's `goal` tool. */
+	#guidedStartGeneration = 0;
+	#guidedStartTranscriptId: string | undefined;
 	/** Continuation turns submitted whose run has not reached its `agent_end`. */
 	#pendingContinuationTurns = 0;
 	#previousContinuationActivity: string | undefined;
@@ -353,7 +356,99 @@ export class RpcGoalController {
 				this.#assertInScope(scope);
 			}
 		}
+		this.#guidedStartGeneration++;
+		this.#guidedStartTranscriptId = this.#session.sessionManager.getSessionId();
 		return renderGuidedGoalInterview(initial);
+	}
+
+	/** Token identifying the most recent {@link startGuided} invocation for scoped rollback. */
+	captureGuidedStartToken(): { generation: number; transcriptId: string } {
+		return {
+			generation: this.#guidedStartGeneration,
+			transcriptId: this.#guidedStartTranscriptId ?? this.#session.sessionManager.getSessionId(),
+		};
+	}
+
+	/** Undo tool activation from {@link startGuided} when dispatching the interview kickoff failed. */
+	async cancelGuidedStart(token?: { generation: number; transcriptId: string }): Promise<void> {
+		if (
+			token &&
+			(token.generation !== this.#guidedStartGeneration ||
+				this.#session.sessionManager.getSessionId() !== token.transcriptId)
+		) {
+			return;
+		}
+		await this.#takeBackGoalTool(this.#goalToolAddedByMode);
+	}
+
+	/**
+	 * Host-driven `set_goal` adapter over the single goal controller: handles pause, resume, drop,
+	 * objective create/replace (with optional token budget), and standalone budget updates.
+	 */
+	async setGoalFromHost(
+		command: { objective?: string; tokenBudget?: number | null; action?: "pause" | "resume" | "drop" },
+		options?: { queued?: boolean; onFirstTurnReserved?: (release: () => void) => void },
+	): Promise<{ prompt?: string; state: GoalModeState | undefined }> {
+		const scope = this.#openScope();
+		await this.settled();
+		this.#assertInScope(scope);
+
+		if (command.action === "pause") {
+			if (!this.#session.getGoalModeState()?.enabled) throw new Error("No active goal to pause.");
+			await this.#pause(scope);
+			return { state: this.#session.getGoalModeState() };
+		}
+		if (command.action === "resume") {
+			await this.#resume(scope);
+			return { state: this.#session.getGoalModeState() };
+		}
+		if (command.action === "drop") {
+			if (!this.#session.getGoalModeState()?.goal) throw new Error("No goal to drop.");
+			await this.#drop(scope);
+			return { state: this.#session.getGoalModeState() };
+		}
+
+		const objective = command.objective?.trim();
+		const tokenBudget = command.tokenBudget === null ? undefined : command.tokenBudget;
+		if (tokenBudget !== undefined && (!Number.isInteger(tokenBudget) || tokenBudget <= 0)) {
+			throw new Error("Goal budget must be a positive integer or null.");
+		}
+
+		if (objective) {
+			this.#assertCanEnter();
+			const current = this.#session.getGoalModeState();
+			const active = current?.enabled === true;
+			const paused = !active && current?.goal.status === "paused";
+			if (paused) throw new Error(GOAL_RESUME_FIRST);
+			this.#assertNotExiting(current);
+			this.#assertCanSubmit(options);
+			const result = await this.#withFirstTurnReserved(options, () =>
+				active
+					? this.#replace(objective, scope, tokenBudget)
+					: this.#startFromCommand(objective, scope, tokenBudget),
+			);
+			return { prompt: result.prompt, state: this.#session.getGoalModeState() };
+		}
+
+		if (command.tokenBudget !== undefined) {
+			const current = this.#session.getGoalModeState();
+			if (!current?.enabled) {
+				throw new Error(
+					current?.goal.status === "paused" ? "Resume the goal before adjusting the budget." : "No active goal.",
+				);
+			}
+			if (current.goal.status === "complete") throw new Error("Goal is already complete.");
+			await this.#session.goalRuntime.onBudgetMutated(tokenBudget, {
+				assertCurrent: () => this.#assertSameTranscript(scope),
+			});
+			if (!this.#transcriptChanged(scope) && !this.#aborted(scope)) {
+				this.#resetContinuation();
+				this.#scheduleContinuation();
+			}
+			return { state: this.#session.getGoalModeState() };
+		}
+
+		throw new Error("set_goal requires an objective, a tokenBudget, or an action.");
 	}
 
 	/**
@@ -453,8 +548,12 @@ export class RpcGoalController {
 	}
 
 	/** Create a goal whose first turn the host submits; no continuation is scheduled ahead of it. */
-	async #startFromCommand(objective: string, scope: GoalCommandScope): Promise<GoalCommandResult> {
-		await this.#enter(() => this.#session.goalRuntime.createGoal({ objective }), {
+	async #startFromCommand(
+		objective: string,
+		scope: GoalCommandScope,
+		tokenBudget?: number,
+	): Promise<GoalCommandResult> {
+		await this.#enter(() => this.#session.goalRuntime.createGoal({ objective, tokenBudget }), {
 			scope,
 			scheduleContinuation: false,
 		});
@@ -462,13 +561,14 @@ export class RpcGoalController {
 	}
 
 	/** Replace the active goal; a running turn learns the new objective by steer. */
-	async #replace(objective: string, scope: GoalCommandScope): Promise<GoalCommandResult> {
+	async #replace(objective: string, scope: GoalCommandScope, tokenBudget?: number): Promise<GoalCommandResult> {
 		// The new goal's first turn is the returned prompt: a continuation still waiting from the old goal's turn is void.
 		this.#continuationScheduled = false;
 		this.#continuationGeneration++;
 		// The runtime installs the new goal state itself.
 		await this.#session.goalRuntime.replaceGoal({
 			objective,
+			...(tokenBudget !== undefined ? { tokenBudget } : {}),
 			assertCurrent: () => this.#assertSameTranscript(scope),
 		});
 		// The objective belongs to the transcript it replaced the goal in.

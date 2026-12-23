@@ -198,10 +198,13 @@ interface Stage1CandidateParams {
  * Most recently updated thread rows, newest first: the candidates
  * {@link claimStage1Jobs} considers, which `runPhase1` re-stats first.
  */
-export function listRecentThreads(db: Database, limit: number): MemoryThread[] {
-	const rows = db
-		.prepare("SELECT id, updated_at, rollout_path, cwd, source_kind FROM threads ORDER BY updated_at DESC LIMIT ?")
-		.all(limit) as Array<{
+export function listRecentThreads(db: Database, limit: number, cwd?: string): MemoryThread[] {
+	const sql =
+		cwd === undefined
+			? "SELECT id, updated_at, rollout_path, cwd, source_kind FROM threads ORDER BY updated_at DESC LIMIT ?"
+			: "SELECT id, updated_at, rollout_path, cwd, source_kind FROM threads WHERE cwd = ? ORDER BY updated_at DESC LIMIT ?";
+	const args = cwd === undefined ? [limit] : [normalizeScopeCwd(cwd), limit];
+	const rows = db.prepare(sql).all(...args) as Array<{
 		id: string;
 		updated_at: number;
 		rollout_path: string;

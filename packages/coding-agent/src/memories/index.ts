@@ -629,7 +629,7 @@ async function runPhase1(options: MemoryStartupOptions, activity: MemoryActivity
 		);
 		if (!isMemoryStartupActive(options)) return;
 		upsertThreads(db, threads);
-		const restated = await restatThreads(listRecentThreads(db, config.threadScanLimit));
+		const restated = await restatThreads(listRecentThreads(db, config.threadScanLimit, scope?.cwd));
 		if (!isMemoryStartupActive(options)) return;
 		upsertThreads(db, restated);
 

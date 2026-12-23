@@ -84,4 +84,25 @@ describe("set_model_role", () => {
 			"other/missing is not a model the smol role accepts",
 		);
 	});
+
+	test("reports effective provenance and storage mode for session-only role edits and named presets", () => {
+		const settings = Settings.isolated({
+			modelRoleStorage: "session",
+			modelPresets: {
+				fast: { modelRoles: { default: "acme/thinker:low" } },
+			},
+		});
+		settings.setSessionModelPreset({ roles: { smol: "acme/thinker:low" } });
+
+		const sessionOnly = buildRpcModelRoles(settings, registry);
+		expect(sessionOnly.modelRoleStorage).toBe("session");
+		expect(sessionOnly.hasSessionRoleEdits).toBe(true);
+		expect(sessionOnly.activeModelPreset).toBeNull();
+		expect(sessionOnly.roles.find(entry => entry.id === "smol")?.source).toBe("runtime");
+
+		settings.setSessionModelPreset({ preset: "fast" });
+		const namedPreset = buildRpcModelRoles(settings, registry);
+		expect(namedPreset.activeModelPreset?.name).toBe("fast");
+		expect(namedPreset.roles.find(entry => entry.id === "default")?.source).toBe("runtime");
+	});
 });
