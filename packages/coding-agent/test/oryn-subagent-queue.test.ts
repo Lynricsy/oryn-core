@@ -97,8 +97,8 @@ afterEach(async () => {
 	tmp.removeSync();
 });
 
-async function steer(text: string, images?: ImageContent[]): Promise<void> {
-	expect(await handleRpcSteerSubagent(registry, "Scout", text, images)).toBeUndefined();
+async function steer(text: string, images?: ImageContent[], key?: string): Promise<void> {
+	expect(await handleRpcSteerSubagent(registry, "Scout", text, images, key)).toBeUndefined();
 }
 
 /** 模型在全部请求里收到过的内容。 */
@@ -130,6 +130,23 @@ test("撤回的插话不会到模型，其余的照常按顺序送到", async ()
 	expect(seen.indexOf("last")).toBeGreaterThan(seen.indexOf("first"));
 	// 模型读完之后再问，撤回过的仍然是撤回
 	expect(orynSubagentQueueRemove(registry, "Scout", id)).toEqual({ status: "removed" });
+});
+
+test("正文相同的几条按宿主起的名字分得清，只撤回点名的那条", async () => {
+	const image = (data: string): ImageContent => ({ type: "image", data, mimeType: "image/png" });
+	await steer("look", [image("b25l")], "k1");
+	await steer("look", [SECRET], "k2");
+	await steer("look", [image("dHdv")]);
+	const { steering } = orynGetSubagentQueue(registry, "Scout");
+	expect(steering.map(entry => entry.orynKey)).toEqual(["k1", "k2", undefined]);
+	const id = steering.find(entry => entry.orynKey === "k2")!.id;
+	expect(orynSubagentQueueRemove(registry, "Scout", id)).toEqual({ status: "removed" });
+	const seen = await received();
+	expect(seen).not.toContain(SECRET.data);
+	expect(seen).toContain("b25l");
+	expect(seen).toContain("dHdv");
+	// 宿主的名字不进模型上下文
+	expect(seen).not.toContain("k1");
 });
 
 test("已经被取走的如实说取走，没列出过的是找不到", async () => {
