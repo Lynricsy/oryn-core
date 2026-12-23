@@ -133,7 +133,7 @@
 			{
 				"name": "abort",
 				"doc": "Abort the current run.",
-				"params": null,
+				"params": "AbortParams",
 				"result": null,
 				"nullable": false,
 				"unwrap": null,
@@ -155,7 +155,7 @@
 			{
 				"name": "abort_and_restore_queue",
 				"doc": "Withdraw queued user input, then abort the current run; returns the withdrawn input.",
-				"params": null,
+				"params": "AbortAndRestoreQueueParams",
 				"result": "AbortAndRestoreQueueResult",
 				"nullable": false,
 				"unwrap": null,
@@ -166,7 +166,7 @@
 			{
 				"name": "abort_and_deliver_queue",
 				"doc": "Abort the current run and continue it with the queued user input (the TUI's empty Enter); `aborted` is false when no run was streaming with queued input.",
-				"params": null,
+				"params": "AbortAndDeliverQueueParams",
 				"result": "AbortAndDeliverQueueResult",
 				"nullable": false,
 				"unwrap": null,
@@ -1246,6 +1246,52 @@
 				"type",
 				"data"
 			],
+			"x-open": true
+		},
+		"OrynStopNotice": {
+			"type": "object",
+			"properties": {
+				"customType": {
+					"type": "string"
+				},
+				"content": {
+					"type": "string"
+				},
+				"details": {
+					"type": "object",
+					"properties": {},
+					"additionalProperties": {}
+				}
+			},
+			"required": [
+				"customType",
+				"content"
+			],
+			"description": "Oryn: transcript record left by whoever stopped a turn on the user's behalf.",
+			"x-open": true
+		},
+		"OrynNextTurn": {
+			"type": "object",
+			"properties": {
+				"id": {
+					"type": "string"
+				},
+				"kind": {
+					"enum": [
+						"goal",
+						"loop"
+					],
+					"type": "string"
+				},
+				"after": {
+					"type": "string"
+				}
+			},
+			"required": [
+				"id",
+				"kind"
+			],
+			"description": "Oryn: an automatic turn that is scheduled and has not started; `after` is the turn whose end scheduled it.",
 			"x-open": true
 		},
 		"ImageContent": {
@@ -3482,6 +3528,21 @@
 				"preciseModeEnabled": {
 					"type": "boolean",
 					"description": "Oryn: `/precise` is enabled. Absent on hosts without precise mode RPC."
+				},
+				"orynTurn": {
+					"anyOf": [
+						{
+							"type": "string"
+						},
+						{
+							"type": "null"
+						}
+					],
+					"description": "Oryn: id of the running turn; null when none. Absent on hosts whose abort commands do not check `orynTurn`."
+				},
+				"orynNext": {
+					"$ref": "#/$defs/OrynNextTurn",
+					"description": "Oryn: the scheduled automatic turn while no turn runs; an abort with its `id` cancels it."
 				},
 				"goal": {
 					"anyOf": [
@@ -8314,6 +8375,19 @@
 				"message"
 			]
 		},
+		"AbortParams": {
+			"type": "object",
+			"properties": {
+				"orynNotice": {
+					"$ref": "#/$defs/OrynStopNotice",
+					"description": "Oryn: written to the transcript (never to the model context) when this command stops a turn."
+				},
+				"orynTurn": {
+					"type": "string",
+					"description": "Oryn: only abort while this turn is running, else fail with code `turn_changed` or `turn_ended`."
+				}
+			}
+		},
 		"AbortAndPromptParams": {
 			"type": "object",
 			"properties": {
@@ -8326,11 +8400,33 @@
 						"$ref": "#/$defs/ImageContent"
 					},
 					"description": "Images attached to the message."
+				},
+				"orynTurn": {
+					"type": "string",
+					"description": "Oryn: only abort while this turn is running, else fail with code `turn_changed` or `turn_ended`."
 				}
 			},
 			"required": [
 				"message"
 			]
+		},
+		"AbortAndRestoreQueueParams": {
+			"type": "object",
+			"properties": {
+				"orynTurn": {
+					"type": "string",
+					"description": "Oryn: only abort while this turn is running, else fail with code `turn_changed` or `turn_ended`."
+				}
+			}
+		},
+		"AbortAndDeliverQueueParams": {
+			"type": "object",
+			"properties": {
+				"orynTurn": {
+					"type": "string",
+					"description": "Oryn: only abort while this turn is running, else fail with code `turn_changed` or `turn_ended`."
+				}
+			}
 		},
 		"AbortAndDeliverQueueResult": {
 			"type": "object",
