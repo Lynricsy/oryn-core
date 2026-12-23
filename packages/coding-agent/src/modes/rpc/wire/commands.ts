@@ -362,6 +362,10 @@ export const rpcCommands: readonly RpcCommandSpec[] = [
 				"string",
 				"Oryn: the host's unique id for this message; `subagent_queue_remove` withdraws it by this id, and sending the same id again delivers nothing.",
 			),
+			"orynInstance?": doc(
+				"string",
+				"Oryn: the subagent session this message is for (`instance` of `subagent_queue_remove`); refused with code `subagent_changed` when that session is no longer the one running. Without it the message goes to whichever session runs under this id.",
+			),
 		},
 	},
 	{

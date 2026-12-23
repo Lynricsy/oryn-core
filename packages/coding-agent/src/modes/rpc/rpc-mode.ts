@@ -321,7 +321,12 @@ import { OrynPlanModelController } from "./oryn-plan-model";
 import { createOrynPlanExecutionTiers } from "./oryn-plan-tiers";
 import { findRpcResumeFile, OrynPreciseModeController } from "./oryn-precise";
 import { handleOrynRegisterSecret, handleOrynUnregisterSecret } from "./oryn-secrets";
-import { OrynSubagentSteers } from "./oryn-subagent-queue";
+import {
+	ORYN_SUBAGENT_CHANGED,
+	ORYN_SUBAGENT_CHANGED_CODE,
+	orynSubagentInstance,
+	OrynSubagentSteers,
+} from "./oryn-subagent-queue";
 import { OrynShellPseudoProjector } from "./oryn-shell-pseudo";
 import { OrynToolExecutor } from "./oryn-tool-exec";
 import {
@@ -1370,10 +1375,13 @@ export async function handleRpcSteerSubagent(
 	message: string,
 	images?: ImageContent[],
 	onAccepted?: (session: AgentSessionHandle, queued: readonly AgentMessage[]) => void,
+	// Oryn：只发给这个会话实例，换了会话就拒收
+	instance?: string,
 ): Promise<string | undefined> {
-	const notRunning = `Subagent not running: ${subagentId}`;
+	const notRunning = instance ? ORYN_SUBAGENT_CHANGED : `Subagent not running: ${subagentId}`;
 	// An agent an extension runs elsewhere takes the message through its bus receiver, as Agent Hub chat does.
 	if (resolveOwnedRunningSubagent(subagentRegistry, subagentId)?.runsElsewhere) {
+		if (instance) return notRunning;
 		// Oryn：总线接收方只收文本，带图的引导不能静默丢图
 		if (images?.length) return "Subagent refused the message: it runs elsewhere and does not accept images";
 		try {
@@ -1395,6 +1403,7 @@ export async function handleRpcSteerSubagent(
 	// or the subagent may have finished in the meantime.
 	const current = resolveOwnedLiveSubagent(subagentRegistry, subagentId);
 	if (current?.ref !== owned.ref || current.session !== session) return notRunning;
+	if (instance && orynSubagentInstance(session) !== instance) return notRunning;
 
 	const accepted = Promise.withResolvers<void>();
 	const unsubscribe = session.subscribe(event => {
@@ -4960,9 +4969,11 @@ export async function runRpcMode(session: AgentSession, options: RpcModeOptions 
 				}
 				const { subagentId, message, images } = command;
 				const failure = await orynSubagentSteers.send(command.orynMessageId, subagentId, onAccepted =>
-					handleRpcSteerSubagent(subagentRegistry, subagentId, message, images, onAccepted),
+					handleRpcSteerSubagent(subagentRegistry, subagentId, message, images, onAccepted, command.orynInstance),
 				);
-				return failure ? error(id, "steer_subagent", failure) : success(id, "steer_subagent");
+				if (failure === undefined) return success(id, "steer_subagent");
+				const code = failure === ORYN_SUBAGENT_CHANGED ? ORYN_SUBAGENT_CHANGED_CODE : undefined;
+				return error(id, "steer_subagent", failure, code);
 			}
 
 			// =================================================================

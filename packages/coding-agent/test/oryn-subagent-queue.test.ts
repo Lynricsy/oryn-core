@@ -1,4 +1,4 @@
-import { afterEach, beforeEach, expect, test } from "bun:test";
+import { afterEach, beforeEach, expect, spyOn, test, vi } from "bun:test";
 import * as path from "node:path";
 import { Agent } from "@oh-my-pi/pi-agent-core";
 import type { ImageContent } from "@oh-my-pi/pi-ai";
@@ -6,7 +6,7 @@ import { createMockModel, type MockModel } from "@oh-my-pi/pi-ai/providers/mock"
 import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
 import { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
-import { OrynSubagentSteers } from "@oh-my-pi/pi-coding-agent/modes/rpc/oryn-subagent-queue";
+import { ORYN_SUBAGENT_CHANGED, OrynSubagentSteers } from "@oh-my-pi/pi-coding-agent/modes/rpc/oryn-subagent-queue";
 import { handleRpcSteerSubagent } from "@oh-my-pi/pi-coding-agent/modes/rpc/rpc-mode";
 import { RpcSubagentRegistry } from "@oh-my-pi/pi-coding-agent/modes/rpc/rpc-subagents";
 import { AgentLifecycleManager } from "@oh-my-pi/pi-coding-agent/registry/agent-lifecycle";
@@ -103,12 +103,21 @@ afterEach(async () => {
 
 /** 发一条插话，返回它的标识。 */
 async function steer(text: string, images?: ImageContent[], messageId: string = crypto.randomUUID()): Promise<string> {
-	expect(
-		await steers.send(messageId, "Scout", onQueued =>
-			handleRpcSteerSubagent(registry, "Scout", text, images, onQueued),
-		),
-	).toBeUndefined();
+	expect(await resend(text, images, undefined, messageId)).toBeUndefined();
 	return messageId;
+}
+
+/** 撤回之后补发给 `instance` 这个会话，返回拒绝的原因。 */
+const resend = (text: string, images?: ImageContent[], instance?: string, messageId: string = crypto.randomUUID()) =>
+	steers.send(messageId, "Scout", onQueued =>
+		handleRpcSteerSubagent(registry, "Scout", text, images, onQueued, instance),
+	);
+
+/** 撤回成功的结果。 */
+async function withdraw(messageId: string) {
+	const result = await remove(messageId);
+	if (result.status !== "removed") throw new Error(result.status);
+	return result;
 }
 
 const remove = (messageId: string, subagentId = "Scout") => steers.remove(registry, subagentId, messageId);
@@ -235,14 +244,72 @@ test.each(Array.from({ length: 40 }, (_, i) => i))("撤回与读取同时发生�
 });
 
 // 队列里的 s1、s2 每个会话从头数：应答丢失后重试，不能删掉新会话里同号的那条。
-test("撤回的应答丢失后同名重建，重试仍说已撤回，新会话的消息不动", async () => {
+test("撤回的应答丢失后同名重建，重试仍说已撤回、不再带回内容，新会话的消息不动也收不到补发", async () => {
 	const id = await steer("look", [SECRET]);
-	const removed = await remove(id);
-	expect(removed.status).toBe("removed");
+	const removed = await withdraw(id);
+	expect(removed.currentInstance).toBe(removed.instance);
 	const next = rebuild();
-	expect(await remove(id)).toEqual(removed);
+	const again = await withdraw(id);
+	expect(again).toEqual({ status: "removed", instance: removed.instance, currentInstance: expect.any(String) });
+	expect(again.currentInstance).not.toBe(removed.instance);
+	expect(await resend("look", undefined, removed.instance)).toBe(ORYN_SUBAGENT_CHANGED);
 	expect(texts()).toEqual(["innocent"]);
 	await next.dispose();
+	expect(await withdraw(id)).not.toHaveProperty("images");
+});
+
+test("原来的会话还在：补发只到一次，内容可以再问", async () => {
+	const id = await steer("look", [SECRET]);
+	const { instance } = await withdraw(id);
+	const next = crypto.randomUUID();
+	expect(await resend("look again", undefined, instance, next)).toBeUndefined();
+	expect(await resend("look again", undefined, instance, next)).toBeUndefined();
+	expect(await withdraw(id)).toMatchObject({ text: "look", images: [SECRET] });
+	expect(texts()).toEqual(["look again"]);
+	expect((await received()).includes(SECRET.data)).toBe(false);
+});
+
+test("补发受理途中换了会话：拒收，两个会话都收不到", async () => {
+	const { instance } = await withdraw(await steer("look", [SECRET]));
+	const lifecycle = AgentLifecycleManager.global();
+	const ensureLive = lifecycle.ensureLive.bind(lifecycle);
+	let next: AgentSession | undefined;
+	const spy = spyOn(lifecycle, "ensureLive").mockImplementation(async id => {
+		const live = await ensureLive(id);
+		next = rebuild();
+		return live;
+	});
+	expect(await resend("look", undefined, instance)).toBe(ORYN_SUBAGENT_CHANGED);
+	spy.mockRestore();
+	expect(texts()).toEqual(["innocent"]);
+	expect(await received()).not.toContain("look");
+	await next?.dispose();
+});
+
+test("子 agent 结束、主会话换了会话之后的补发拒收", async () => {
+	const { instance } = await withdraw(await steer("look", [SECRET]));
+	AgentRegistry.global().setStatus("Scout", "idle");
+	expect(await resend("look", undefined, instance)).toBe(ORYN_SUBAGENT_CHANGED);
+	AgentRegistry.global().setStatus("Scout", "running");
+	registry.clear();
+	expect(await resend("look", undefined, instance)).toBe(ORYN_SUBAGENT_CHANGED);
+	expect(await received()).not.toContain("look");
+});
+
+test("撤回的内容过期、超出条数就不再带回，仍说已撤回", async () => {
+	vi.useFakeTimers();
+	try {
+		const first = await steer("first", [SECRET]);
+		await withdraw(first);
+		for (let i = 0; i < 32; i++) await withdraw(await steer(`more ${i}`));
+		expect(await withdraw(first)).not.toHaveProperty("text");
+		const last = await steer("last", [SECRET]);
+		expect(await withdraw(last)).toMatchObject({ images: [SECRET] });
+		vi.advanceTimersByTime(10 * 60_000);
+		expect(await withdraw(last)).not.toHaveProperty("images");
+	} finally {
+		vi.useRealTimers();
+	}
 });
 
 test("撤回的请求没送到、子 agent 已经换了会话：找不到，新会话的消息不动", async () => {

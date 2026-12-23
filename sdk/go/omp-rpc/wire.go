@@ -10960,6 +10960,8 @@ type SteerSubagentCommand struct {
 	Images []ImageContent `json:"images,omitempty"`
 	// Oryn: the host's unique id for this message; `subagent_queue_remove` withdraws it by this id, and sending the same id again delivers nothing.
 	OrynMessageID *string `json:"orynMessageId,omitempty"`
+	// Oryn: the subagent session this message is for (`instance` of `subagent_queue_remove`); refused with code `subagent_changed` when that session is no longer the one running. Without it the message goes to whichever session runs under this id.
+	OrynInstance *string `json:"orynInstance,omitempty"`
 }
 
 // SteerSubagent sends "steer_subagent": Send a message to a running subagent as its user.

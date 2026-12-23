@@ -209,6 +209,7 @@ export type RpcCommand =
 			message: string;
 			images?: ImageContent[];
 			orynMessageId?: string;
+			orynInstance?: string;
 	  }
 	| { id?: string; type: "set_subagent_selection"; subagentId: string; field: "model" | "effort"; value: string }
 	// Live voice (GPT live bound to this session)
@@ -1457,12 +1458,13 @@ export interface RpcSubagentQueueResult {
 }
 
 /**
- * Oryn: result of `subagent_queue_remove`. `removed`: the model will not read it; carries the withdrawn content, and
- * repeating the call answers the same. `taken`: it already went, or is going, to the model; nothing changed.
+ * Oryn: result of `subagent_queue_remove`. `removed`: the model will not read it, and repeating the call says so again.
+ * `instance` is the session it was queued in, `currentInstance` the one running under that id now (null: none). `text` and
+ * `images` come only while the two are the same, and are dropped 10 minutes after the withdrawal. `taken`: it already went, or is going, to the model; nothing changed.
  * `unknown`: no message by that id, or the session that accepted it has ended.
  */
 export type RpcSubagentQueueRemoveResult =
-	| { status: "removed"; text: string; images?: ImageContent[] }
+	| { status: "removed"; instance: string; currentInstance: string | null; text?: string; images?: ImageContent[] }
 	| { status: "taken" | "unknown" };
 
 /** Result of a `queue_remove` command. Unknown ids produce an error response instead. */
