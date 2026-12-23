@@ -89,21 +89,53 @@ export const rpcCommands: readonly RpcCommandSpec[] = [
 		params: { message: "string" },
 		result: "PromoteQueuedMessageResult",
 	},
-	{ name: "abort", doc: "Abort the current run." },
+	{
+		name: "abort",
+		doc: "Abort the current run.",
+		params: {
+			"orynNotice?": doc(
+				"OrynStopNotice",
+				"Oryn: written to the transcript (never to the model context) when this command stops a turn.",
+			),
+			"orynTurn?": doc(
+				"string",
+				"Oryn: only abort while this turn is running, else fail with code `turn_changed` or `turn_ended`.",
+			),
+		},
+	},
 	{
 		name: "abort_and_prompt",
 		doc: "Abort the current run and submit a prompt; completed by its `prompt_result`.",
-		params: { message: "string", "images?": IMAGES },
+		params: {
+			message: "string",
+			"images?": IMAGES,
+			"orynTurn?": doc(
+				"string",
+				"Oryn: only abort while this turn is running, else fail with code `turn_changed` or `turn_ended`.",
+			),
+		},
 		completion: "prompt_result",
 	},
 	{
 		name: "abort_and_restore_queue",
 		doc: "Withdraw queued user input, then abort the current run; returns the withdrawn input.",
+		params: {
+			"orynTurn?": doc(
+				"string",
+				"Oryn: only abort while this turn is running, else fail with code `turn_changed` or `turn_ended`.",
+			),
+		},
 		result: "AbortAndRestoreQueueResult",
 	},
 	{
 		name: "abort_and_deliver_queue",
 		doc: "Abort the current run and continue it with the queued user input (the TUI's empty Enter); `aborted` is false when no run was streaming with queued input.",
+		params: {
+			"orynTurn?": doc(
+				"string",
+				"Oryn: only abort while this turn is running, else fail with code `turn_changed` or `turn_ended`.",
+			),
+		},
 		result: { aborted: "boolean" },
 	},
 	{
@@ -322,7 +354,19 @@ export const rpcCommands: readonly RpcCommandSpec[] = [
 	{
 		name: "steer_subagent",
 		doc: "Send a message to a running subagent as its user.",
-		params: { subagentId: "string", message: "string", "images?": IMAGES },
+		params: {
+			subagentId: "string",
+			message: "string",
+			"images?": IMAGES,
+			"orynMessageId?": doc(
+				"string",
+				"Oryn: the host's unique id for this message; `subagent_queue_remove` withdraws it by this id, and sending the same id again delivers nothing.",
+			),
+			"orynInstance?": doc(
+				"string",
+				"Oryn: the subagent session this message is for (`instance` of `subagent_queue_remove`); refused with code `subagent_changed` when that session is no longer the one running. Without it the message goes to whichever session runs under this id.",
+			),
+		},
 	},
 	{
 		name: "live_start",

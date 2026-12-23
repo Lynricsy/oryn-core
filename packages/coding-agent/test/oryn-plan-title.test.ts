@@ -6,6 +6,7 @@ import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
 import { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { resolveLocalUrlToPath } from "@oh-my-pi/pi-coding-agent/internal-urls";
+import { RpcGoalController } from "@oh-my-pi/pi-coding-agent/modes/rpc/rpc-goal";
 import { RpcGoalModeController } from "@oh-my-pi/pi-coding-agent/modes/rpc/rpc-modes";
 import { RpcPlanApprovalController } from "@oh-my-pi/pi-coding-agent/modes/rpc/rpc-plan";
 import { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
@@ -92,7 +93,11 @@ describe("RPC guided goal title", () => {
 		const generate = vi
 			.spyOn(session, "generateTitle")
 			.mockImplementation(async (_text, custom) => (custom ? null : "修复断线同步"));
-		const controller = new RpcGoalModeController({ session, onError: vi.fn() });
+		const controller = new RpcGoalModeController({
+			session,
+			goals: new RpcGoalController(session),
+			onError: vi.fn(),
+		});
 		const named = nextName();
 		await controller.startGuidedInterview("  修复断线同步  ");
 		expect(generate.mock.calls[0]?.[0]).toBe("修复断线同步");
@@ -103,14 +108,22 @@ describe("RPC guided goal title", () => {
 	it("does not title an interview refused before admission", async () => {
 		const generate = vi.spyOn(session, "generateTitle").mockResolvedValue("不应出现");
 		session.setPreciseModeState({ enabled: true });
-		const controller = new RpcGoalModeController({ session, onError: vi.fn() });
+		const controller = new RpcGoalModeController({
+			session,
+			goals: new RpcGoalController(session),
+			onError: vi.fn(),
+		});
 		await expect(controller.startGuidedInterview("修复断线同步")).rejects.toThrow("Exit precise mode first.");
 		expect(generate).not.toHaveBeenCalled();
 	});
 
 	it("does not name a bare interview from the template", async () => {
 		const generate = vi.spyOn(session, "generateTitle").mockResolvedValue("不应出现");
-		const controller = new RpcGoalModeController({ session, onError: vi.fn() });
+		const controller = new RpcGoalModeController({
+			session,
+			goals: new RpcGoalController(session),
+			onError: vi.fn(),
+		});
 		await controller.startGuidedInterview("  ");
 		await session.waitForIdle();
 		expect(generate).not.toHaveBeenCalled();

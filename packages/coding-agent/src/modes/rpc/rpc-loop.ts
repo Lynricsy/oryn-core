@@ -116,6 +116,11 @@ export class RpcLoopController {
 		};
 	}
 
+	/** Oryn: identifies the iteration that is decided and has not started its turn. */
+	get scheduledKey(): string | undefined {
+		return this.#iterationScheduled ? `loop:${this.#generation}` : undefined;
+	}
+
 	/** True while an iteration will start a turn: settle reports treat the session as busy. */
 	get iterationPending(): boolean {
 		return this.#iterationScheduled;

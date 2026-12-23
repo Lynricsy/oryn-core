@@ -56,9 +56,12 @@ it("deduplicates compacted history without rescanning it on new messages", async
 	expect(reads).toBe(0);
 
 	sessionManager.appendCompaction("summary", undefined, kept.id, 100);
-	const after = await persist(user("after compaction", 4000));
-	expect(reads).toBe(0);
-	expect(after.at(-1)?.message.timestamp).toBe(4000);
+	// A compaction bumps `bodyRevision` for transcript paging, which reindexes the branch once; later messages do not.
+	await persist(user("after compaction", 4000));
+	expect(reads).toBe(1);
+	const after = await persist(user("later", 4001));
+	expect(reads).toBe(1);
+	expect(after.at(-1)?.message.timestamp).toBe(4001);
 	expect(await persist(user(text, 1000))).toHaveLength(after.length);
 
 	sessionManager.branch(root);
