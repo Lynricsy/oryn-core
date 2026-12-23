@@ -25,7 +25,12 @@ const modelRegistry = new ModelRegistry(authStorage, path.join(cwd, "models.yml"
 const settings = await Settings.init({
 	inMemory: true,
 	cwd,
-	overrides: process.env.BTW_INJECT === "1" || process.env.BTW_INJECT_SETTING ? { "btw.inject": true } : {},
+	overrides:
+		process.env.BTW_INJECT === "1"
+			? { "btw.inject": true }
+			: process.env.BTW_INJECT_SETTING !== undefined
+				? { "btw.inject": process.env.BTW_INJECT_SETTING === "1" }
+				: {},
 });
 const { session } = await createAgentSession({
 	cwd,
@@ -73,17 +78,9 @@ session.runEphemeralTurn = async args => {
 		},
 		messages: [],
 	});
-	if (args.promptText.includes("steer the main agent")) {
-		const instructed = args.promptText.includes("<inject>");
-		return reply(instructed ? "Try this: <inject>Fix the failing build first.</inject>" : "Fix the build first.");
-	}
-	if (args.promptText.includes("</inject>")) {
-		const text = "Draft below.\n<inject>\tFix the build first.  </inject>";
-		args.onTextDelta?.(text);
-		return reply(text);
-	}
-	if (args.promptText.includes("fail")) throw new Error("provider exploded");
-	if (args.promptText.includes("slow")) {
+	const question = args.promptText.split("Question:\n").at(-1) ?? args.promptText;
+	if (question.includes("fail")) throw new Error("provider exploded");
+	if (question.includes("slow")) {
 		args.onTextDelta?.("Thinking");
 		const { promise, reject } = Promise.withResolvers<never>();
 		args.signal?.addEventListener(
@@ -96,6 +93,15 @@ session.runEphemeralTurn = async args => {
 			{ once: true },
 		);
 		return promise;
+	}
+	if (question.includes("steer the main agent")) {
+		const instructed = args.promptText.includes("<inject>");
+		return reply(instructed ? "Try this: <inject>Fix the failing build first.</inject>" : "Fix the build first.");
+	}
+	if (args.promptText.includes("</inject>") && question.includes("tell it")) {
+		const text = "Draft below.\n<inject>\tFix the build first.  </inject>";
+		args.onTextDelta?.(text);
+		return reply(text);
 	}
 	const text = `Answer with ${args.history?.length ?? 0} context messages.`;
 	args.onTextDelta?.(text.slice(0, 7));
