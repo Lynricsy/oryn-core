@@ -2520,11 +2520,15 @@ export async function runRpcMode(session: AgentSession, options: RpcModeOptions 
 	const loopController = new RpcLoopController(session, {
 		onUpdate: loop => {
 			output({ type: "loop_updated", loop });
+			orynTurns.refresh();
 			// The loop's last yield held goal continuation back; with the loop gone, the goal may go on.
 			if (loop === null) goalController.continuationUnblocked();
 		},
 		onNotice: (level, message) => output({ type: "notice", level, message, source: "loop" }),
 		onIterationDropped: () => {
+			// Oryn：没有开始的这一轮不再占着回合标识（oryn-turn.ts）
+			orynTurns.settle();
+			orynTurns.refresh();
 			void settleWatcher.check();
 			session.refreshIdleMaintenance();
 		},
@@ -2532,11 +2536,20 @@ export async function runRpcMode(session: AgentSession, options: RpcModeOptions 
 			// A skill loop prompt is built (its file read) before the send, so the send itself admits at once.
 			const invocation = resolveRpcSkillInvocation(session, prompt);
 			// A drop rejects, so the loop sees that no turn will follow.
-			if (!invocation) return () => session.prompt(prompt, { throwOnDrop: true });
+			// Oryn：送出时就算新回合，准备阶段也停得住（oryn-turn.ts）
+			if (!invocation) {
+				return () => {
+					orynTurns.admitted();
+					return session.prompt(prompt, { throwOnDrop: true });
+				};
+			}
 			// A build the loop left behind stops before rendering, which can write to the transcript.
 			const built = await buildRpcSkillPrompt(session, invocation, () => !stale());
 			if (built === "cancelled") return null;
-			return () => runRpcSkillCommand(session, invocation, "steer", built);
+			return () => {
+				orynTurns.admitted();
+				return runRpcSkillCommand(session, invocation, "steer", built);
+			};
 		},
 	});
 	// A continuation abandoned while waiting leaves nothing to end the activity stretch: re-check settlement.
@@ -2544,6 +2557,7 @@ export async function runRpcMode(session: AgentSession, options: RpcModeOptions 
 	const goalController = new RpcGoalController(
 		session,
 		() => {
+			orynTurns.refresh();
 			void settleWatcher.check();
 			session.refreshIdleMaintenance();
 		},
@@ -2584,7 +2598,12 @@ export async function runRpcMode(session: AgentSession, options: RpcModeOptions 
 		settledWithoutRun: () => void settleWatcher.check(),
 	});
 	const orynEntryCommit = new OrynEntryCommit(session, output);
-	const orynTurns = new OrynTurns(session, output);
+	const orynTurns = new OrynTurns(session, output, () => {
+		const loop = loopController.scheduledKey ?? loopModeController.scheduledKey;
+		const goal = loop === undefined ? goalController.scheduledKey : undefined;
+		if (loop !== undefined) return { kind: "loop", key: loop };
+		return goal === undefined ? undefined : { kind: "goal", key: goal };
+	});
 	const sessionEvents = new RpcSessionEventForwarder(frame => orynEntryCommit.forward(frame));
 	const orynShellPseudo = new OrynShellPseudoProjector(() => session.obfuscator);
 
@@ -2790,8 +2809,13 @@ export async function runRpcMode(session: AgentSession, options: RpcModeOptions 
 		onError: err => output(error(undefined, "loop", err.message)),
 		// Oryn：与 TUI `submitInteractiveInput` 一致，每轮重走 skill 派发，非 skill 才作普通 prompt。
 		submit: async text => {
-			if (!(await tryRunRpcSkillCommand(session, text, "followUp")))
-				await session.prompt(text, { streamingBehavior: "followUp" });
+			orynTurns.admitted();
+			try {
+				if (!(await tryRunRpcSkillCommand(session, text, "followUp")))
+					await session.prompt(text, { streamingBehavior: "followUp" });
+			} finally {
+				orynTurns.settle();
+			}
 		},
 	});
 
@@ -3388,6 +3412,8 @@ export async function runRpcMode(session: AgentSession, options: RpcModeOptions 
 					);
 				}
 				loopModeController.onAgentEnd();
+				// Oryn：目标与两套循环都已决定要不要自动续跑（oryn-turn.ts）
+				orynTurns.yielded();
 				if (planModelController.hasPendingSwitch) {
 					void planModelController.flushPendingSwitch();
 				}
@@ -3894,15 +3920,17 @@ export async function runRpcMode(session: AgentSession, options: RpcModeOptions 
 			case "abort": {
 				const refused = orynTurns.refuse(command.orynTurn);
 				if (refused) return error(id, "abort", refused.message, refused.code);
-				// 与中止在同一个同步段里受理：只有真的停了回合才留下记录
-				if (command.orynNotice && session.isStreaming) recordStopNotice(session, command.orynNotice);
+				// 与中止在同一个同步段里受理：只有真的停了回合、或取消了自动续跑才留下记录
+				const cancelled = orynTurns.next?.kind;
+				if (command.orynNotice && (session.isStreaming || cancelled)) recordStopNotice(session, command.orynNotice);
 				// TUI Esc pauses the loop before aborting the current iteration.
 				loopModeController.pause();
 				goalController.stopForHostAbort();
 				loopController.stopForHostAbort();
 				abortBuiltinCommands("RPC command aborted by host");
 				if (!collabController.sendAbort()) await session.abort({ reason: USER_INTERRUPT_LABEL });
-				return success(id, "abort");
+				orynTurns.refresh();
+				return success(id, "abort", cancelled ? { orynCancelled: cancelled } : undefined);
 			}
 
 			case "abort_and_restore_queue": {
@@ -3912,6 +3940,8 @@ export async function runRpcMode(session: AgentSession, options: RpcModeOptions 
 				// dequeued but never recorded) before aborting, so neither the aborted turn nor
 				// abort()'s stranded-queue drain can run it.
 				const restored = promptResults.withdraw(() => session.clearQueue({ forInterrupt: true }));
+				// Oryn：与 `abort` 一致，`set_loop_mode` 的循环也停下，否则 800 毫秒后又自己开始下一轮
+				loopModeController.pause();
 				goalController.stopForHostAbort();
 				loopController.stopForHostAbort();
 				abortBuiltinCommands("RPC command aborted by host");
@@ -4369,6 +4399,7 @@ export async function runRpcMode(session: AgentSession, options: RpcModeOptions 
 					scheduledPrompts: [...session.scheduledPrompts.prompts],
 					preciseModeEnabled: preciseModeController.enabled,
 					orynTurn: orynTurns.current,
+					...(orynTurns.next ? { orynNext: orynTurns.next } : {}),
 					pendingColdCompaction: session.getPendingColdCompaction() ?? null,
 					activeModelPreset: buildRpcActiveModelPreset(session.settings),
 					defaultModelPreset: cfgModelPreset.get(session.settings) ?? null,

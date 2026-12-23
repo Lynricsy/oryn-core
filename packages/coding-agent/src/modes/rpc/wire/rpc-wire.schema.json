@@ -1270,6 +1270,30 @@
 			"description": "Oryn: transcript record left by whoever stopped a turn on the user's behalf.",
 			"x-open": true
 		},
+		"OrynNextTurn": {
+			"type": "object",
+			"properties": {
+				"id": {
+					"type": "string"
+				},
+				"kind": {
+					"enum": [
+						"goal",
+						"loop"
+					],
+					"type": "string"
+				},
+				"after": {
+					"type": "string"
+				}
+			},
+			"required": [
+				"id",
+				"kind"
+			],
+			"description": "Oryn: an automatic turn that is scheduled and has not started; `after` is the turn whose end scheduled it.",
+			"x-open": true
+		},
 		"ImageContent": {
 			"type": "object",
 			"properties": {
@@ -3515,6 +3539,10 @@
 						}
 					],
 					"description": "Oryn: id of the running turn; null when none. Absent on hosts whose abort commands do not check `orynTurn`."
+				},
+				"orynNext": {
+					"$ref": "#/$defs/OrynNextTurn",
+					"description": "Oryn: the scheduled automatic turn while no turn runs; an abort with its `id` cancels it."
 				},
 				"goal": {
 					"anyOf": [

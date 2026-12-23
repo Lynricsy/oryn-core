@@ -1,7 +1,11 @@
 /** Oryn 回合标识（modes/rpc/oryn-turn.ts）：哪些输入换回合、哪些并入，以及中止命令的核对。 */
 import { beforeEach, describe, expect, test } from "bun:test";
 import type { AgentEvent, AgentMessage } from "@oh-my-pi/pi-agent-core";
-import { type OrynTurnFrame, OrynTurns } from "@oh-my-pi/pi-coding-agent/modes/rpc/oryn-turn";
+import {
+	type OrynTurnFrame,
+	OrynTurns,
+	type ScheduledContinuation,
+} from "@oh-my-pi/pi-coding-agent/modes/rpc/oryn-turn";
 
 class FakeSession {
 	isStreaming = false;
@@ -85,6 +89,7 @@ describe("OrynTurns", () => {
 		session.run(false);
 		expect(turns.current).toBeNull();
 		expect(frames.at(-1)).toEqual({ type: "oryn_turn", turn: null });
+		turns.yielded();
 		expect(turns.refuse(turn)?.code).toBe("turn_ended");
 	});
 
@@ -107,5 +112,67 @@ describe("OrynTurns", () => {
 
 	test("不带标识时不核对", () => {
 		expect(turns.refuse(undefined)).toBeUndefined();
+	});
+
+	describe("排好、还没开始的自动续跑", () => {
+		let scheduled: ScheduledContinuation | undefined;
+		beforeEach(() => {
+			scheduled = undefined;
+			turns = new OrynTurns(
+				session,
+				frame => frames.push(frame),
+				() => scheduled,
+			);
+		});
+		/** 一个回合结束，它的 agent_end 处理完时排好了下一轮。 */
+		const endInto = (key: string): string => {
+			const turn = begin();
+			session.run(false);
+			scheduled = { kind: "loop", key };
+			turns.yielded();
+			return turn;
+		};
+
+		test("报出下一轮；带它的标识、或带它接着的那个回合的中止都受理", () => {
+			const turn = endInto("a");
+			const next = turns.next;
+			expect(next).toMatchObject({ kind: "loop", after: turn });
+			expect(frames.at(-1)).toEqual({ type: "oryn_turn", turn: null, next });
+			expect(turns.refuse(next?.id)).toBeUndefined();
+			expect(turns.refuse(turn)).toBeUndefined();
+			expect(turns.refuse("older")?.code).toBe("turn_changed");
+
+			scheduled = undefined;
+			turns.refresh();
+			expect(frames.at(-1)).toEqual({ type: "oryn_turn", turn: null });
+			expect(turns.refuse(turn)?.code).toBe("turn_ended");
+		});
+
+		test("回合刚结束、还没决定要不要续跑时，针对它的中止也受理", () => {
+			const turn = begin();
+			session.run(false);
+			expect(turns.refuse(turn)).toBeUndefined();
+			turns.yielded();
+			expect(turns.refuse(turn)?.code).toBe("turn_ended");
+		});
+
+		test("下一轮开始后，针对上一个回合或排队时标识的中止都不受理", () => {
+			const turn = endInto("a");
+			const next = turns.next?.id;
+			scheduled = undefined;
+			begin();
+			expect(turns.next).toBeUndefined();
+			expect(turns.refuse(turn)?.code).toBe("turn_changed");
+			expect(turns.refuse(next)?.code).toBe("turn_changed");
+		});
+
+		test("用户重新排上的续跑：迟到的中止取消不了，要带新的标识", () => {
+			const turn = endInto("a");
+			const before = turns.next?.id;
+			scheduled = { kind: "goal", key: "b" };
+			for (const stale of [turn, before]) expect(turns.refuse(stale)?.code).toBe("turn_changed");
+			expect(turns.next?.after).toBeUndefined();
+			expect(turns.refuse(turns.next?.id)).toBeUndefined();
+		});
 	});
 });

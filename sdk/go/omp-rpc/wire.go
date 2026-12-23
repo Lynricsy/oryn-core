@@ -189,6 +189,59 @@ func (v OrynStopNotice) MarshalJSON() ([]byte, error) {
 	return encodeObject(plain(v), "", v.Extra)
 }
 
+// Oryn: an automatic turn that is scheduled and has not started; `after` is the turn whose end scheduled it.
+type OrynNextTurn struct {
+	ID    string           `json:"id"`
+	Kind  OrynNextTurnKind `json:"kind"`
+	After *string          `json:"after,omitempty"`
+	// Extra holds undeclared keys and declared keys whose value did not decode (that field stays zero).
+	// Encoding writes them back, over a declared field with the same key.
+	Extra map[string]json.RawMessage `json:"-"`
+}
+
+func (v *OrynNextTurn) UnmarshalJSON(data []byte) error {
+	return decodeWith(data, "OrynNextTurn", v.decodeFrom)
+}
+
+func (v *OrynNextTurn) decodeFrom(raw map[string]json.RawMessage) error {
+	var out OrynNextTurn
+	d := fieldDecoder{raw: raw, owner: "OrynNextTurn", open: true}
+	d.required("id", &out.ID)
+	d.required("kind", &out.Kind)
+	d.optional("after", &out.After)
+	out.Extra = d.rest()
+	if d.err != nil {
+		return d.err
+	}
+	*v = out
+	return nil
+}
+
+func (v OrynNextTurn) MarshalJSON() ([]byte, error) {
+	type plain OrynNextTurn
+	return encodeObject(plain(v), "", v.Extra)
+}
+
+type OrynNextTurnKind string
+
+const (
+	OrynNextTurnKindGoal OrynNextTurnKind = "goal"
+	OrynNextTurnKindLoop OrynNextTurnKind = "loop"
+)
+
+func (v *OrynNextTurnKind) UnmarshalJSON(data []byte) error {
+	s, err := decodeString(data, "OrynNextTurnKind")
+	if err != nil {
+		return err
+	}
+	switch value := OrynNextTurnKind(s); value {
+	case OrynNextTurnKindGoal, OrynNextTurnKindLoop:
+		*v = value
+		return nil
+	}
+	return unknownValue("OrynNextTurnKind", s)
+}
+
 // Inline image; also the shape hosts send with prompts.
 type ImageContent struct {
 	// Base64-encoded image bytes.
@@ -3075,6 +3128,8 @@ type SessionState struct {
 	PreciseModeEnabled *bool `json:"preciseModeEnabled,omitempty"`
 	// Oryn: id of the running turn; null when none. Absent on hosts whose abort commands do not check `orynTurn`.
 	OrynTurn *string `json:"orynTurn,omitempty"`
+	// Oryn: the scheduled automatic turn while no turn runs; an abort with its `id` cancels it.
+	OrynNext *OrynNextTurn `json:"orynNext,omitempty"`
 	// Current goal mode; null when the session has no goal.
 	Goal *GoalModeState `json:"goal"`
 	// Loop mode; null when off. `/loop` switches it.
@@ -3133,6 +3188,7 @@ func (v *SessionState) decodeFrom(raw map[string]json.RawMessage) error {
 	d.optional("contextUsage", &out.ContextUsage)
 	d.optional("preciseModeEnabled", &out.PreciseModeEnabled)
 	d.optional("orynTurn", &out.OrynTurn)
+	d.optional("orynNext", &out.OrynNext)
 	d.defaulted("goal", &out.Goal, `null`)
 	d.defaulted("loop", &out.Loop, `null`)
 	if d.err != nil {

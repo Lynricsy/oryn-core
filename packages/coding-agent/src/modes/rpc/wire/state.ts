@@ -248,6 +248,10 @@ export const stateDefs = {
 			"string | null",
 			"Oryn: id of the running turn; null when none. Absent on hosts whose abort commands do not check `orynTurn`.",
 		),
+		"orynNext?": doc(
+			"OrynNextTurn",
+			"Oryn: the scheduled automatic turn while no turn runs; an abort with its `id` cancels it.",
+		),
 		goal: absentAs(doc("GoalModeState | null", "Current goal mode; null when the session has no goal."), null),
 		loop: absentAs(doc("LoopState | null", "Loop mode; null when off. `/loop` switches it."), null),
 	},
