@@ -22,6 +22,7 @@ import {
 } from "../../slash-commands/helpers/goal";
 import type { AgentSession, AgentSessionEvent } from "../../session/agent-session";
 import type { GoalCommandResult } from "../../slash-commands/types";
+import type { RpcSetGoalCommand } from "./rpc-modes";
 
 /** `goal.continuationModes` value that enables automatic continuation for RPC hosts. */
 export const RPC_GOAL_CONTINUATION_MODE = "rpc";
@@ -325,6 +326,59 @@ export class RpcGoalController {
 	}
 
 	/**
+	 * Oryn：`set_goal` 命令的入口，与 `goal`、`/goal` 共用同一套状态、工具归属与续跑。
+	 * @param onFirstTurnReserved 收到首轮保留的释放函数：返回了 `prompt` 时，宿主在它被受理、失败或不发送后调用
+	 * @returns 新建或替换目标时返回首轮要提交的 `prompt`
+	 */
+	async setGoal(
+		command: RpcSetGoalCommand,
+		onFirstTurnReserved: (release: () => void) => void,
+	): Promise<GoalCommandResult> {
+		const scope = this.#openScope();
+		await this.settled();
+		this.#assertInScope(scope);
+		const current = this.#session.getGoalModeState();
+		const active = current?.enabled === true;
+		const paused = !active && current?.goal.status === "paused";
+		switch (command.action) {
+			case "pause":
+				if (!active) throw new Error("No active goal to pause.");
+				await this.#pause(scope);
+				return { message: "Goal paused." };
+			case "resume":
+				if (!paused) throw new Error("No paused goal to resume.");
+				await this.#resume(scope);
+				return { message: "Goal mode resumed." };
+			case "drop":
+				if (!current) throw new Error("No goal to drop.");
+				await this.#drop(scope);
+				return { message: "Goal dropped." };
+		}
+		const objective = command.objective?.trim();
+		if (objective) {
+			if (paused) throw new Error(GOAL_RESUME_FIRST);
+			this.#assertCanEnter();
+			this.#assertNotExiting(current);
+			const tokenBudget = command.tokenBudget ?? undefined;
+			return await this.#withFirstTurnReserved({ onFirstTurnReserved }, () =>
+				active
+					? this.#replace(objective, scope, tokenBudget)
+					: this.#startFromCommand(objective, scope, tokenBudget),
+			);
+		}
+		if (command.tokenBudget !== undefined) {
+			if (!active) throw new Error("No active goal.");
+			return await this.#budget(current, command.tokenBudget === null ? "off" : String(command.tokenBudget), scope);
+		}
+		throw new Error("set_goal requires an objective, a tokenBudget, or an action.");
+	}
+
+	/** Oryn：访谈开场没能提交时，收回 {@link startGuided} 加上的 goal 工具。 */
+	async abandonGuided(): Promise<void> {
+		await this.#takeBackGoalTool(this.#goalToolAddedByMode);
+	}
+
+	/**
 	 * Prepare the `/guided-goal` interview: expose the goal tool so the agent can end it with
 	 * `goal create`. Exit or reconcile removes the tool again when goal mode added it.
 	 * @param initial the user's rough objective, possibly empty
@@ -453,8 +507,12 @@ export class RpcGoalController {
 	}
 
 	/** Create a goal whose first turn the host submits; no continuation is scheduled ahead of it. */
-	async #startFromCommand(objective: string, scope: GoalCommandScope): Promise<GoalCommandResult> {
-		await this.#enter(() => this.#session.goalRuntime.createGoal({ objective }), {
+	async #startFromCommand(
+		objective: string,
+		scope: GoalCommandScope,
+		tokenBudget?: number,
+	): Promise<GoalCommandResult> {
+		await this.#enter(() => this.#session.goalRuntime.createGoal({ objective, tokenBudget }), {
 			scope,
 			scheduleContinuation: false,
 		});
@@ -462,13 +520,14 @@ export class RpcGoalController {
 	}
 
 	/** Replace the active goal; a running turn learns the new objective by steer. */
-	async #replace(objective: string, scope: GoalCommandScope): Promise<GoalCommandResult> {
+	async #replace(objective: string, scope: GoalCommandScope, tokenBudget?: number): Promise<GoalCommandResult> {
 		// The new goal's first turn is the returned prompt: a continuation still waiting from the old goal's turn is void.
 		this.#continuationScheduled = false;
 		this.#continuationGeneration++;
 		// The runtime installs the new goal state itself.
 		await this.#session.goalRuntime.replaceGoal({
 			objective,
+			tokenBudget,
 			assertCurrent: () => this.#assertSameTranscript(scope),
 		});
 		// The objective belongs to the transcript it replaced the goal in.
