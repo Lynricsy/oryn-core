@@ -2774,8 +2774,8 @@ export async function runRpcMode(session: AgentSession, options: RpcModeOptions 
 	const vibeModeController = new RpcVibeModeController(session);
 	const goalModeController = new RpcGoalModeController({
 		session,
+		goals: goalController,
 		onError: err => output(error(undefined, "goal", err.message)),
-		continuationBlocked: () => loopController.enabled,
 	});
 	const loopModeController = new RpcLoopModeController({
 		session,
@@ -3369,9 +3369,6 @@ export async function runRpcMode(session: AgentSession, options: RpcModeOptions 
 		session.subscribe(event => {
 			void planApprovalController.handleSessionEvent(event).catch(err => {
 				output(error(undefined, "plan_approval", err instanceof Error ? err.message : String(err)));
-			});
-			void goalModeController.handleSessionEvent(event).catch(err => {
-				output(error(undefined, "goal", err instanceof Error ? err.message : String(err)));
 			});
 			if (event.type === "agent_end") {
 				if (!session.isRunActive) {

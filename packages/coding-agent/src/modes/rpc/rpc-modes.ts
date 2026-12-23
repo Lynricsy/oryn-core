@@ -10,15 +10,14 @@ import type { LoopLimitRuntime } from "../view-model/status-line/loop";
  * controller.
  */
 import { AgentBusyError } from "@oh-my-pi/pi-agent-core";
-import { logger, prompt } from "@oh-my-pi/pi-utils";
+import { logger } from "@oh-my-pi/pi-utils";
 import { formatModelString } from "../../config/model-resolver";
-import { cfgGoalContinuationModes, cfgGoalEnabled } from "../../goals/settings";
 import { cfgLoopMode } from "../settings";
 import type { GoalModeState } from "../../goals/state";
-import guidedGoalInterviewPrompt from "../../prompts/goals/guided-goal-interview.md" with { type: "text" };
-import type { AgentSession, AgentSessionEvent } from "../../session/agent-session";
+import type { AgentSession } from "../../session/agent-session";
 import { type VibeOwnerScope, type VibeParentSession, VibeSessionRegistry } from "../../vibe/runtime";
 import { consumeLoopLimitIteration, createLoopLimitRuntime, isLoopDurationExpired, parseLoopArgs } from "../loop-limit";
+import type { RpcGoalController } from "./rpc-goal";
 import type { RpcGoalState, RpcLoopModeState, RpcLoopModeUpdateFrame, RpcVibeModeState } from "./rpc-types";
 
 // ============================================================================
@@ -104,10 +103,10 @@ export class RpcVibeModeController {
 
 interface RpcGoalModeControllerDeps {
 	session: AgentSession;
+	/** 目标状态、goal 工具与自动续跑的唯一归属。 */
+	goals: Pick<RpcGoalController, "setGoal" | "startGuided" | "abandonGuided" | "continuationUnblocked">;
 	/** Fire-and-forget error reporting for dispatched turns. */
 	onError: (error: Error) => void;
-	/** True while another driver (an active `/loop`) owns the next turn. */
-	continuationBlocked?: () => boolean;
 }
 
 export interface RpcSetGoalCommand {
@@ -117,40 +116,15 @@ export interface RpcSetGoalCommand {
 }
 
 /**
- * Mirror of the TUI goal paths: `#enterGoalMode` / `#exitGoalMode`,
- * `#replaceGoalFromObjective`, `#handleGoalBudgetCommand`, and the
- * `#handleGoalSessionEvent` subscription (tool restoration on drop/complete,
- * continuation scheduling).
- *
- * Deltas vs the TUI:
- * - Auto-continuation after a yield is gated on `"rpc"` appearing in the
- *   `goal.continuationModes` setting (default `["interactive"]`). The TUI gates
- *   on `"interactive"`; honoring that here would make every headless sidecar
- *   auto-continue goals by default.
- * - Drop skips the TUI's confirm dialog — an explicit RPC command is the
- *   confirmation.
- * - The TUI's goal menu/status-line widgets have no RPC counterpart.
+ * Oryn：`get_goal` / `set_goal` / `guided_goal` 的命令层。目标本身交给 `RpcGoalController`，
+ * 这里只投影状态、提交首轮与访谈开场，不订阅会话事件：两处各自续跑和收尾会让无进展的目标多跑回合，
+ * 并在目标完成后留下 goal 工具。
  */
 export class RpcGoalModeController {
 	readonly #deps: RpcGoalModeControllerDeps;
-	#previousTools: string[] | undefined;
-	#continuationTimer: NodeJS.Timeout | undefined;
-	#continuationTurnInFlight = false;
-	#suppressNextContinuation = false;
-	#turnHadToolCalls = false;
 
 	constructor(deps: RpcGoalModeControllerDeps) {
 		this.#deps = deps;
-		// A resumed session may restore an active goal from the journal; the
-		// pre-goal tool set is unknowable then, so restoration falls back to
-		// dropping only the goal tool (mirrors #enterGoalMode's filter).
-		if (this.enabled) {
-			this.#previousTools = this.#deps.session.getEnabledToolNames().filter(name => name !== "goal");
-		}
-	}
-
-	get enabled(): boolean {
-		return this.#deps.session.getGoalModeState()?.enabled === true;
 	}
 
 	static projectState(state: GoalModeState | undefined): RpcGoalState {
@@ -170,77 +144,10 @@ export class RpcGoalModeController {
 		return RpcGoalModeController.projectState(this.#deps.session.getGoalModeState());
 	}
 
-	#assertEnterAllowed(): void {
-		const session = this.#deps.session;
-		if (session.getPlanModeState()?.enabled) {
-			throw new Error("Exit plan mode first.");
-		}
-		if (session.getVibeModeState()?.enabled) {
-			throw new Error("Exit vibe mode first.");
-		}
-		if (session.getPreciseModeState()?.enabled) throw new Error("Exit precise mode first.");
-		if (!cfgGoalEnabled.get(session.settings)) {
-			throw new Error("Goal mode is disabled. Enable it in settings (goal.enabled).");
-		}
-	}
-
-	/** TUI `#enterGoalMode`: create/resume the goal, expose the goal tool, journal. */
-	async #enter(options: { objective?: string; resume?: boolean; tokenBudget?: number }): Promise<void> {
-		const session = this.#deps.session;
-		const previousTools = session.getEnabledToolNames().filter(name => name !== "goal");
-		const goalTools = [...new Set([...previousTools, "goal"])];
-		const state = options.resume
-			? await session.goalRuntime.resumeGoal()
-			: await session.goalRuntime.createGoal({
-					objective: options.objective ?? "",
-					tokenBudget: options.tokenBudget,
-				});
-		this.#previousTools = previousTools;
-		await session.setActiveToolsByName(goalTools);
-		session.setGoalModeState(state);
-		this.#suppressNextContinuation = false;
-		if (session.isStreaming) {
-			await session.sendGoalModeContext({ deliverAs: "steer" });
-		}
-	}
-
-	/** TUI `#exitGoalMode`: restore the pre-goal tool set. The runtime persists state. */
-	async #exit(options: { reason: "paused" | "dropped" | "completed" }): Promise<void> {
-		const session = this.#deps.session;
-		if (this.enabled && this.#previousTools) {
-			await session.setActiveToolsByName(this.#previousTools);
-		}
-		if (options.reason === "completed") {
-			const currentState = session.getGoalModeState();
-			session.sessionManager.appendModeChange("none");
-			session.sessionManager.appendCustomEntry("goal-completed", {
-				objective: currentState?.goal?.objective,
-				tokensUsed: currentState?.goal?.tokensUsed,
-				tokenBudget: currentState?.goal?.tokenBudget,
-				timeUsedSeconds: currentState?.goal?.timeUsedSeconds,
-			});
-		}
-		this.#previousTools = undefined;
-		this.#continuationTurnInFlight = false;
-		this.#cancelContinuation();
-	}
-
 	async startGuidedInterview(initial?: string): Promise<{ started: true }> {
-		const session = this.#deps.session;
-		this.#assertEnterAllowed();
-		const state = session.getGoalModeState();
-		if (state?.enabled) throw new Error("Goal mode is already active.");
-		if (state?.goal?.status === "paused") {
-			throw new Error("Resume the current goal first, or drop it before starting a guided goal.");
-		}
-		const enabledTools = session.getEnabledToolNames();
-		const previousTools = enabledTools.filter(name => name !== "goal");
-		this.#previousTools = previousTools;
-		if (!enabledTools.includes("goal")) {
-			await session.setActiveToolsByName([...previousTools, "goal"]);
-		}
+		const { session, goals } = this.#deps;
 		const objective = initial?.trim() || undefined;
-		const kickoff = prompt.render(guidedGoalInterviewPrompt, { initial: objective });
+		const kickoff = await goals.startGuided(objective ?? "", { queued: true });
 		try {
 			if (session.isStreaming) {
 				await session.followUp(kickoff, undefined, { synthetic: true });
@@ -268,177 +175,37 @@ export class RpcGoalModeController {
 			if (objective) session.startAutoTitleFrom(objective);
 			return { started: true };
 		} catch (error) {
-			await session.setActiveToolsByName(previousTools);
-			this.#previousTools = undefined;
+			await goals.abandonGuided();
 			throw error;
 		}
 	}
 
 	async setGoal(command: RpcSetGoalCommand): Promise<RpcGoalState> {
-		const session = this.#deps.session;
-		const objective = command.objective?.trim();
-
-		if (command.action === "pause") {
-			if (!this.enabled) throw new Error("No active goal to pause.");
-			await session.goalRuntime.pauseGoal();
-			await this.#exit({ reason: "paused" });
-			return this.state;
-		}
-		if (command.action === "resume") {
-			const state = session.getGoalModeState();
-			if (!state?.goal || state.enabled || state.goal.status !== "paused") {
-				throw new Error("No paused goal to resume.");
-			}
-			this.#assertEnterAllowed();
-			await this.#enter({ resume: true });
-			this.#scheduleContinuation();
-			return this.state;
-		}
-		if (command.action === "drop") {
-			const state = session.getGoalModeState();
-			if (!this.enabled && !state?.goal) throw new Error("No goal to drop.");
-			await session.goalRuntime.dropGoal();
-			await this.#exit({ reason: "dropped" });
-			return this.state;
-		}
-
-		if (objective) {
-			if (this.enabled) {
-				// TUI `#replaceGoalFromObjective`.
-				const state = await session.goalRuntime.replaceGoal({
-					objective,
-					tokenBudget: command.tokenBudget ?? undefined,
-				});
-				session.setGoalModeState(state);
-				this.#suppressNextContinuation = false;
+		const { session, goals, onError } = this.#deps;
+		let release: (() => void) | undefined;
+		let submitted = false;
+		try {
+			const { prompt: objective } = await goals.setGoal(command, held => {
+				release = held;
+			});
+			// 设置期间被宿主中止的目标已暂停，不再提交首轮。
+			if (objective && this.state.enabled) {
 				if (session.isStreaming) {
-					await session.sendGoalModeContext({ deliverAs: "steer" });
+					// 运行中的回合已收到新目标；它若恰在保留期间结束，那次续跑被扣住，这里补上。
+					release?.();
+					goals.continuationUnblocked();
 				} else {
-					this.#dispatchTurn(objective);
+					submitted = true;
+					void session
+						.prompt(objective, { streamingBehavior: "followUp", onPromptAdmitted: () => release?.() })
+						.catch(error => onError(error instanceof Error ? error : new Error(String(error))))
+						.finally(() => release?.());
 				}
-				return this.state;
-			}
-			const pausedState = session.getGoalModeState();
-			if (pausedState?.goal && !pausedState.enabled && pausedState.goal.status === "paused") {
-				throw new Error("Resume the current goal first, or drop it before setting a new objective.");
-			}
-			this.#assertEnterAllowed();
-			await this.#enter({ objective, tokenBudget: command.tokenBudget ?? undefined });
-			if (!session.isStreaming) {
-				// TUI `#startGoalFromObjective` submits the objective as the first turn.
-				this.#dispatchTurn(objective);
 			}
 			return this.state;
+		} finally {
+			if (!submitted) release?.();
 		}
-
-		if (command.tokenBudget !== undefined) {
-			// TUI `#handleGoalBudgetCommand`.
-			const state = session.getGoalModeState();
-			if (!this.enabled || !state?.enabled) throw new Error("No active goal.");
-			if (state.goal.status === "complete") throw new Error("Goal is already complete.");
-			const nextBudget = command.tokenBudget === null ? undefined : command.tokenBudget;
-			if (nextBudget !== undefined && (!Number.isInteger(nextBudget) || nextBudget <= 0)) {
-				throw new Error("Goal budget must be a positive integer or null.");
-			}
-			await session.goalRuntime.onBudgetMutated(nextBudget);
-			this.#suppressNextContinuation = false;
-			this.#scheduleContinuation();
-			return this.state;
-		}
-
-		throw new Error("set_goal requires an objective, a tokenBudget, or an action.");
-	}
-
-	/** Fire-and-forget a user turn; events stream like the `prompt` command. */
-	#dispatchTurn(text: string): void {
-		const session = this.#deps.session;
-		void session
-			.prompt(text, { streamingBehavior: "followUp" })
-			.catch(error => this.#deps.onError(error instanceof Error ? error : new Error(String(error))));
-	}
-
-	#cancelContinuation(): void {
-		if (this.#continuationTimer) {
-			clearTimeout(this.#continuationTimer);
-			this.#continuationTimer = undefined;
-		}
-	}
-
-	/**
-	 * TUI `#scheduleGoalContinuation`, RPC-adapted: gated on `"rpc"` in
-	 * `goal.continuationModes` (see class doc). The TUI's editor/pending-input
-	 * guards have no RPC counterpart; the busy guards map to
-	 * `isStreaming`/`isCompacting`/`hasPostPromptWork`.
-	 */
-	#scheduleContinuation(): void {
-		this.#cancelContinuation();
-		const session = this.#deps.session;
-		if (!cfgGoalContinuationModes.get(session.settings).includes("rpc")) return;
-		if (session.getPlanModeState()?.enabled) return;
-		if (this.#suppressNextContinuation) return;
-		const state = session.getGoalModeState();
-		if (!state?.enabled || state.goal.status !== "active") return;
-		const text = session.goalRuntime.buildContinuationPrompt();
-		if (!text) return;
-		this.#continuationTimer = setTimeout(() => {
-			this.#continuationTimer = undefined;
-			// Drop the tick when a turn started in the gap; the next agent_end
-			// reschedules (mirrors the TUI comment on its 800ms timer).
-			if (session.isStreaming || session.isCompacting || session.hasPostPromptWork) return;
-			if (this.#deps.continuationBlocked?.()) return;
-			const latest = session.getGoalModeState();
-			if (!latest?.enabled || latest.goal.status !== "active") return;
-			this.#continuationTurnInFlight = true;
-			// main.ts dispatches customType submissions through promptCustomMessage
-			// with followUp queueing; mirror it exactly.
-			void session
-				.promptCustomMessage(
-					{ customType: "goal-continuation", content: text, display: false, attribution: "agent" },
-					{ streamingBehavior: "followUp" },
-				)
-				.catch(error => this.#deps.onError(error instanceof Error ? error : new Error(String(error))));
-		}, 800);
-	}
-
-	/** TUI `#handleGoalSessionEvent`: tool restore on drop/complete + continuation scheduling. */
-	async handleSessionEvent(event: AgentSessionEvent): Promise<void> {
-		const session = this.#deps.session;
-		if (event.type === "agent_start") {
-			this.#turnHadToolCalls = false;
-			this.#cancelContinuation();
-			return;
-		}
-		if (event.type === "tool_execution_start") {
-			this.#turnHadToolCalls = true;
-			if (!this.#continuationTurnInFlight) {
-				this.#suppressNextContinuation = false;
-			}
-			return;
-		}
-		if (event.type === "message_start" && event.message.role === "user" && !event.message.synthetic) {
-			this.#suppressNextContinuation = false;
-			return;
-		}
-		if (event.type === "goal_updated") {
-			if (event.state?.goal?.status === "dropped") {
-				await this.#exit({ reason: "dropped" });
-				return;
-			}
-			if (!event.state?.enabled) {
-				this.#cancelContinuation();
-			}
-			return;
-		}
-		if (event.type !== "agent_end") return;
-		if (this.#continuationTurnInFlight) {
-			this.#suppressNextContinuation = !this.#turnHadToolCalls;
-			this.#continuationTurnInFlight = false;
-		}
-		if (session.getGoalModeState()?.mode === "exiting") {
-			await this.#exit({ reason: "completed" });
-			return;
-		}
-		this.#scheduleContinuation();
 	}
 }
 
