@@ -4063,6 +4063,7 @@ export async function runRpcMode(session: AgentSession, options: RpcModeOptions 
 					}
 					await btw.close();
 					inputGate.commitSessionChange(command);
+					orynTurns.refresh();
 					// Clearing can close a paused run without an agent_end for its prompts or settle subscribers.
 					promptResults.abortOpen();
 					void settleWatcher.check();
@@ -4161,6 +4162,7 @@ export async function runRpcMode(session: AgentSession, options: RpcModeOptions 
 				}
 				if (!result.data.cancelled) {
 					inputGate.commitSessionChange(command);
+					orynTurns.refresh();
 					if (rpcRuntimeOverriddenPaths.size > 0 && command.type !== "branch" && command.type !== "fork") {
 						for (const settingPath of rpcRuntimeOverriddenPaths) {
 							lookupSetting(settingPath)?.clearOverride(session.settings);
@@ -4284,6 +4286,7 @@ export async function runRpcMode(session: AgentSession, options: RpcModeOptions 
 				}
 				if (!result.cancelled) {
 					inputGate.commitSessionChange(command);
+					orynTurns.refresh();
 					// Opening the session that is already open switches nothing and leaves a live run
 					// going. Any real open (switch or new) changes the file, even when an aliased path
 					// reopens a transcript with the same id.

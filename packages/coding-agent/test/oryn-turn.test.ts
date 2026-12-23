@@ -11,6 +11,8 @@ import { RpcUserInputGate } from "@oh-my-pi/pi-coding-agent/modes/rpc/rpc-mode";
 class FakeSession {
 	isStreaming = false;
 	isRunActive = false;
+	sessionId = "s1";
+	readonly sessionManager = { getSessionId: () => this.sessionId };
 	#agent = new Set<(event: AgentEvent) => void>();
 	#run = new Set<(state: "running" | "idle") => void>();
 	readonly agent = {
@@ -165,6 +167,26 @@ describe("OrynTurns", () => {
 			expect(turns.next).toBeUndefined();
 			expect(turns.refuse(turn)?.code).toBe("turn_changed");
 			expect(turns.refuse(next)?.code).toBe("turn_changed");
+		});
+
+		test("排好的下一轮带进了另一个会话：旧会话迟到的中止取消不了它", () => {
+			const turn = endInto("a");
+			const before = turns.next?.id;
+			session.sessionId = "s2";
+			turns.refresh();
+			for (const stale of [turn, before]) expect(turns.refuse(stale)?.code).toBe("turn_changed");
+			expect(turns.next?.after).toBeUndefined();
+			expect(turns.refuse(turns.next?.id)).toBeUndefined();
+		});
+
+		test("回合刚结束就换了会话：针对它的中止不作用到新会话", () => {
+			const turn = begin();
+			session.run(false);
+			session.sessionId = "s2";
+			scheduled = { kind: "loop", key: "a" };
+			expect(turns.refuse(turn)).toBeDefined();
+			turns.yielded();
+			expect(turns.next?.after).toBeUndefined();
 		});
 
 		test("用户重新排上的续跑：迟到的中止取消不了，要带新的标识", () => {

@@ -47,6 +47,7 @@ export interface OrynTurnSession {
 	readonly isRunActive: boolean;
 	readonly agent: { subscribe(listener: (event: AgentEvent) => void): () => void };
 	subscribeRunState(listener: (state: "running" | "idle") => void): () => void;
+	readonly sessionManager: { getSessionId(): string };
 }
 
 export type OrynTurnRefusal = { code: "turn_changed" | "turn_ended"; message: string };
@@ -80,7 +81,7 @@ export class OrynTurns {
 	#hasInput = false;
 	#cancelInput: (() => void) | undefined;
 	/** 刚结束的回合；它的 `agent_end` 还没处理完，不知道接下来会不会自动续跑。 */
-	#ending: string | null = null;
+	#ending: { turn: string; sessionId: string } | null = null;
 	#next: (OrynNextTurn & { key: string }) | null = null;
 
 	constructor(
@@ -105,7 +106,7 @@ export class OrynTurns {
 			}
 			const ended = this.#turn;
 			this.settle();
-			if (this.#turn === null && ended !== null) this.#ending = ended;
+			if (this.#turn === null && ended !== null) this.#ending = { turn: ended, sessionId: this.#sessionId() };
 		});
 	}
 
@@ -146,7 +147,7 @@ export class OrynTurns {
 
 	/** 目标与循环都处理过 `agent_end` 之后调用：这时才知道这个回合之后有没有自动续跑。 */
 	yielded(): void {
-		const after = this.#ending ?? undefined;
+		const after = this.#ending?.sessionId === this.#sessionId() ? this.#ending.turn : undefined;
 		this.#ending = null;
 		this.#sync(after);
 	}
@@ -161,7 +162,7 @@ export class OrynTurns {
 		if (expected === undefined || expected === this.#turn) return undefined;
 		if (this.#turn === null) {
 			// 刚结束、还没轮到目标与循环排下一轮：这时的中止会让它们不再排
-			if (expected === this.#ending) return undefined;
+			if (expected === this.#ending?.turn && this.#ending.sessionId === this.#sessionId()) return undefined;
 			this.refresh();
 			if (this.#next === null)
 				return { code: "turn_ended", message: "The turn to stop has already ended; nothing was stopped." };
@@ -173,8 +174,10 @@ export class OrynTurns {
 	#sync(after: string | undefined): void {
 		if (this.#turn !== null) return;
 		const scheduled = this.#scheduled();
-		if (scheduled?.key === this.#next?.key) return;
-		this.#next = scheduled ? { id: this.#id(), kind: scheduled.kind, after, key: scheduled.key } : null;
+		// 换了会话，循环排好的下一轮就在新会话里执行：换标识、不再接在旧会话的回合之后，旧会话迟到的停止取消不了它
+		const key = scheduled && `${this.#sessionId()} ${scheduled.key}`;
+		if (key === this.#next?.key) return;
+		this.#next = scheduled && key ? { id: this.#id(), kind: scheduled.kind, after, key } : null;
 		const next = this.next;
 		this.#output({ type: "oryn_turn", turn: null, ...(next ? { next } : {}) });
 	}
@@ -186,6 +189,10 @@ export class OrynTurns {
 		this.#ending = null;
 		this.#next = null;
 		this.#output({ type: "oryn_turn", turn: this.#turn });
+	}
+
+	#sessionId(): string {
+		return this.#session.sessionManager.getSessionId();
 	}
 
 	#id(): string {
