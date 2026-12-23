@@ -2,6 +2,7 @@ import * as fs from "node:fs";
 import type { Writable } from "node:stream";
 import { isRecord, logger, TempDir, toError } from "@oh-my-pi/pi-utils";
 import type { BunFile } from "bun";
+import { OrynOutputLedger, orynResponseFits } from "./oryn-output-budget";
 
 const READ_BYTES = 64 * 1024;
 // Undelivered bytes on disk; fits a maximum (64 MiB) v2 logical frame, about 87 MiB of chunk lines.
@@ -110,6 +111,8 @@ export class RpcOutputWriter {
 	#closing = false;
 	/** Latest merged increment per stream, encoded, held back while output is backlogged. */
 	readonly #held = new Map<string, HeldDelta>();
+	/** Oryn: bytes of the current backlog by source, named when the limit is hit. */
+	readonly #ledger = new OrynOutputLedger();
 	readonly #maxSpoolBytes: number;
 	readonly #segmentBytes: number;
 	readonly #closeStallMs: number;
@@ -130,11 +133,33 @@ export class RpcOutputWriter {
 		process.once("exit", this.#onExit);
 	}
 
-	write(frames: Iterable<string>): void {
+	write(frames: Iterable<string>, source = "other"): void {
 		if (this.#failure || this.#closing) return;
 		try {
 			this.#releaseHeld();
-			this.#emit(frames);
+			this.#emit(frames, source);
+		} catch (error) {
+			this.#fail(error);
+		}
+	}
+
+	/**
+	 * Oryn: writes a command response. One too large for the current backlog is replaced by `overflow`'s frames
+	 * instead of failing the output, which would end the process.
+	 */
+	writeResponse(
+		frames: Iterable<string>,
+		source: string,
+		overflow: (bytes: number, undelivered: number) => Iterable<string>,
+	): void {
+		if (this.#failure || this.#closing) return;
+		try {
+			this.#releaseHeld();
+			const lines = [...frames];
+			let bytes = 0;
+			for (const line of lines) bytes += Buffer.byteLength(line);
+			const fits = orynResponseFits(bytes, this.#unread, this.#maxSpoolBytes);
+			this.#emit(fits ? lines : overflow(bytes, this.#unread), source);
 		} catch (error) {
 			this.#fail(error);
 		}
@@ -158,13 +183,13 @@ export class RpcOutputWriter {
 			}
 			if (held) {
 				this.#held.delete(update.key);
-				this.#emit(held.lines);
+				this.#emit(held.lines, "stream_delta");
 			}
 			if (this.#backlogged) {
 				const { type, contentIndex, delta } = update;
 				this.#held.set(update.key, { type, contentIndex, delta, lines: update.encode(delta) });
 			} else {
-				this.#emit(update.encode(update.delta));
+				this.#emit(update.encode(update.delta), "stream_delta");
 			}
 		} catch (error) {
 			this.#fail(error);
@@ -200,18 +225,18 @@ export class RpcOutputWriter {
 		return this.#blocked || this.#pumping || this.#spools.length > 0;
 	}
 
-	#emit(frames: Iterable<string>): void {
+	#emit(frames: Iterable<string>, source: string): void {
 		for (const line of frames) {
 			// A write callback can fail the output mid-batch; nothing after that may be spooled.
 			if (this.#failure) return;
-			if (this.#backlogged) this.#append(line);
+			if (this.#backlogged) this.#append(line, source);
 			else this.#write(line);
 		}
 	}
 
 	#releaseHeld(): void {
 		if (this.#held.size === 0) return;
-		for (const held of this.#held.values()) this.#emit(held.lines);
+		for (const held of this.#held.values()) this.#emit(held.lines, "stream_delta");
 		this.#held.clear();
 	}
 
@@ -228,11 +253,14 @@ export class RpcOutputWriter {
 		});
 	}
 
-	#append(line: string): void {
+	#append(line: string, source: string): void {
 		const bytes = Buffer.from(line);
 		// Check before allocating or writing: a frame over the limit is never partly spooled.
 		if (bytes.length > this.#maxSpoolBytes - this.#unread)
-			throw new Error(`RPC output spool limit of ${this.#maxSpoolBytes} undelivered bytes exceeded`);
+			throw new Error(
+				`RPC output spool limit of ${this.#maxSpoolBytes} undelivered bytes exceeded by ${source} (${bytes.length} bytes); backlog: ${this.#ledger.summary()}`,
+			);
+		this.#ledger.add(source, bytes.length);
 		let spool = this.#spools.at(-1);
 		if (!spool || spool.written >= this.#segmentBytes) {
 			const dir = TempDir.createSync("omp-rpc-output-");
@@ -308,6 +336,7 @@ export class RpcOutputWriter {
 		const index = this.#spools.indexOf(spool);
 		if (index < 0) return;
 		this.#spools.splice(index, 1);
+		if (this.#spools.length === 0) this.#ledger.clear();
 		this.#unread -= spool.written - spool.read;
 		try {
 			fs.closeSync(spool.fd);
