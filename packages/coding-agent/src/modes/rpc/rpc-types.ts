@@ -314,6 +314,9 @@ export type RpcCommand =
 			toLane?: "steering" | "followUp";
 	  }
 	| { id?: string; type: "queue_clear"; lane?: "steering" | "followUp" }
+	// Oryn: a running subagent's own queue (messages from steer_subagent it hasn't read yet).
+	| { id?: string; type: "get_subagent_queue"; subagentId: string }
+	| { id?: string; type: "subagent_queue_remove"; subagentId: string; queueId: string }
 
 	// Compaction
 	| { id?: string; type: "compact"; customInstructions?: string }
@@ -1440,6 +1443,15 @@ export interface RpcGetQueueResult {
 /** Result of a `queue_edit` command. Unknown/read-only ids produce an error response. */
 export interface RpcQueueEditResult {
 	updated: true;
+}
+
+/**
+ * Oryn: result of `subagent_queue_remove`. `removed`: the model will not read it (repeating the call
+ * answers the same). `taken`: it was listed by
+ * `get_subagent_queue` and has left the queue since; nothing changed. `unknown`: no such id was ever listed.
+ */
+export interface RpcSubagentQueueRemoveResult {
+	status: "removed" | "taken" | "unknown";
 }
 
 /** Result of a `queue_remove` command. Unknown ids produce an error response instead. */
@@ -2941,6 +2953,20 @@ export type RpcResponse =
 			command: "cancel_subagent";
 			success: true;
 			data: { cancelled: boolean };
+	  }
+	| {
+			id?: string;
+			type: "response";
+			command: "get_subagent_queue";
+			success: true;
+			data: RpcGetQueueResult;
+	  }
+	| {
+			id?: string;
+			type: "response";
+			command: "subagent_queue_remove";
+			success: true;
+			data: RpcSubagentQueueRemoveResult;
 	  }
 	| { id?: string; type: "response"; command: "steer_subagent"; success: true }
 	| {

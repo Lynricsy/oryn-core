@@ -321,6 +321,7 @@ import { OrynPlanModelController } from "./oryn-plan-model";
 import { createOrynPlanExecutionTiers } from "./oryn-plan-tiers";
 import { findRpcResumeFile, OrynPreciseModeController } from "./oryn-precise";
 import { handleOrynRegisterSecret, handleOrynUnregisterSecret } from "./oryn-secrets";
+import { orynGetSubagentQueue, orynSubagentQueueRemove } from "./oryn-subagent-queue";
 import { OrynShellPseudoProjector } from "./oryn-shell-pseudo";
 import { OrynToolExecutor } from "./oryn-tool-exec";
 import {
@@ -5321,6 +5322,22 @@ export async function runRpcMode(session: AgentSession, options: RpcModeOptions 
 
 			case "queue_clear": {
 				return success(id, "queue_clear", applyRpcQueueClear(session, command.lane));
+			}
+
+			case "get_subagent_queue":
+			case "subagent_queue_remove": {
+				if (!subagentRegistry) return error(id, command.type, "Subagent event bus is unavailable");
+				try {
+					return command.type === "get_subagent_queue"
+						? success(id, command.type, orynGetSubagentQueue(subagentRegistry, command.subagentId))
+						: success(
+								id,
+								command.type,
+								orynSubagentQueueRemove(subagentRegistry, command.subagentId, command.queueId),
+							);
+				} catch (err) {
+					return error(id, command.type, err instanceof Error ? err.message : String(err));
+				}
 			}
 
 			// =================================================================
