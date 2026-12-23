@@ -320,6 +320,7 @@ import { OrynPlanModelController } from "./oryn-plan-model";
 import { createOrynPlanExecutionTiers } from "./oryn-plan-tiers";
 import { findRpcResumeFile, OrynPreciseModeController } from "./oryn-precise";
 import { handleOrynRegisterSecret, handleOrynUnregisterSecret } from "./oryn-secrets";
+import { orynBackloggedResponse } from "./oryn-output-budget";
 import { OrynShellPseudoProjector } from "./oryn-shell-pseudo";
 import { OrynToolExecutor } from "./oryn-tool-exec";
 import {
@@ -2403,6 +2404,8 @@ export async function runRpcMode(session: AgentSession, options: RpcModeOptions 
 	let dictationBridge: RpcDictationBridge | undefined = undefined;
 	const outputWriter = new RpcOutputWriter(stdout, failure => {
 		logger.error("RPC output delivery failed", { error: String(failure) });
+		// Oryn: orbd shows the stderr tail in the crash notice; without it the exit looks causeless.
+		process.stderr.write(`RPC output delivery failed: ${failure.message}\n`);
 		dictationBridge?.dispose();
 		void session
 			.dispose()
@@ -2413,7 +2416,14 @@ export async function runRpcMode(session: AgentSession, options: RpcModeOptions 
 	const output = (obj: RpcResponse | RpcExtensionUIRequest | object) => {
 		const delta = streamDeltaOf(obj, encodeFrames);
 		if (delta) outputWriter.writeDelta(delta);
-		else outputWriter.write(frameEncoder.encodeFrames(obj));
+		else if (isRecord(obj) && obj.type === "response" && typeof obj.command === "string") {
+			const { id, command } = obj;
+			outputWriter.writeResponse(encodeFrames(obj), `response:${command}`, (bytes, undelivered) => {
+				logger.warn("RPC response dropped: output backlogged", { command, bytes, undelivered });
+				return encodeFrames(orynBackloggedResponse({ id, command }, bytes, undelivered));
+			});
+		} else
+			outputWriter.write(encodeFrames(obj), isRecord(obj) && typeof obj.type === "string" ? obj.type : undefined);
 		if (isRecord(obj) && obj.type === "response" && obj.command === "negotiate_protocol" && obj.success === true)
 			frameEncoder.setProtocolVersion(2);
 	};
