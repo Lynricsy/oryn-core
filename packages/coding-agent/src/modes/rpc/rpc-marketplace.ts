@@ -118,9 +118,18 @@ export function classifyPluginActivation(
  */
 export async function applyRpcMarketplaceAction(
 	session: AgentSession,
-	command: { action: RpcMarketplaceAction; marketplace?: string; plugin?: string; source?: string },
+	command: {
+		action: RpcMarketplaceAction;
+		marketplace?: string;
+		plugin?: string;
+		source?: string;
+		scope?: "user" | "project";
+	},
 ): Promise<RpcMarketplaceActionResult> {
 	try {
+		if (command.scope !== undefined && command.scope !== "user" && command.scope !== "project") {
+			return { ok: false, error: `Invalid scope "${String(command.scope)}": expected "user" or "project".` };
+		}
 		// Validate the source form BEFORE building the manager (which probes the
 		// fs): classifySource rejects bare names with guidance
 		// ("Did you mean './x' (local) or 'owner/repo' (GitHub)?").
@@ -156,19 +165,23 @@ export async function applyRpcMarketplaceAction(
 				if (!command.plugin?.trim()) return { ok: false, error: "Missing `plugin` for install." };
 				if (!command.marketplace?.trim()) return { ok: false, error: "Missing `marketplace` for install." };
 				const before = await capturePluginActivationState(cwd);
-				await manager.installPlugin(command.plugin, command.marketplace);
+				await manager.installPlugin(
+					command.plugin,
+					command.marketplace,
+					command.scope ? { scope: command.scope } : undefined,
+				);
 				const after = await capturePluginActivationState(cwd);
 				return { ok: true, activation: classifyPluginActivation(before, after) };
 			}
 			case "uninstall": {
 				const before = await capturePluginActivationState(cwd);
-				await manager.uninstallPlugin(resolvePluginId(command.plugin, command.marketplace));
+				await manager.uninstallPlugin(resolvePluginId(command.plugin, command.marketplace), command.scope);
 				const after = await capturePluginActivationState(cwd);
 				return { ok: true, activation: classifyPluginActivation(before, after) };
 			}
 			case "upgrade": {
 				const before = await capturePluginActivationState(cwd);
-				await manager.upgradePlugin(resolvePluginId(command.plugin, command.marketplace));
+				await manager.upgradePlugin(resolvePluginId(command.plugin, command.marketplace), command.scope);
 				const after = await capturePluginActivationState(cwd);
 				return { ok: true, activation: classifyPluginActivation(before, after) };
 			}

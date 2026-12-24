@@ -1692,6 +1692,15 @@ export class MCPManager implements MCPManagerApi {
 	}
 
 	/**
+	 * Last connection failure message recorded for `name` (cleared automatically
+	 * when the server connects or disconnects). Used by RPC snapshots so clients
+	 * can surface actionable diagnostics and detect dynamic 401 OAuth challenges.
+	 */
+	getLastConnectError(name: string): string | undefined {
+		return this.#lastConnectErrors.get(name);
+	}
+
+	/**
 	 * Get the preserved (pre-auth) config for a known server — whether currently
 	 * connected or merely discovered (a connect was attempted but may have failed,
 	 * e.g. an OAuth server that has not been authorized yet). Mirrors the
@@ -2043,6 +2052,8 @@ export class MCPManager implements MCPManagerApi {
 		this.#pendingReconnections.delete(name);
 		this.#sources.delete(name);
 		this.#serverConfigs.delete(name);
+		this.#lastConnectErrors.delete(name);
+		this.#builtinDrops.delete(name);
 		this.#pendingResourceRefresh.delete(name);
 		this.#pendingReloads.delete(name);
 		this.#ready.delete(name);
@@ -2110,6 +2121,7 @@ export class MCPManager implements MCPManagerApi {
 		this.#pendingReconnections.clear();
 		this.#pendingResourceRefresh.clear();
 		this.#sources.clear();
+		this.#lastConnectErrors.clear();
 		this.#builtinDrops.clear();
 		// The next connect (`/mcp reload` rediscovery) runs every `!command` again.
 		for (const config of this.#serverConfigs.values()) invalidateCommandValues(config);

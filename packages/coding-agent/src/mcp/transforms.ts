@@ -14,6 +14,7 @@
 import * as path from "node:path";
 import type { MCPServer } from "../capability/mcp";
 import type { SourceMeta } from "../capability/types";
+import type { MCPServerConfig } from "./types";
 import type { Settings } from "../config/settings";
 import { cfgEvalJs } from "../eval/settings";
 import { cfgMcpBuiltinTransforms } from "./settings";
@@ -48,6 +49,8 @@ export interface MCPDroppedServer {
 	reason: string;
 	/** Where the dropped entry was configured. */
 	source: SourceMeta;
+	/** Preserved server config so RPC projections keep transport/url/command metadata for non-native drops. */
+	config?: MCPServerConfig;
 }
 
 /**

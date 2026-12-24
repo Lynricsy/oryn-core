@@ -546,6 +546,89 @@ function expandEnvVars(value: string, extraEnv?: Record<string, string>): string
 	});
 }
 
+const PLUGIN_PLACEHOLDER_ENV_VARS = new Set([
+	"CLAUDE_PLUGIN_ROOT",
+	"OMP_PLUGIN_ROOT",
+	"PLUGIN_ROOT",
+	"PLUGIN_DATA",
+	"SKILL_DIR",
+]);
+
+/**
+ * Collect sorted unique `${VAR}` placeholder names referenced in `obj` that
+ * have no fallback (`:-default`) and are not currently set in `extraEnv` or
+ * the ambient environment. Uses the same own-property/string lookup as
+ * {@link expandEnvVars} so prototype keys never falsely resolve.
+ */
+export function collectMissingEnvVars(obj: unknown, extraEnv?: Record<string, string>): string[] {
+	const missing = new Set<string>();
+	const visit = (value: unknown): void => {
+		if (typeof value === "string") {
+			for (const match of value.matchAll(/\$\{([^}:]+)(?::-([^}]*))?\}/g)) {
+				const varName = match[1];
+				const defaultValue = match[2];
+				if (!varName || defaultValue !== undefined || PLUGIN_PLACEHOLDER_ENV_VARS.has(varName)) continue;
+				const envValue = lookupEnvValue(varName, extraEnv);
+				if (envValue === undefined || envValue === "") {
+					missing.add(varName);
+				}
+			}
+			return;
+		}
+		if (Array.isArray(value)) {
+			for (const item of value) visit(item);
+			return;
+		}
+		if (value !== null && typeof value === "object") {
+			for (const entry of Object.values(value as Record<string, unknown>)) {
+				visit(entry);
+			}
+		}
+	};
+	visit(obj);
+	return Array.from(missing).sort();
+}
+
+/**
+ * Config-aware wrapper over {@link collectMissingEnvVars} for MCP server
+ * definitions: skips fields marked literal/origin-locked so literal `${...}`
+ * values in Agent Plugin or already-expanded Claude Plugin configs never
+ * produce false missing-env warnings.
+ */
+export function collectMissingMcpEnvVars(
+	config: {
+		url?: string;
+		command?: string;
+		args?: string[];
+		cwd?: string;
+		env?: Record<string, string>;
+		envPolicy?: "expand" | "literal";
+		envLiteralKeys?: string[];
+		headers?: Record<string, string>;
+		headerPolicy?: "expand" | "origin-locked";
+	},
+	extraEnv?: Record<string, string>,
+): string[] {
+	const literalEnvKeys = new Set(config.envLiteralKeys ?? []);
+	let filteredEnv: Record<string, string> | undefined;
+	if (config.env && config.envPolicy !== "literal") {
+		const entries = Object.entries(config.env).filter(([k]) => !literalEnvKeys.has(k));
+		if (entries.length > 0) filteredEnv = Object.fromEntries(entries);
+	}
+	const filteredHeaders = config.headerPolicy === "origin-locked" ? undefined : config.headers;
+	return collectMissingEnvVars(
+		{
+			url: config.url,
+			command: config.command,
+			args: config.args,
+			cwd: config.cwd,
+			env: filteredEnv,
+			headers: filteredHeaders,
+		},
+		extraEnv,
+	);
+}
+
 /**
  * Recursively expand environment variables in an object.
  */

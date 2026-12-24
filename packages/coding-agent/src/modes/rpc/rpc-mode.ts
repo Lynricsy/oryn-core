@@ -221,6 +221,7 @@ import {
 	applyRpcMcpReauth,
 	applyRpcMcpReauthCancel,
 	applyRpcMcpTest,
+	applyRpcMcpUpdate,
 	type RpcMcpOAuthUi,
 	RpcMcpReauthBusyError,
 } from "./rpc-mcp-extra";
@@ -860,6 +861,7 @@ const BACKGROUND_COMMANDS: ReadonlySet<string> = new Set<RpcCommand["type"]>([
 	"marketplace_action",
 	"mcp_action",
 	"mcp_add",
+	"mcp_update",
 	"reload_plugins",
 	"reload",
 	"set_api_key",
@@ -7462,6 +7464,21 @@ export async function runRpcMode(session: AgentSession, options: RpcModeOptions 
 					return success(id, "mcp_add", result);
 				} catch (err: unknown) {
 					return error(id, "mcp_add", err instanceof Error ? err.message : String(err));
+				}
+			}
+
+			case "mcp_update": {
+				try {
+					const result = await applyRpcMcpUpdate(
+						session,
+						command.name,
+						command.config,
+						command.scope,
+						command.targetName,
+					);
+					return success(id, "mcp_update", result);
+				} catch (err: unknown) {
+					return error(id, "mcp_update", err instanceof Error ? err.message : String(err));
 				}
 			}
 

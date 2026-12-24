@@ -663,6 +663,15 @@ export type RpcCommand =
 			config: RpcMcpServerInput;
 			scope?: "user" | "project";
 	  }
+	| {
+			id?: string;
+			type: "mcp_update";
+			name: string;
+			config: RpcMcpServerInput;
+			scope?: "user" | "project";
+			/** Optional new server name for atomic add-first rename. */
+			targetName?: string;
+	  }
 	| { id?: string; type: "mcp_test"; name?: string; config?: RpcMcpServerInput }
 	| { id?: string; type: "mcp_reauth"; name: string }
 	| { id?: string; type: "mcp_reauth_cancel"; name: string }
@@ -678,6 +687,8 @@ export type RpcCommand =
 			marketplace?: string;
 			plugin?: string;
 			source?: string;
+			/** Install/uninstall/upgrade scope (defaults to "user"). */
+			scope?: "user" | "project";
 	  }
 	| { id?: string; type: "debug"; params: DebugParams }
 	| { id?: string; type: "collab_start"; relayUrl?: string; view?: boolean }
@@ -1835,9 +1846,7 @@ export interface RpcMcpServerInfo {
 	/** Configured URL (http/sse transports only). */
 	url?: string;
 	/**
-	 * Last connection error for this server. Currently always omitted: the MCP
-	 * manager surfaces connection failures through transient status events, not
-	 * a queryable per-server error store.
+	 * Last connection error for this server (populated when not connected).
 	 */
 	lastError?: string;
 	/** Configured `process.platform` restriction when present in the server config. */
@@ -1846,11 +1855,18 @@ export interface RpcMcpServerInfo {
 	platformSkipped?: boolean;
 	/** Human-readable reason when skipped by platform filter. */
 	platformReason?: string;
+	/** True when discovery skipped this server because a built-in OMP capability already covers it (e.g. Exa, browser). */
+	builtinSkipped?: boolean;
+	/** Human-readable reason when skipped by a built-in filter or transform. */
+	builtinReason?: string;
+	/** Sorted `${VAR}` environment variables referenced by the config that are currently unset. */
+	missingEnvVars?: string[];
 	/**
-	 * OAuth credential state derived from the config and stored credentials:
-	 * "none" (no OAuth configured), "authorized" (usable credential or static
-	 * Authorization header), "expired" (stored credential past its expiry),
-	 * "required" (OAuth configured but no usable credential stored).
+	 * OAuth credential state derived from the config, stored credentials, and
+	 * recent 401/OAuth connection errors: "none" (no OAuth configured/detected),
+	 * "authorized" (usable credential or static Authorization header), "expired"
+	 * (stored credential past its expiry), "required" (OAuth configured or
+	 * dynamically challenged via HTTP 401 with no usable credential stored).
 	 */
 	authState?: "none" | "authorized" | "expired" | "required";
 }
@@ -1951,6 +1967,12 @@ export interface RpcMcpServerInput {
 /** Result of `mcp_add`: the refreshed live view of the just-added server. */
 export interface RpcMcpAddResult {
 	added: true;
+	server: RpcMcpServerInfo;
+}
+
+/** Result of `mcp_update`: the refreshed live view of the updated/renamed server. */
+export interface RpcMcpUpdateResult {
+	updated: true;
 	server: RpcMcpServerInfo;
 }
 
@@ -3962,6 +3984,13 @@ export type RpcResponse =
 			command: "mcp_add";
 			success: true;
 			data: RpcMcpAddResult;
+	  }
+	| {
+			id?: string;
+			type: "response";
+			command: "mcp_update";
+			success: true;
+			data: RpcMcpUpdateResult;
 	  }
 	| {
 			id?: string;
