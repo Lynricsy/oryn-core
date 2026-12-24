@@ -15,8 +15,8 @@ import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manage
 // containing "slow" streams one chunk, then waits for its abort signal, where it writes
 // `btw-aborted` and emits a late chunk that must never reach the host; "fail" rejects;
 // a question containing "steer" answers with an `<inject>` block only when its prompt carries the
-// btw.inject steering instruction (`BTW_INJECT=1` turns the setting on); any other prompt carrying
-// the `</inject>` instruction (checked before "fail" because its example mentions a failing build)
+// btw.inject steering instruction (`btw.inject` defaults to on; `BTW_INJECT_SETTING=0` turns it off,
+// `BTW_INJECT=1` forces it on); a question containing "tell it" with the `</inject>` instruction
 // answers with a steering block; anything else streams two chunks naming the number of replayed context messages.
 const cwd = process.cwd();
 const authStorage = await AuthStorage.create(path.join(cwd, "auth.db"));
