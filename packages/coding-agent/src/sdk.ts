@@ -6476,8 +6476,14 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 			providerPromptCacheKeySource,
 			advisorTools,
 			// /btw side turns read through their own slate, named as their own agent to extensions and approvals.
+			// A session limited to named tools limits its side turns to them too.
 			sideTools: {
-				names: advisorTools.names,
+				names: () => {
+					const names = advisorTools.names();
+					if (!restrictToolNames) return names;
+					const allowed = new Set(normalizeToolNames(options.toolNames ?? []));
+					return names.filter(name => allowed.has(name));
+				},
 				create: granted => advisorTools.create(granted, sideTurnAgent),
 			},
 			sideGetToolContext: toolCall => toolContextStore.getContext(toolCall),
