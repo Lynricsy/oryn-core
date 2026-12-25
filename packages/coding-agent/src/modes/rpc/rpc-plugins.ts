@@ -64,20 +64,24 @@ async function findRpcPlugin(
 	manager: PluginManager,
 	pluginId: string,
 	cwd: string,
+	scope?: "user" | "project",
 ): Promise<InstalledPlugin | undefined> {
 	if (!pluginId.trim()) return undefined;
 	const name = pluginNameFromId(pluginId);
 	const plugins = await manager.list();
 	const npmPlugin = plugins.find(plugin => plugin.name === pluginId) ?? plugins.find(plugin => plugin.name === name);
-	if (npmPlugin) return npmPlugin;
+	if (npmPlugin && !scope) return npmPlugin;
 
 	// PluginManager intentionally omits marketplace-created runtime symlinks
 	// from list() to avoid duplicate inventory rows. Resolve those rows from
 	// the installed registry and their cached package manifest instead.
 	const marketplace = await createDomainMarketplaceManager(cwd);
-	const summary = (await marketplace.listInstalledPlugins()).find(candidate => candidate.id === pluginId);
+	const installedList = await marketplace.listInstalledPlugins();
+	const summary = scope
+		? installedList.find(candidate => candidate.id === pluginId && candidate.scope === scope)
+		: installedList.find(candidate => candidate.id === pluginId);
 	const entry = summary?.entries[0];
-	if (!entry) return undefined;
+	if (!entry) return scope === "project" ? undefined : npmPlugin;
 	const pkg = (await Bun.file(`${entry.installPath}/package.json`).json()) as {
 		name?: string;
 		version?: string;
@@ -87,9 +91,13 @@ async function findRpcPlugin(
 	const manifest = pkg.omp ?? pkg.pi;
 	if (!manifest) return undefined;
 	const packageName = pkg.name?.trim() || name;
-	const effective = (await getEnabledPlugins(cwd)).find(
-		plugin => plugin.path === entry.installPath || plugin.name === packageName,
-	);
+	const entryEnabled = entry.enabled !== false;
+	const effective = entryEnabled
+		? (await getEnabledPlugins(cwd)).find(
+				plugin =>
+					plugin.path === entry.installPath || (plugin.name === packageName && plugin.scope === summary.scope),
+			)
+		: undefined;
 	if (effective) return effective;
 	return {
 		name: packageName,
@@ -97,7 +105,7 @@ async function findRpcPlugin(
 		path: entry.installPath,
 		manifest: { ...manifest, version: pkg.version ?? entry.version },
 		enabledFeatures: await manager.getEnabledFeatures(packageName),
-		enabled: entry.enabled !== false,
+		enabled: entryEnabled,
 	};
 }
 
@@ -127,9 +135,13 @@ function redactPluginSettingsSchema(
  * merged over user). Secret values are represented only by their key in
  * `configuredKeys`; raw credentials never cross the RPC boundary.
  */
-export async function buildRpcPluginDetail(session: AgentSession, pluginId: string): Promise<RpcPluginDetail> {
+export async function buildRpcPluginDetail(
+	session: AgentSession,
+	pluginId: string,
+	scope?: "user" | "project",
+): Promise<RpcPluginDetail> {
 	const manager = new PluginManager(session.sessionManager.getCwd());
-	const plugin = await findRpcPlugin(manager, pluginId, session.sessionManager.getCwd());
+	const plugin = await findRpcPlugin(manager, pluginId, session.sessionManager.getCwd(), scope);
 	if (!plugin) {
 		throw new Error(`Plugin "${pluginId}" not found.`);
 	}
@@ -161,11 +173,12 @@ export async function applyRpcSetPluginFeatures(
 	session: AgentSession,
 	pluginId: string,
 	features: string[],
+	scope?: "user" | "project",
 ): Promise<RpcPluginMutationResult> {
 	try {
 		const cwd = session.sessionManager.getCwd();
 		const manager = new PluginManager(cwd);
-		const plugin = await findRpcPlugin(manager, pluginId, cwd);
+		const plugin = await findRpcPlugin(manager, pluginId, cwd, scope);
 		if (!plugin) return { ok: false, error: `Plugin "${pluginId}" not found.` };
 		const before = await capturePluginActivationState(cwd);
 		await manager.setEnabledFeatures(plugin.name, features, {
@@ -190,11 +203,12 @@ export async function applyRpcSetPluginSetting(
 	pluginId: string,
 	key: string,
 	value: unknown,
+	scope?: "user" | "project",
 ): Promise<RpcPluginMutationResult> {
 	try {
 		if (!key.trim()) return { ok: false, error: "Setting key cannot be empty" };
 		const manager = new PluginManager(session.sessionManager.getCwd());
-		const plugin = await findRpcPlugin(manager, pluginId, session.sessionManager.getCwd());
+		const plugin = await findRpcPlugin(manager, pluginId, session.sessionManager.getCwd(), scope);
 		if (!plugin) return { ok: false, error: `Plugin "${pluginId}" not found.` };
 		const schema = plugin.manifest.settings?.[key];
 		if (plugin.manifest.settings !== undefined && !schema) {
@@ -221,11 +235,12 @@ export async function applyRpcDeletePluginSetting(
 	session: AgentSession,
 	pluginId: string,
 	key: string,
+	scope?: "user" | "project",
 ): Promise<RpcPluginMutationResult> {
 	try {
 		if (!key.trim()) return { ok: false, error: "Setting key cannot be empty" };
 		const manager = new PluginManager(session.sessionManager.getCwd());
-		const plugin = await findRpcPlugin(manager, pluginId, session.sessionManager.getCwd());
+		const plugin = await findRpcPlugin(manager, pluginId, session.sessionManager.getCwd(), scope);
 		if (!plugin) return { ok: false, error: `Plugin "${pluginId}" not found.` };
 		await manager.deletePluginSetting(plugin.name, key);
 		return { ok: true };

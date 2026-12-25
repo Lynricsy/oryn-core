@@ -106,6 +106,16 @@ export class RpcLoopController {
 		return this.#enabled;
 	}
 
+	/** Captured loop prompt, if any; intentionally omitted from `get_state.loop` and `loop_updated`. */
+	get prompt(): string | undefined {
+		return this.#prompt;
+	}
+
+	/** Monotonic counter bumped whenever loop state/prompt/config changes; used for async staleness checks. */
+	get generation(): number {
+		return this.#generation;
+	}
+
 	/** The state reported in `get_state.loop` and `loop_updated`; `null` when off. */
 	get state(): RpcLoopState | null {
 		if (!this.#enabled) return null;
@@ -167,6 +177,57 @@ export class RpcLoopController {
 		this.#sessionId = this.#session.sessionManager.getSessionId();
 		this.#waitForPrompt();
 		return { message: "Loop mode enabled.", prompt: parsed.prompt };
+	}
+
+	/**
+	 * Declaratively enables or reconfigures loop mode for `set_loop_mode({ enabled: true, args })`.
+	 * Unlike `/loop` ({@link command}), never toggles an active loop off. On an already-enabled loop,
+	 * supplying a limit or condition replaces the limit/condition pair together, while omitting both
+	 * preserves the active limit and condition.
+	 */
+	configure(args: string, options?: { queued?: boolean }): LoopCommandResult {
+		const trimmed = args.trim();
+		if (trimmed.toLowerCase() === "off") {
+			return { error: "Use enabled: false to disable loop mode." };
+		}
+		const parsed = parseLoopArgs(trimmed);
+		if (typeof parsed === "string") return { error: parsed };
+		if (parsed.prompt && this.#session.isStreaming && !options?.queued) {
+			return { error: "The agent is busy. Send the command with a streamingBehavior, or wait for the turn to end." };
+		}
+		if (cfgLoopMode.get(this.#session.settings) === "reset") return { error: RESET_UNSUPPORTED };
+
+		if (!this.#enabled) {
+			this.#enabled = true;
+			this.#limit = createLoopLimitRuntime(parsed.limit);
+			this.#condition = parsed.condition;
+			this.#sessionId = this.#session.sessionManager.getSessionId();
+			this.#waitForPrompt();
+			return { message: "Loop mode enabled.", prompt: parsed.prompt };
+		}
+
+		const hasConfigUpdate = parsed.limit !== undefined || parsed.condition !== undefined;
+		if (!hasConfigUpdate && !parsed.prompt) {
+			return { message: "Loop mode enabled." };
+		}
+
+		const wasScheduled = this.#iterationScheduled;
+		if (hasConfigUpdate) {
+			this.#limit = createLoopLimitRuntime(parsed.limit);
+			this.#condition = parsed.condition;
+		}
+		if (parsed.prompt) {
+			this.#waitForPrompt();
+			if (wasScheduled) this.#hooks.onIterationDropped();
+			return { prompt: parsed.prompt };
+		}
+		this.#invalidate();
+		this.#emit();
+		if (wasScheduled) {
+			if (!this.#paused && this.#prompt !== undefined) this.#scheduleIteration();
+			else this.#hooks.onIterationDropped();
+		}
+		return { message: "Loop mode updated." };
 	}
 
 	/**

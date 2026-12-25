@@ -8,20 +8,13 @@ use std::{
 
 /// Whether an older omp build holds `path` by binding its abstract-socket
 /// name. `connect(2)` resolves the name without binding it. An LSM or seccomp
-/// policy can refuse that connect, or the `AF_UNIX` socket itself
-/// (`EACCES`/`EPERM`); the probe then cannot tell, and reads the name as not
-/// bound so a sandboxed process can still take leases (accepting that it may
-/// miss an older build outside the sandbox).
+/// policy can refuse the socket or that connect (`EACCES`/`EPERM`); the probe
+/// then cannot tell, and reads the name as not bound so a sandboxed process can
+/// still take leases (accepting that it may miss an older build outside the
+/// sandbox).
 pub fn is_bound(path: &str) -> io::Result<bool> {
 	let address = SocketAddr::from_abstract_name(super::memory_lock_name(path).as_bytes())?;
-	// Oryn: the coordination-host sandbox denies `socket(AF_UNIX)` with EPERM
-	// (ORYN.md).
-	let socket = match UnixDatagram::unbound() {
-		Ok(socket) => socket,
-		Err(error) if error.kind() == io::ErrorKind::PermissionDenied => return Ok(false),
-		Err(error) => return Err(error),
-	};
-	match socket.connect_addr(&address) {
+	match UnixDatagram::unbound().and_then(|socket| socket.connect_addr(&address)) {
 		Ok(()) => Ok(true),
 		Err(error)
 			if matches!(

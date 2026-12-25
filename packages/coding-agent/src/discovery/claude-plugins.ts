@@ -561,6 +561,7 @@ async function resolveMarketplaceEnv(
 		const final = expandEnvVarsDeep(rawValue, {
 			CLAUDE_PLUGIN_ROOT: rootPath,
 			OMP_PLUGIN_ROOT: rootPath,
+			PLUGIN_ROOT: rootPath,
 		}) as string;
 		if (final !== rawValue) literalKeys.push(key);
 		resolved[key] = final;

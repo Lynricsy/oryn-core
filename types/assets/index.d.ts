@@ -67,6 +67,34 @@ declare module "*.generated.js" {
 	export default content;
 }
 
+// Eval prelude and touch-hook scripts imported as text (`with { type: "text" }`):
+// bun-types 1.5+ types `with { type: "text" }` only under TS >= 7.1, so declare
+// these narrow paths here for `tsc` and pre-1.5 `bun check`.
+declare module "*/prelude.js" {
+	const content: string;
+	export default content;
+}
+
+declare module "*/eval-namespace.js" {
+	const content: string;
+	export default content;
+}
+
+declare module "*/_omp_preload.cjs" {
+	const content: string;
+	export default content;
+}
+
+declare module "*/_omp_touch.cjs" {
+	const content: string;
+	export default content;
+}
+
+declare module "*/_omp_touch_worker.cjs" {
+	const content: string;
+	export default content;
+}
+
 // axe-core's minified browser build, imported as text by the browser a11y audit
 // (coding-agent src/tools/browser/a11y/audit.ts) and evaluated inside the page.
 declare module "axe-core/axe.min.js" {

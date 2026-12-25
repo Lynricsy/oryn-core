@@ -10,7 +10,7 @@ import {
 	sessionModelPresetInEffect,
 	unsavedModelPresetWarning,
 } from "../../config/model-presets";
-import { cfgModelPreset, hasSessionModelPresetEdits } from "../../config/model-settings";
+import { cfgModelPreset, cfgModelRoleStorage, hasSessionModelPresetEdits } from "../../config/model-settings";
 import { getKnownRoleIds, getRoleInfo, roleCandidatePool } from "../../config/model-roles";
 import type { Settings } from "../../config/settings";
 import type {
@@ -34,8 +34,7 @@ export function buildRpcModelRoleMetadata(settings: Settings): RpcModelRoleMetad
 
 export function buildRpcActiveModelPreset(settings: Settings): RpcActiveModelPreset | null {
 	const current = sessionModelPresetInEffect(settings);
-	// Role edits made without a named preset are not a preset the host can show.
-	if (current?.preset === undefined) return null;
+	if (!current?.preset) return null;
 	const hasUnsavedEdits = hasSessionModelPresetEdits(current);
 	const exists = settings.getOwnedModelPreset(current.preset) !== undefined;
 	const warning = unsavedModelPresetWarning(settings);
@@ -80,6 +79,7 @@ export function buildRpcModelPresets(settings: Settings): RpcModelPresetsResult 
 
 /** Do not use the session's chat-only catalog for role assignment. */
 export function buildRpcModelRoles(settings: Settings, registry: ModelBrowserRegistry): RpcModelRolesResult {
+	const current = sessionModelPresetInEffect(settings);
 	return {
 		roles: buildRpcModelRoleMetadata(settings).roles.map(role => {
 			const pool = roleCandidatePool(role.id, settings, registry);
@@ -88,7 +88,7 @@ export function buildRpcModelRoles(settings: Settings, registry: ModelBrowserReg
 				...role,
 				model,
 				selected: model ? selectedCandidate(model, pool) : undefined,
-				source: settings.getModelRoleSource(role.id),
+				source: settings.getModelRoleProvenance(role.id),
 				candidates: pool.map(candidate => ({
 					provider: candidate.provider,
 					id: candidate.id,
@@ -100,6 +100,8 @@ export function buildRpcModelRoles(settings: Settings, registry: ModelBrowserReg
 		}),
 		activeModelPreset: buildRpcActiveModelPreset(settings),
 		defaultModelPreset: cfgModelPreset.get(settings) ?? null,
+		modelRoleStorage: cfgModelRoleStorage.get(settings),
+		hasSessionRoleEdits: Boolean(current && !current.preset && hasSessionModelPresetEdits(current)),
 	};
 }
 

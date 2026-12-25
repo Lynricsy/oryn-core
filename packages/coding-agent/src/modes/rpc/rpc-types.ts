@@ -40,7 +40,7 @@ import type { ModelKind } from "@oh-my-pi/pi-catalog/types";
 import type { GoalStatus } from "../../tools/details/goal";
 import type { FormBlock, FormSpan } from "../../tools/html-form/parse";
 import type { CopyTarget } from "../view-model/overlays/copy-targets";
-import type { LoopLimitRuntime } from "../view-model/status-line/loop";
+import type { LoopConditionConfig, LoopLimitRuntime } from "../view-model/status-line/loop";
 import type { ManagedSkillProvenance } from "../../autolearn/managed-skills";
 import type { ProviderDiscoveryState } from "../../config/model-provider-discovery";
 import type { BashResult } from "../../exec/bash-executor";
@@ -694,6 +694,15 @@ export type RpcCommand =
 			config: RpcMcpServerInput;
 			scope?: "user" | "project";
 	  }
+	| {
+			id?: string;
+			type: "mcp_update";
+			name: string;
+			config: RpcMcpServerInput;
+			scope?: "user" | "project";
+			/** Optional new server name for atomic add-first rename. */
+			targetName?: string;
+	  }
 	| { id?: string; type: "mcp_test"; name?: string; config?: RpcMcpServerInput }
 	| { id?: string; type: "mcp_reauth"; name: string }
 	| { id?: string; type: "mcp_reauth_cancel"; name: string }
@@ -709,6 +718,8 @@ export type RpcCommand =
 			marketplace?: string;
 			plugin?: string;
 			source?: string;
+			/** Install/uninstall/upgrade scope (defaults to "user"). */
+			scope?: "user" | "project";
 	  }
 	| { id?: string; type: "debug"; params: DebugParams }
 	| { id?: string; type: "collab_start"; relayUrl?: string; view?: boolean }
@@ -718,12 +729,13 @@ export type RpcCommand =
 
 	// Plugin detail and settings (C1). `pluginId` is the npm package name (the
 	// npm install channel backs settings/features; see rpc-plugins.ts).
-	| { id?: string; type: "get_plugin_detail"; pluginId: string }
+	| { id?: string; type: "get_plugin_detail"; pluginId: string; scope?: "user" | "project" }
 	| {
 			id?: string;
 			type: "set_plugin_features";
 			pluginId: string;
 			features: string[];
+			scope?: "user" | "project";
 	  }
 	| {
 			id?: string;
@@ -731,12 +743,14 @@ export type RpcCommand =
 			pluginId: string;
 			key: string;
 			value: unknown;
+			scope?: "user" | "project";
 	  }
 	| {
 			id?: string;
 			type: "delete_plugin_setting";
 			pluginId: string;
 			key: string;
+			scope?: "user" | "project";
 	  }
 
 	// Workspace directories (TUI /dirs /add-dir /remove-dir /move parity).
@@ -1195,6 +1209,10 @@ export interface RpcResetCreditAccount {
 	error?: string;
 	unavailableReason?: string;
 	expiresAt?: string;
+	/** Human-readable detail line for a single-credit selector row (multi-grant accounts). */
+	creditLine?: string;
+	/** Per-credit detail lines for a single-row account. */
+	creditLines?: string[];
 }
 
 /** `redeem_reset_credit`: whether a reset was applied, plus the TUI's human-facing summary. */
@@ -1497,6 +1515,8 @@ export interface RpcUsageLimit {
 	usedFraction?: number;
 	used?: number;
 	limit?: number;
+	/** Remaining balance in `unit`; negative values represent overdrawn debt (e.g. USD debt). */
+	remaining?: number;
 	unit?: string;
 	remainingFraction?: number;
 	windowLabel?: string;
@@ -1727,6 +1747,7 @@ export interface RpcLoopModeState {
 	state: RpcLoopModeRunState;
 	prompt?: string;
 	limit?: LoopLimitRuntime;
+	condition?: LoopConditionConfig;
 }
 
 /** Emitted on every loop-mode transition, including auto-disable on limit exhaustion. */
@@ -1787,6 +1808,8 @@ export interface RpcModelRolesResult {
 	roles: RpcModelRoleEntry[];
 	activeModelPreset?: RpcActiveModelPreset | null;
 	defaultModelPreset?: string | null;
+	modelRoleStorage?: "global" | "project" | "session";
+	hasSessionRoleEdits?: boolean;
 }
 
 export interface RpcSearchSelectItem {
@@ -1896,9 +1919,7 @@ export interface RpcMcpServerInfo {
 	/** Configured URL (http/sse transports only). */
 	url?: string;
 	/**
-	 * Last connection error for this server. Currently always omitted: the MCP
-	 * manager surfaces connection failures through transient status events, not
-	 * a queryable per-server error store.
+	 * Last connection error for this server (populated when not connected).
 	 */
 	lastError?: string;
 	/** Configured `process.platform` restriction when present in the server config. */
@@ -1907,11 +1928,18 @@ export interface RpcMcpServerInfo {
 	platformSkipped?: boolean;
 	/** Human-readable reason when skipped by platform filter. */
 	platformReason?: string;
+	/** True when discovery skipped this server because a built-in OMP capability already covers it (e.g. Exa, browser). */
+	builtinSkipped?: boolean;
+	/** Human-readable reason when skipped by a built-in filter or transform. */
+	builtinReason?: string;
+	/** Sorted `${VAR}` environment variables referenced by the config that are currently unset. */
+	missingEnvVars?: string[];
 	/**
-	 * OAuth credential state derived from the config and stored credentials:
-	 * "none" (no OAuth configured), "authorized" (usable credential or static
-	 * Authorization header), "expired" (stored credential past its expiry),
-	 * "required" (OAuth configured but no usable credential stored).
+	 * OAuth credential state derived from the config, stored credentials, and
+	 * recent 401/OAuth connection errors: "none" (no OAuth configured/detected),
+	 * "authorized" (usable credential or static Authorization header), "expired"
+	 * (stored credential past its expiry), "required" (OAuth configured or
+	 * dynamically challenged via HTTP 401 with no usable credential stored).
 	 */
 	authState?: "none" | "authorized" | "expired" | "required";
 }
@@ -2012,6 +2040,12 @@ export interface RpcMcpServerInput {
 /** Result of `mcp_add`: the refreshed live view of the just-added server. */
 export interface RpcMcpAddResult {
 	added: true;
+	server: RpcMcpServerInfo;
+}
+
+/** Result of `mcp_update`: the refreshed live view of the updated/renamed server. */
+export interface RpcMcpUpdateResult {
+	updated: true;
 	server: RpcMcpServerInfo;
 }
 
@@ -3641,7 +3675,7 @@ export type RpcResponse =
 			command: "set_model_role";
 			success: true;
 			/** `modelId` is the stored role value, `:level` suffix included. */
-			data: { role: string; modelId: string | null; savedToPreset?: string };
+			data: { role: string; modelId: string | null; savedToPreset?: string; savedToSession?: boolean };
 	  }
 	| {
 			id?: string;
@@ -4055,6 +4089,13 @@ export type RpcResponse =
 			command: "mcp_add";
 			success: true;
 			data: RpcMcpAddResult;
+	  }
+	| {
+			id?: string;
+			type: "response";
+			command: "mcp_update";
+			success: true;
+			data: RpcMcpUpdateResult;
 	  }
 	| {
 			id?: string;

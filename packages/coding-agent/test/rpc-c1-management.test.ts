@@ -4,11 +4,12 @@ import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
 import { AuthStorage, SqliteAuthCredentialStore } from "@oh-my-pi/pi-ai";
+import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import * as marketplaceModule from "@oh-my-pi/pi-coding-agent/extensibility/plugins/marketplace";
 import { MarketplaceManager } from "@oh-my-pi/pi-coding-agent/extensibility/plugins/marketplace";
 import * as mcpClient from "@oh-my-pi/pi-coding-agent/mcp/client";
 import { MCPManager } from "@oh-my-pi/pi-coding-agent/mcp/manager";
-import { applyRpcPluginEnabled } from "@oh-my-pi/pi-coding-agent/modes/rpc/rpc-actions";
+import { applyRpcMcpAction, applyRpcPluginEnabled } from "@oh-my-pi/pi-coding-agent/modes/rpc/rpc-actions";
 import { buildRpcMcpServersResult } from "@oh-my-pi/pi-coding-agent/modes/rpc/rpc-domains";
 import { applyRpcMarketplaceAction } from "@oh-my-pi/pi-coding-agent/modes/rpc/rpc-marketplace";
 import {
@@ -16,6 +17,7 @@ import {
 	applyRpcMcpReauth,
 	applyRpcMcpReauthCancel,
 	applyRpcMcpTest,
+	applyRpcMcpUpdate,
 	type RpcMcpOAuthUi,
 	RpcMcpReauthBusyError,
 	resetRpcMcpOAuthStateForTests,
@@ -80,11 +82,14 @@ afterEach(() => {
 	removeSyncWithRetries(tmpRoot);
 });
 
-function stubSession(overrides?: { refreshMCPTools?: AgentSession["refreshMCPTools"] }): AgentSession {
+function stubSession(overrides?: {
+	refreshMCPTools?: AgentSession["refreshMCPTools"];
+	settings?: Record<string, unknown>;
+}): AgentSession {
 	return {
 		sessionManager: { getCwd: () => tmpRoot },
 		modelRegistry: { authStorage: undefined },
-		settings: { get: () => undefined },
+		settings: Settings.isolated(overrides?.settings ?? {}),
 		refreshMCPTools: overrides?.refreshMCPTools ?? vi.fn(async () => {}),
 		setMCPPromptCommands: vi.fn(),
 	} as unknown as AgentSession;
@@ -409,6 +414,126 @@ describe("applyRpcMcpAdd", () => {
 	});
 });
 
+describe("applyRpcMcpUpdate", () => {
+	it("updates in-place atomically preserving OAuth metadata when URL/transport match and safely renames", async () => {
+		const { userPath } = spyMcpConfigPaths();
+		writeMcpConfig(userPath, {
+			linear: {
+				type: "http",
+				url: "https://mcp.linear.app/mcp",
+				timeout: 15_000,
+				auth: { type: "oauth", credentialId: "mcp_oauth:profile:default:https://mcp.linear.app/mcp" },
+				oauth: { clientId: "linear-cid" },
+			},
+		});
+		const session = stubSession();
+
+		// In-place update on same URL preserves existing auth/oauth pointers.
+		const updated = await applyRpcMcpUpdate(
+			session,
+			"linear",
+			{ transport: "http", url: "https://mcp.linear.app/mcp", timeoutMs: 30_000 },
+			"user",
+		);
+		expect(updated.updated).toBe(true);
+		expect(updated.server.name).toBe("linear");
+		const afterInPlace = JSON.parse(fs.readFileSync(userPath, "utf-8"));
+		expect(afterInPlace.mcpServers.linear).toMatchObject({
+			type: "http",
+			url: "https://mcp.linear.app/mcp",
+			timeout: 30_000,
+			auth: { type: "oauth", credentialId: "mcp_oauth:profile:default:https://mcp.linear.app/mcp" },
+			oauth: { clientId: "linear-cid" },
+		});
+
+		// Validation error leaves the existing entry untouched on disk.
+		await expect(applyRpcMcpUpdate(session, "linear", { transport: "http", url: "" }, "user")).rejects.toThrow(
+			/Invalid server config/,
+		);
+		expect(JSON.parse(fs.readFileSync(userPath, "utf-8")).mcpServers.linear).toBeDefined();
+
+		// Rename adds the new name first and removes the previous entry cleanly.
+		const renamed = await applyRpcMcpUpdate(
+			session,
+			"linear",
+			{ transport: "http", url: "https://mcp.linear.app/v2" },
+			"user",
+			"linear-v2",
+		);
+		expect(renamed.updated).toBe(true);
+		expect(renamed.server.name).toBe("linear-v2");
+		const afterRename = JSON.parse(fs.readFileSync(userPath, "utf-8"));
+		expect(afterRename.mcpServers.linear).toBeUndefined();
+		expect(afterRename.mcpServers["linear-v2"]).toMatchObject({
+			type: "http",
+			url: "https://mcp.linear.app/v2",
+		});
+		// URL changed → stale OAuth pointer was dropped.
+		expect(afterRename.mcpServers["linear-v2"].auth).toBeUndefined();
+	});
+
+	it("handles case-only rename, preserves unrepresented config fields, migrates override lists, and rejects blank targetName", async () => {
+		const { userPath } = spyMcpConfigPaths();
+		fs.mkdirSync(path.dirname(userPath), { recursive: true });
+		fs.writeFileSync(
+			userPath,
+			JSON.stringify({
+				mcpServers: {
+					slack: {
+						type: "stdio",
+						command: "npx",
+						args: ["-y", "slack-mcp"],
+						cwd: "/opt/slack",
+						enabled: true,
+						requestIdFormat: "string",
+						instructions: "Always summarize threads",
+						envPolicy: "literal",
+						envLiteralKeys: ["LITERAL_SECRET"],
+					},
+					existing: { type: "http", url: "https://existing.example/mcp" },
+				},
+				enabledServers: ["slack"],
+			}),
+		);
+		const session = stubSession();
+
+		// Whitespace-only targetName is rejected before touching disk.
+		await expect(
+			applyRpcMcpUpdate(session, "slack", { transport: "stdio", command: "npx" }, "user", "   "),
+		).rejects.toThrow(/cannot be empty/i);
+
+		// Collision with an existing server name leaves both entries intact.
+		await expect(
+			applyRpcMcpUpdate(session, "slack", { transport: "stdio", command: "npx" }, "user", "existing"),
+		).rejects.toThrow(/already exists/i);
+		expect(JSON.parse(fs.readFileSync(userPath, "utf-8")).mcpServers.slack).toBeDefined();
+
+		// Case-only rename (`slack` -> `SLACK`) actually renames the key, preserves fields, and migrates enabledServers.
+		const caseRenamed = await applyRpcMcpUpdate(
+			session,
+			"slack",
+			{ transport: "stdio", command: "npx", args: ["-y", "slack-mcp-v2"] },
+			"user",
+			"SLACK",
+		);
+		expect(caseRenamed.updated).toBe(true);
+		expect(caseRenamed.server.name).toBe("SLACK");
+		const parsed = JSON.parse(fs.readFileSync(userPath, "utf-8"));
+		expect(parsed.mcpServers.slack).toBeUndefined();
+		expect(parsed.mcpServers.SLACK).toMatchObject({
+			command: "npx",
+			args: ["-y", "slack-mcp-v2"],
+			cwd: "/opt/slack",
+			enabled: true,
+			requestIdFormat: "string",
+			instructions: "Always summarize threads",
+			envPolicy: "literal",
+			envLiteralKeys: ["LITERAL_SECRET"],
+		});
+		expect(parsed.enabledServers).toEqual(["SLACK"]);
+	});
+});
+
 describe("buildRpcMcpServersResult C1 fields", () => {
 	it("projects scope/command/url/authState from config + manager state", async () => {
 		const { userPath, projectPath } = spyMcpConfigPaths();
@@ -419,10 +544,43 @@ describe("buildRpcMcpServersResult C1 fields", () => {
 				url: "https://mcp.example.com/oauth",
 				auth: { type: "oauth", credentialId: "mcp_oauth:profile:default:https://mcp.example.com/oauth" },
 			},
+			dynamicOauth: {
+				type: "http",
+				url: "https://mcp.linear.app/mcp",
+			},
+			missingEnv: {
+				type: "stdio",
+				command: "npx",
+				args: ["-y", "github-mcp"],
+				env: { GITHUB_PERSONAL_ACCESS_TOKEN: "$" + "{OMP_TEST_UNSET_GH_TOKEN_999}" },
+			},
 		});
 		writeMcpConfig(projectPath, {
 			local: { type: "stdio", command: "local-mcp" },
 		});
+
+		const fakeManager = {
+			getAllServerNames: () => ["remote", "needsAuth", "dynamicOauth", "missingEnv", "local"],
+			getBuiltinDrops: () =>
+				new Map([
+					[
+						"exa",
+						{
+							kind: "builtin" as const,
+							reason: "Built-in Exa web search already covers this server",
+							source: { provider: "native", providerName: "Native", path: userPath, level: "user" as const },
+						},
+					],
+				]),
+			getTools: () => [],
+			getServerConfig: () => undefined,
+			getConnectionStatus: (name: string) => (name === "remote" ? "connected" : "disconnected"),
+			getLastConnectError: (name: string) =>
+				name === "dynamicOauth"
+					? 'HTTP 401 Unauthorized (WWW-Authenticate: Bearer resource_metadata="https://mcp.linear.app/.well-known/oauth-protected-resource")'
+					: undefined,
+		};
+		vi.spyOn(MCPManager, "owned").mockReturnValue(fakeManager as unknown as MCPManager);
 
 		const { servers } = await buildRpcMcpServersResult(stubSession());
 		const byName = new Map(servers.map(server => [server.name, server]));
@@ -435,7 +593,114 @@ describe("buildRpcMcpServersResult C1 fields", () => {
 			authState: "authorized",
 		});
 		expect(byName.get("needsAuth")).toMatchObject({ scope: "user", authState: "required", authed: false });
+		// Dynamic RFC 9728 OAuth server with no explicit oauth block is promoted to authState="required" from its 401 error!
+		expect(byName.get("dynamicOauth")).toMatchObject({
+			scope: "user",
+			authState: "required",
+			authed: false,
+			lastError: expect.stringContaining("401 Unauthorized"),
+		});
+		expect(byName.get("missingEnv")).toMatchObject({
+			scope: "user",
+			authState: "none",
+			missingEnvVars: ["OMP_TEST_UNSET_GH_TOKEN_999"],
+		});
+		expect(byName.get("exa")).toMatchObject({
+			builtinSkipped: true,
+			builtinReason: "Built-in Exa web search already covers this server",
+		});
 		expect(byName.get("local")).toMatchObject({ scope: "project", command: "local-mcp", authState: "none" });
+	});
+
+	it("avoids dynamicAuthRequired false positives, respects literal env/header policies, and supports enabling dropped non-native servers", async () => {
+		const { userPath } = spyMcpConfigPaths();
+		writeMcpConfig(userPath, {
+			basicAuth: { type: "http", url: "https://basic.example/mcp" },
+			forbidden: { type: "http", url: "https://forbidden.example/mcp" },
+			apiKeyServer: {
+				type: "http",
+				url: "https://apikey.example/mcp",
+				auth: { type: "apikey" },
+			},
+			literalEnv: {
+				type: "stdio",
+				command: "node",
+				env: { PASSWORD: "$" + "{NOT_AN_ENV_VAR}" },
+				envPolicy: "literal",
+			},
+			originLockedHeader: {
+				type: "http",
+				url: "https://locked.example/mcp",
+				headers: { "X-Custom": "$" + "{NOT_EXPANDED}" },
+				headerPolicy: "origin-locked",
+			},
+		});
+
+		const fakeManager = {
+			getAllServerNames: () => ["basicAuth", "forbidden", "apiKeyServer", "literalEnv", "originLockedHeader"],
+			getBuiltinDrops: () =>
+				new Map([
+					[
+						"plugin-playwright",
+						{
+							kind: "builtin" as const,
+							reason: "Built-in browser tool already covers this server",
+							source: {
+								provider: "claude-plugins",
+								providerName: "Claude",
+								path: "/plugin/.mcp.json",
+								level: "user" as const,
+							},
+							config: { type: "stdio" as const, command: "npx", args: ["-y", "@playwright/mcp"] },
+						},
+					],
+				]),
+			getTools: () => [],
+			getServerConfig: () => undefined,
+			getSource: () => undefined,
+			getConnectionStatus: () => "disconnected" as const,
+			getLastConnectError: (name: string) => {
+				if (name === "basicAuth") return 'HTTP 401 Unauthorized [WWW-Authenticate: Basic realm="mcp"]';
+				if (name === "forbidden") return "HTTP 403 Forbidden";
+				if (name === "apiKeyServer") return 'HTTP 401 Unauthorized [WWW-Authenticate: Bearer realm="api"]';
+				return undefined;
+			},
+			connectServers: vi.fn(async () => ({})),
+		};
+		vi.spyOn(MCPManager, "owned").mockReturnValue(fakeManager as unknown as MCPManager);
+
+		const session = stubSession();
+		const { servers } = await buildRpcMcpServersResult(session);
+		const byName = new Map(servers.map(s => [s.name, s]));
+
+		expect(byName.get("basicAuth")?.authState).toBe("none");
+		expect(byName.get("forbidden")?.authState).toBe("none");
+		expect(byName.get("apiKeyServer")?.authState).toBe("none");
+		expect(byName.get("literalEnv")?.missingEnvVars).toBeUndefined();
+		expect(byName.get("originLockedHeader")?.missingEnvVars).toBeUndefined();
+		// Non-native builtin-dropped server retains transport/command from MCPDroppedServer.config!
+		expect(byName.get("plugin-playwright")).toMatchObject({
+			transport: "stdio",
+			command: "npx",
+			builtinSkipped: true,
+			builtinReason: "Built-in browser tool already covers this server",
+		});
+
+		// Enabling a non-native dropped server succeeds (instead of throwing "Server not found") and records enabledServers.
+		const enableRes = await applyRpcMcpAction(session, "plugin-playwright", "enable");
+		expect(enableRes.action).toBe("enable");
+		const afterUserCfg = JSON.parse(fs.readFileSync(userPath, "utf-8"));
+		expect(afterUserCfg.enabledServers).toContain("plugin-playwright");
+
+		// Invalid marketplace scope is rejected cleanly.
+		const badScope = await applyRpcMarketplaceAction(session, {
+			action: "install",
+			plugin: "foo",
+			marketplace: "bar",
+			scope: "global" as unknown as "user",
+		});
+		expect(badScope.ok).toBe(false);
+		expect(badScope.error).toContain("Invalid scope");
 	});
 });
 

@@ -10,7 +10,7 @@ import { isEnoent } from "@oh-my-pi/pi-utils";
 import { withFileLock } from "@oh-my-pi/pi-utils/file-lock";
 import { invalidate as invalidateFsCache } from "../capability/fs";
 
-import { validateServerConfig } from "./config";
+import { isBrowserMCPServer, isExaMCPServer, validateServerConfig } from "./config";
 import { MCP_CONFIG_SCHEMA_URL, type MCPConfigFile, type MCPServerConfig } from "./types";
 
 function withSchema(config: MCPConfigFile): MCPConfigFile {
@@ -156,6 +156,94 @@ async function putMCPServer(filePath: string, name: string, config: MCPServerCon
 }
 
 /**
+ * Atomically update (or rename) an existing MCP server under a single per-file
+ * lock so concurrent mutations (such as `mcp_reauth` or `mcp_action: disable`)
+ * cannot be overwritten and a rename can never leave duplicate entries on disk.
+ * When `filePath` also holds `disabledServers`/`enabledServers`, rename migrates
+ * those lists inside the same locked write.
+ */
+export async function mutateMCPServer(
+	filePath: string,
+	name: string,
+	targetName: string,
+	buildNext: (existing: MCPServerConfig) => MCPServerConfig,
+): Promise<void> {
+	const nameError = validateServerName(targetName);
+	if (nameError) {
+		throw new Error(nameError);
+	}
+
+	await withConfigLock(filePath, async () => {
+		const configFile = await readMCPConfigFile(filePath);
+		const servers = configFile.mcpServers ?? {};
+		if (!Object.hasOwn(servers, name)) {
+			throw new Error(`Server "${name}" not found in ${filePath}`);
+		}
+		const isRename = targetName !== name;
+		if (isRename && Object.hasOwn(servers, targetName)) {
+			throw new Error(`Server "${targetName}" already exists in ${filePath}`);
+		}
+		const nextConfig = buildNext(servers[name]!);
+		const errors = validateServerConfig(targetName, nextConfig);
+		if (errors.length > 0) {
+			throw new Error(`Invalid server config: ${errors.join("; ")}`);
+		}
+
+		const nextServers: Record<string, MCPServerConfig> = { ...servers };
+		if (isRename) delete nextServers[name];
+		nextServers[targetName] = nextConfig;
+
+		const updated: MCPConfigFile = { ...configFile, mcpServers: nextServers };
+		if (isRename) {
+			if (Array.isArray(configFile.disabledServers) && configFile.disabledServers.includes(name)) {
+				const nextDisabled = new Set(configFile.disabledServers);
+				nextDisabled.delete(name);
+				nextDisabled.add(targetName);
+				updated.disabledServers = Array.from(nextDisabled).sort();
+			}
+			if (Array.isArray(configFile.enabledServers) && configFile.enabledServers.includes(name)) {
+				const nextEnabled = new Set(configFile.enabledServers);
+				nextEnabled.delete(name);
+				nextEnabled.add(targetName);
+				updated.enabledServers = Array.from(nextEnabled).sort();
+			}
+		}
+
+		await writeMCPConfigFile(filePath, updated);
+	});
+}
+
+/**
+ * Migrate user-level `disabledServers` / `enabledServers` entries when a server
+ * defined in a separate (project) config file is renamed.
+ */
+export async function migrateMcpOverrideLists(userPath: string, oldName: string, newName: string): Promise<void> {
+	if (oldName === newName) return;
+	await withConfigLock(userPath, async () => {
+		const config = await readMCPConfigFile(userPath);
+		let changed = false;
+		const updated: MCPConfigFile = { ...config };
+		if (Array.isArray(config.disabledServers) && config.disabledServers.includes(oldName)) {
+			const next = new Set(config.disabledServers);
+			next.delete(oldName);
+			next.add(newName);
+			updated.disabledServers = Array.from(next).sort();
+			changed = true;
+		}
+		if (Array.isArray(config.enabledServers) && config.enabledServers.includes(oldName)) {
+			const next = new Set(config.enabledServers);
+			next.delete(oldName);
+			next.add(newName);
+			updated.enabledServers = Array.from(next).sort();
+			changed = true;
+		}
+		if (changed) {
+			await writeMCPConfigFile(userPath, updated);
+		}
+	});
+}
+
+/**
  * Remove an MCP server from a config file.
  *
  * @throws Error if server doesn't exist
@@ -284,6 +372,12 @@ export interface SetMcpServerEnabledOptions {
 	sourcePath?: string;
 	name: string;
 	enabled: boolean;
+	/**
+	 * When true on enable, also add the server to the user-level `enabledServers`
+	 * allowlist so explicit user activation persists across built-in filters
+	 * (Exa/browser/platform drops) on subsequent restarts.
+	 */
+	forceAllowlist?: boolean;
 }
 
 /**
@@ -309,9 +403,10 @@ export interface SetMcpServerEnabledOptions {
  *   force-enabled server actually takes effect.
  */
 export async function setMcpServerEnabled(options: SetMcpServerEnabledOptions): Promise<void> {
-	const { userPath, projectPath, sourcePath, name, enabled } = options;
+	const { userPath, projectPath, sourcePath, name, enabled, forceAllowlist } = options;
 	const candidatePaths = [...new Set([sourcePath, projectPath, userPath].filter(path => path !== undefined))];
 	let updatedInConfig = false;
+	let keepForceAllowlist = Boolean(forceAllowlist);
 
 	for (const filePath of candidatePaths) {
 		const config = await readMCPConfigFile(filePath);
@@ -319,6 +414,11 @@ export async function setMcpServerEnabled(options: SetMcpServerEnabledOptions): 
 		if (server === undefined) continue;
 		// The entry's `enabled: true` does not outrank its `platforms`; the user allowlist below does.
 		if (enabled && Array.isArray(server.platforms) && !server.platforms.includes(process.platform)) break;
+		// Exa / browser MCP servers are filtered out unless listed in `enabledServers`, so
+		// re-enabling them must keep the allowlist entry instead of evicting it.
+		if (enabled && (isExaMCPServer(name, server) || isBrowserMCPServer(name, server))) {
+			keepForceAllowlist = true;
+		}
 
 		await updateMCPServer(filePath, name, { ...server, enabled });
 		updatedInConfig = true;
@@ -337,9 +437,9 @@ export async function setMcpServerEnabled(options: SetMcpServerEnabledOptions): 
 
 		const forced = await readEnabledServers(userPath);
 		const isForced = forced.includes(name);
-		if (!updatedInConfig && !isForced) {
+		if ((!updatedInConfig || keepForceAllowlist) && !isForced) {
 			await setServerForceEnabled(userPath, name, true);
-		} else if (updatedInConfig && isForced) {
+		} else if (updatedInConfig && !keepForceAllowlist && isForced) {
 			// Writable source now carries `enabled: true`; the override is
 			// redundant. Drop it so the user's allowlist stays tidy.
 			await setServerForceEnabled(userPath, name, false);

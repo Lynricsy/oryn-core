@@ -169,6 +169,11 @@ export class RpcBtwController {
 		this.#output = output;
 	}
 
+	/** Whether a completed /btw answer is currently available to promote via {@link branch}. */
+	get hasCompleted(): boolean {
+		return this.#completed !== undefined;
+	}
+
 	/**
 	 * Promote the last completed answer into a session branch (fork-only
 	 * `btw_branch` command; the TUI branches from its own controller).

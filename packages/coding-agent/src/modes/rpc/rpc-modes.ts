@@ -1,6 +1,5 @@
-import type { LoopLimitRuntime } from "../view-model/status-line/loop";
 /**
- * Session-mode controllers for RPC mode (vibe / goal / loop).
+ * Session-mode controllers for RPC mode (vibe / goal).
  *
  * The TUI owns these modes as fields on `InteractiveMode` and drives them
  * through `handleVibeModeCommand` / `handleGoalModeCommand` /
@@ -12,13 +11,11 @@ import type { LoopLimitRuntime } from "../view-model/status-line/loop";
 import { AgentBusyError } from "@oh-my-pi/pi-agent-core";
 import { logger } from "@oh-my-pi/pi-utils";
 import { formatModelString } from "../../config/model-resolver";
-import { cfgLoopMode } from "../settings";
 import type { GoalModeState } from "../../goals/state";
 import type { AgentSession } from "../../session/agent-session";
 import { type VibeOwnerScope, type VibeParentSession, VibeSessionRegistry } from "../../vibe/runtime";
-import { consumeLoopLimitIteration, createLoopLimitRuntime, isLoopDurationExpired, parseLoopArgs } from "../loop-limit";
 import type { RpcGoalController } from "./rpc-goal";
-import type { RpcGoalState, RpcLoopModeState, RpcLoopModeUpdateFrame, RpcVibeModeState } from "./rpc-types";
+import type { RpcGoalState, RpcVibeModeState } from "./rpc-types";
 
 // ============================================================================
 // Vibe mode
@@ -206,203 +203,5 @@ export class RpcGoalModeController {
 		} finally {
 			if (!submitted) release?.();
 		}
-	}
-}
-
-// ============================================================================
-// Loop mode
-// ============================================================================
-
-interface RpcLoopModeControllerDeps {
-	session: AgentSession;
-	output: (frame: RpcLoopModeUpdateFrame) => void;
-	onError: (error: Error) => void;
-	/** Oryn：每轮提交入口（对应 TUI `submitInteractiveInput`，skill 命令走 skill 派发）；缺省为 `session.prompt`。 */
-	submit?: (text: string) => Promise<unknown>;
-}
-
-/**
- * RPC counterpart of the TUI loop (`handleLoopCommand` + `#runLoopIteration` +
- * `#submitLoopPromptWhenReady`). Loop state is mode-local in both worlds — the
- * TUI keeps it on `InteractiveMode` fields, never in session state — so holding
- * it here is parity, not a re-implementation gap. Iterations re-submit through
- * `session.prompt` exactly like the TUI's submit flow, honoring the same
- * `loop.mode` action and limit parser.
- *
- * Deltas vs the TUI:
- * - `"reset"` iterations start a fresh session via `session.newSession()`; the
- *   TUI's `handleClearCommand` additionally preps UI/vibe state (vibe+reset is
- *   already rejected in both).
- * - Auto-disable is surfaced as a `loop_mode_update` frame instead of a
- *   status-line toast.
- */
-export class RpcLoopModeController {
-	readonly #deps: RpcLoopModeControllerDeps;
-	#enabled = false;
-	#paused = false;
-	#prompt: string | undefined;
-	#limit: LoopLimitRuntime | undefined;
-	#timer: NodeJS.Timeout | undefined;
-	/** Oryn: the iteration between its `agent_end` and its prompt being sent; a pause, new prompt or end voids it. */
-	#iteration: number | undefined;
-	#iterations = 0;
-
-	constructor(deps: RpcLoopModeControllerDeps) {
-		this.#deps = deps;
-	}
-
-	/** Oryn: identifies the iteration that is decided and has not started its turn. */
-	get scheduledKey(): string | undefined {
-		return this.#iteration === undefined ? undefined : `loop_mode:${this.#iteration}`;
-	}
-
-	get state(): RpcLoopModeState {
-		return {
-			enabled: this.#enabled,
-			state: !this.#enabled ? "off" : this.#paused ? "paused" : this.#prompt ? "running" : "waiting",
-			prompt: this.#prompt,
-			limit: this.#limit,
-		};
-	}
-
-	#emit(): void {
-		this.#deps.output({ type: "loop_mode_update", state: this.state });
-	}
-
-	/** TUI `handleLoopCommand`: toggle, or parse args and (optionally) start the first iteration. */
-	setEnabled(enabled: boolean, args?: string): RpcLoopModeState {
-		if (!enabled) {
-			this.#disable();
-			return this.state;
-		}
-		if (this.#enabled) return this.state;
-		const parsed = parseLoopArgs(args ?? "");
-		if (typeof parsed === "string") throw new Error(parsed);
-		this.#enabled = true;
-		this.#paused = false;
-		this.#prompt = undefined;
-		this.#limit = createLoopLimitRuntime(parsed.limit);
-		this.#emit();
-		if (parsed.prompt) {
-			// The TUI hands the inline prompt back to the dispatcher, whose normal
-			// submit flow records it as the loop prompt and runs the first iteration.
-			this.onHostPrompt(parsed.prompt);
-			this.#dispatchTurn(parsed.prompt);
-		}
-		return this.state;
-	}
-
-	/**
-	 * Mirror of the input-controller's `if (loopModeEnabled) setLoopPrompt(text)`:
-	 * every host prompt while enabled becomes the loop prompt and un-pauses.
-	 */
-	onHostPrompt(text: string): void {
-		if (!this.#enabled) return;
-		if (text !== this.#prompt) this.#iteration = undefined;
-		this.#prompt = text;
-		this.#paused = false;
-		this.#emit();
-	}
-
-	/** TUI `pauseLoop`: drop the captured prompt and any pending re-submit; mode stays enabled. */
-	pause(): void {
-		if (!this.#enabled) return;
-		this.#prompt = undefined;
-		this.#paused = true;
-		this.#iteration = undefined;
-		this.#cancelTimer();
-		this.#emit();
-	}
-
-	#disable(): void {
-		const wasEnabled = this.#enabled;
-		this.#enabled = false;
-		this.#paused = false;
-		this.#prompt = undefined;
-		this.#limit = undefined;
-		this.#iteration = undefined;
-		this.#cancelTimer();
-		if (wasEnabled) this.#emit();
-	}
-
-	#cancelTimer(): void {
-		if (this.#timer) {
-			clearTimeout(this.#timer);
-			this.#timer = undefined;
-		}
-	}
-
-	#dispatchTurn(text: string): void {
-		const session = this.#deps.session;
-		const submit = this.#deps.submit ?? (prompt => session.prompt(prompt, { streamingBehavior: "followUp" }));
-		void submit(text).catch(error => this.#deps.onError(error instanceof Error ? error : new Error(String(error))));
-	}
-
-	#isAutoSubmitBlocked(): boolean {
-		const session = this.#deps.session;
-		return session.isStreaming || session.isCompacting || session.hasPostPromptWork;
-	}
-
-	/** TUI `#deferLoopAutoSubmit` (800ms), then `#runLoopIteration`. */
-	#defer(callback: () => void): void {
-		this.#cancelTimer();
-		this.#timer = setTimeout(() => {
-			this.#timer = undefined;
-			callback();
-		}, 800);
-	}
-
-	/** Agent-end hook: TUI schedules `#runLoopIteration(settings.loop.mode, prompt)`. */
-	onAgentEnd(): void {
-		if (!this.#enabled || !this.#prompt) return;
-		const text = this.#prompt;
-		this.#iteration = ++this.#iterations;
-		this.#defer(() => void this.#runIteration(text));
-	}
-
-	async #runIteration(text: string): Promise<void> {
-		if (!this.#enabled || this.#prompt !== text) return;
-		if (this.#isAutoSubmitBlocked()) {
-			this.#defer(() => void this.#runIteration(text));
-			return;
-		}
-		const action = cfgLoopMode.get(this.#deps.session.settings);
-		if (action === "reset" && this.#deps.session.getVibeModeState()?.enabled) {
-			this.#disable();
-			return;
-		}
-		if (!consumeLoopLimitIteration(this.#limit)) {
-			this.#disable();
-			return;
-		}
-		this.#emit();
-		try {
-			if (action === "compact") {
-				await this.#deps.session.compact();
-			} else if (action === "reset") {
-				await this.#deps.session.newSession();
-				this.#deps.session.setPreciseModeState(undefined);
-			}
-		} catch (error) {
-			this.#deps.onError(error instanceof Error ? error : new Error(String(error)));
-			this.#disable();
-			return;
-		}
-		this.#submitWhenReady(text);
-	}
-
-	/** TUI `#submitLoopPromptWhenReady`. */
-	#submitWhenReady(text: string): void {
-		if (!this.#enabled || this.#prompt !== text) return;
-		if (isLoopDurationExpired(this.#limit)) {
-			this.#disable();
-			return;
-		}
-		if (this.#isAutoSubmitBlocked()) {
-			this.#defer(() => this.#submitWhenReady(text));
-			return;
-		}
-		this.#iteration = undefined;
-		this.#dispatchTurn(text);
 	}
 }

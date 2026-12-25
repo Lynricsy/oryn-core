@@ -20,6 +20,7 @@ import { parsePluginId } from "../../extensibility/plugins/marketplace";
 import { MCPManager } from "../../mcp";
 import { loadAllMCPConfigs } from "../../mcp/config";
 import { readMCPConfigFile, removeMCPServer, setMcpServerEnabled } from "../../mcp/config-writer";
+import type { MCPConfigFile } from "../../mcp/types";
 import type { AgentSession } from "../../session/agent-session";
 import { cfgMcpEnableProjectConfig } from "../../mcp/settings";
 import { cfgBrowserEnabled } from "../../tools/browser/settings";
@@ -152,19 +153,29 @@ export async function applyRpcMcpAction(
 		case "enable":
 		case "disable": {
 			const enabled = action === "enable";
+			const enableProjectConfig = cfgMcpEnableProjectConfig.get(session.settings);
 			const userPath = getMCPConfigPath("user", cwd);
-			const projectPath = getMCPConfigPath("project", cwd);
+			const projectPath = enableProjectConfig ? getMCPConfigPath("project", cwd) : undefined;
 			const [userConfig, projectConfig] = await Promise.all([
 				readMCPConfigFile(userPath),
-				readMCPConfigFile(projectPath),
+				projectPath ? readMCPConfigFile(projectPath) : Promise.resolve<MCPConfigFile>({ mcpServers: {} }),
 			]);
 			const configured = projectConfig.mcpServers?.[name] ?? userConfig.mcpServers?.[name];
 			const discovered = manager?.getSource(name) !== undefined;
+			const droppedByFilter = manager?.getBuiltinDrops().has(name) === true;
 			const disabledNames = new Set(userConfig.disabledServers ?? []);
-			if (!configured && !discovered && !disabledNames.has(name)) {
+			const enabledNames = new Set(Array.isArray(userConfig.enabledServers) ? userConfig.enabledServers : []);
+			if (!configured && !discovered && !droppedByFilter && !disabledNames.has(name) && !enabledNames.has(name)) {
 				throw new Error(`Server "${name}" not found.`);
 			}
-			await setMcpServerEnabled({ userPath, projectPath, name, enabled });
+			const wasDroppedByBuiltin = enabled && droppedByFilter;
+			await setMcpServerEnabled({
+				userPath,
+				projectPath,
+				name,
+				enabled,
+				...(wasDroppedByBuiltin ? { forceAllowlist: true } : {}),
+			});
 			// Serialized with every other shared-manager mutation (mcp_add /
 			// mcp_reauth reloads): a targeted connect resolving after a concurrent
 			// disconnectAll would be dropped unclosed.
@@ -172,7 +183,14 @@ export async function applyRpcMcpAction(
 				if (enabled) {
 					// Mirror MCPCommandController.#connectEnabledMCPServer.
 					if (manager) {
-						const { configs, sources } = await loadAllMCPConfigs(cwd);
+						const { configs, sources } = await loadAllMCPConfigs(cwd, {
+							enableProjectConfig,
+							filterExa: true,
+							filterBrowser: cfgBrowserEnabled.get(session.settings),
+							settings: session.settings,
+							authStorage: session.modelRegistry.authStorage,
+							activate: name,
+						});
 						const config = configs[name];
 						if (config) {
 							const source = sources[name];

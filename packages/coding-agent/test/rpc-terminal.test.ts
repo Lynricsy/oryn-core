@@ -1,6 +1,7 @@
 import { afterEach, describe, expect, it } from "bun:test";
 import * as fs from "node:fs";
 import {
+	consumeConptyStartupDsr,
 	RpcTerminalHost,
 	resolveTerminalShell,
 	trimScrollback,
@@ -156,9 +157,157 @@ describe.skipIf(ptyUnavailable)("RpcTerminalHost", () => {
 		expect(host.list()).toEqual([]);
 		expect(() => host.input(terminal.terminalId, "x")).toThrow("Unknown terminal");
 	});
+
+	it("strips the one-shot ConPTY startup ESC[6n on Windows while preserving later in-session DSR queries", async () => {
+		const frames: RpcTerminalFrame[] = [];
+		host = new RpcTerminalHost({
+			output: frame => frames.push(frame),
+			environment: async () => ({
+				shell: "/bin/sh",
+				args: [],
+				cwd: process.cwd(),
+				env: { PS1: "$ ", TERM: "xterm-256color" },
+			}),
+			flushMs: 1,
+			platform: "win32",
+		});
+
+		const chunks: string[] = [];
+		const run = host.runCommand(
+			{
+				command: "printf '\\033[6n\\033[?9001hPROMPT\\033[6n'",
+				cwd: process.cwd(),
+				shell: "/bin/sh",
+				env: {},
+			},
+			chunk => chunks.push(chunk),
+		);
+		await run;
+
+		const opened = frames.find(f => f.type === "terminal_opened");
+		if (opened?.type !== "terminal_opened") throw new Error("expected terminal_opened");
+		const combined = outputOf(frames, opened.terminal.terminalId)
+			.map(f => f.data)
+			.join("");
+		expect(combined.startsWith("\x1b[6n")).toBe(false);
+		expect(combined).toContain("\x1b[?9001hPROMPT\x1b[6n");
+		expect(chunks.join("")).toBe(combined);
+		expect(host.snapshot(opened.terminal.terminalId).data.startsWith("\x1b[6n")).toBe(false);
+	});
+
+	it("flushes a buffered partial startup escape sequence to frames and onChunk when a Windows process exits", async () => {
+		const frames: RpcTerminalFrame[] = [];
+		host = new RpcTerminalHost({
+			output: frame => frames.push(frame),
+			environment: async () => ({
+				shell: "/bin/sh",
+				args: [],
+				cwd: process.cwd(),
+				env: { PS1: "$ ", TERM: "xterm-256color" },
+			}),
+			flushMs: 1,
+			platform: "win32",
+		});
+
+		const chunks: string[] = [];
+		await host.runCommand(
+			{
+				command: "printf '\\033['",
+				cwd: process.cwd(),
+				shell: "/bin/sh",
+				env: {},
+			},
+			chunk => chunks.push(chunk),
+		);
+
+		const opened = frames.find(f => f.type === "terminal_opened");
+		if (opened?.type !== "terminal_opened") throw new Error("expected terminal_opened");
+		const combined = outputOf(frames, opened.terminal.terminalId)
+			.map(f => f.data)
+			.join("");
+		expect(combined).toContain("\x1b[");
+		expect(chunks.join("")).toBe(combined);
+		expect(host.snapshot(opened.terminal.terminalId).data).toBe(combined);
+	});
 });
 
 describe("terminal helpers", () => {
+	it("strips ConPTY startup ESC[6n across chunk boundaries and leading private modes without touching regular output", () => {
+		expect(consumeConptyStartupDsr("", "\x1b[6n\x1b[?9001h$ ")).toEqual({
+			emit: "\x1b[?9001h$ ",
+			remaining: null,
+		});
+		expect(consumeConptyStartupDsr("", "\x1b[?9001h\x1b[6n$ ")).toEqual({
+			emit: "\x1b[?9001h$ ",
+			remaining: null,
+		});
+
+		const step1 = consumeConptyStartupDsr("", "\x1b[");
+		expect(step1).toEqual({ emit: "", remaining: "\x1b[" });
+		expect(consumeConptyStartupDsr(step1.remaining ?? "", "6nready")).toEqual({
+			emit: "ready",
+			remaining: null,
+		});
+
+		// Private mode arrives in chunk 1, startup DSR arrives in chunk 2.
+		const pm1 = consumeConptyStartupDsr("", "\x1b[?9001h");
+		expect(pm1).toEqual({ emit: "\x1b[?9001h", remaining: "" });
+		expect(consumeConptyStartupDsr(pm1.remaining ?? "", "\x1b[6n$ ")).toEqual({
+			emit: "$ ",
+			remaining: null,
+		});
+
+		// Private mode + partial DSR in chunk 1, remainder of DSR in chunk 2.
+		const pmSplitDsr = consumeConptyStartupDsr("", "\x1b[?9001h\x1b[");
+		expect(pmSplitDsr).toEqual({ emit: "\x1b[?9001h", remaining: "\x1b[" });
+		expect(consumeConptyStartupDsr(pmSplitDsr.remaining ?? "", "6n$ ")).toEqual({
+			emit: "$ ",
+			remaining: null,
+		});
+
+		// Leading private mode split mid-sequence across chunks.
+		const pmPartial = consumeConptyStartupDsr("", "\x1b[?9001");
+		expect(pmPartial).toEqual({ emit: "", remaining: "\x1b[?9001" });
+		expect(consumeConptyStartupDsr(pmPartial.remaining ?? "", "h\x1b[6n$ ")).toEqual({
+			emit: "\x1b[?9001h$ ",
+			remaining: null,
+		});
+
+		// Byte-by-byte stream of leading private mode + startup DSR + prompt.
+		let remaining: string | null = "";
+		let emitted = "";
+		for (const ch of "\x1b[?9001h\x1b[6n$ ") {
+			if (remaining !== null) {
+				const res = consumeConptyStartupDsr(remaining, ch);
+				remaining = res.remaining;
+				emitted += res.emit;
+			} else {
+				emitted += ch;
+			}
+		}
+		expect(emitted).toBe("\x1b[?9001h$ ");
+		expect(remaining).toBeNull();
+
+		// Leading private mode followed by normal output disarms so later DSRs pass through.
+		const noDsr1 = consumeConptyStartupDsr("", "\x1b[?9001h");
+		expect(noDsr1).toEqual({ emit: "\x1b[?9001h", remaining: "" });
+		expect(consumeConptyStartupDsr(noDsr1.remaining ?? "", "$ \x1b[6n")).toEqual({
+			emit: "$ \x1b[6n",
+			remaining: null,
+		});
+
+		// Partial non-DSR CSI flushes intact and disarms.
+		const sgr1 = consumeConptyStartupDsr("", "\x1b[");
+		expect(consumeConptyStartupDsr(sgr1.remaining ?? "", "32mhi")).toEqual({
+			emit: "\x1b[32mhi",
+			remaining: null,
+		});
+
+		expect(consumeConptyStartupDsr("", "hello")).toEqual({
+			emit: "hello",
+			remaining: null,
+		});
+	});
 	it("starts POSIX shells as login shells and Windows shells with their own flags", () => {
 		expect(resolveTerminalShell("/bin/sh", "/bin/bash")).toEqual({ shell: "/bin/sh", args: ["-l"] });
 		// A $SHELL that does not exist falls back to the agent's configured shell.

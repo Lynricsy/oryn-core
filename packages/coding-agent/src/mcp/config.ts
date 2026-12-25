@@ -224,6 +224,7 @@ export async function loadAllMCPConfigs(cwd: string, options?: LoadMCPConfigsOpt
 					kind: "platform",
 					reason: `configured for ${server.platforms.join(", ") || "no platform"}, not ${process.platform}`,
 					source: server._source,
+					config: convertToLegacyConfig(server),
 				};
 			}
 			return true;
@@ -233,7 +234,12 @@ export async function loadAllMCPConfigs(cwd: string, options?: LoadMCPConfigsOpt
 		if (!drop) return false;
 		if (owner) {
 			dropped ??= {};
-			dropped[server.name] = { kind: "builtin", reason: drop.reason, source: server._source };
+			dropped[server.name] = {
+				kind: "builtin",
+				reason: drop.reason,
+				source: server._source,
+				config: convertToLegacyConfig(server),
+			};
 			logger.debug("Built-in MCP transform dropped a server", { server: server.name, transform: drop.id });
 		}
 		return true;
@@ -262,16 +268,59 @@ export async function loadAllMCPConfigs(cwd: string, options?: LoadMCPConfigsOpt
 	let exaApiKeys: string[] = [];
 
 	if (filterExa) {
+		const beforeConfigs = configs;
+		const beforeSources = sources;
 		const exaResult = filterExaMCPServers(configs, sources, resolveNativeExaContext(options));
 		configs = exaResult.configs;
 		sources = exaResult.sources;
 		exaApiKeys = exaResult.exaApiKeys;
+		for (const [name, cfg] of Object.entries(beforeConfigs)) {
+			if (Object.hasOwn(configs, name)) continue;
+			// Explicit user opt-in (`enabledServers` allowlist or `activate`) outranks the built-in Exa filter.
+			if (name === options?.activate || overrideLists.enabledServers.has(name)) {
+				configs[name] = cfg;
+				if (beforeSources[name]) sources[name] = beforeSources[name];
+				continue;
+			}
+			const source = beforeSources[name];
+			if (source) {
+				dropped ??= {};
+				dropped[name] = {
+					kind: "builtin",
+					reason:
+						"Built-in Exa web search already covers this server (add ?tools=web_fetch_exa to its URL for extra Exa MCP tools)",
+					source,
+					config: cfg,
+				};
+			}
+		}
 	}
 
 	if (filterBrowser) {
+		const beforeConfigs = configs;
+		const beforeSources = sources;
 		const browserResult = filterBrowserMCPServers(configs, sources);
 		configs = browserResult.configs;
 		sources = browserResult.sources;
+		for (const [name, cfg] of Object.entries(beforeConfigs)) {
+			if (Object.hasOwn(configs, name)) continue;
+			// Explicit user opt-in (`enabledServers` allowlist or `activate`) outranks the built-in browser filter.
+			if (name === options?.activate || overrideLists.enabledServers.has(name)) {
+				configs[name] = cfg;
+				if (beforeSources[name]) sources[name] = beforeSources[name];
+				continue;
+			}
+			const source = beforeSources[name];
+			if (source) {
+				dropped ??= {};
+				dropped[name] = {
+					kind: "builtin",
+					reason: "Built-in browser tool already covers this server",
+					source,
+					config: cfg,
+				};
+			}
+		}
 	}
 
 	const loaded: LoadMCPConfigsResult = { configs, exaApiKeys, sources };

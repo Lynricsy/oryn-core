@@ -580,4 +580,39 @@ describe("RpcLoopController", () => {
 			expect(sent).toEqual([]);
 		},
 	);
+
+	test("configure updates limit and condition on an active loop without disabling it", async () => {
+		const { controller } = await fakeLoop({ mode: "prompt" });
+		expect(controller.configure("3 go")).toEqual({ message: "Loop mode enabled.", prompt: "go" });
+		await controller.capture("go", async onReached => {
+			onReached();
+			return true;
+		});
+		expect(controller.state).toEqual({
+			state: "running",
+			limit: { kind: "iterations", initial: 3, remaining: 3 },
+		});
+		expect(controller.prompt).toBe("go");
+
+		// Reconfiguring limit/condition keeps the loop enabled and retains its captured prompt.
+		expect(controller.configure("5 --until 'bun test'")).toEqual({ message: "Loop mode updated." });
+		expect(controller.enabled).toBe(true);
+		expect(controller.prompt).toBe("go");
+		expect(controller.state).toEqual({
+			state: "running",
+			limit: { kind: "iterations", initial: 5, remaining: 5 },
+			condition: { command: "bun test", until: true },
+		});
+
+		// Reconfiguring with a new limit + prompt updates both and waits for the new prompt.
+		expect(controller.configure("2 next")).toEqual({ prompt: "next" });
+		expect(controller.state).toEqual({
+			state: "waiting",
+			limit: { kind: "iterations", initial: 2, remaining: 2 },
+		});
+
+		// Passing "off" to declarative configure refuses instead of disabling loop mode.
+		expect(controller.configure("off")).toEqual({ error: "Use enabled: false to disable loop mode." });
+		expect(controller.enabled).toBe(true);
+	});
 });
