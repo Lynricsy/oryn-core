@@ -320,20 +320,38 @@ export async function applyRpcMcpUpdate(
 // ============================================================================
 
 /**
- * Find a configured server for probing. Mirrors `getMcpConfiguredServers`
- * (slash-commands/helpers/mcp.ts): project config shadows user config and
- * disabled servers are invisible to `/mcp test`.
+ * Find a configured, disabled, standalone, or runtime-discovered server for
+ * probing. Project config shadows user config when `enableProjectConfig` is
+ * enabled; falls back to standalone `mcp.json`/`.mcp.json` (when project
+ * config is enabled) and live `MCPManager` (plugin / external discovery).
  */
-async function findRpcMcpTestTarget(cwd: string, name: string): Promise<MCPServerConfig | undefined> {
+async function findRpcMcpTestTarget(
+	cwd: string,
+	name: string,
+	enableProjectConfig: boolean,
+): Promise<MCPServerConfig | undefined> {
 	const [userConfig, projectConfig] = await Promise.all([
 		readMCPConfigFile(getMCPConfigPath("user", cwd)),
-		readMCPConfigFile(getMCPConfigPath("project", cwd)),
+		enableProjectConfig ? readMCPConfigFile(getMCPConfigPath("project", cwd)) : Promise.resolve(null),
 	]);
-	const projectHit = projectConfig.mcpServers?.[name];
-	if (projectHit && projectHit.enabled !== false) return projectHit;
+	if (enableProjectConfig) {
+		const projectHit = projectConfig?.mcpServers?.[name];
+		if (projectHit) return projectHit;
+	}
 	const userHit = userConfig.mcpServers?.[name];
-	if (userHit && userHit.enabled !== false) return userHit;
-	return undefined;
+	if (userHit) return userHit;
+	if (enableProjectConfig) {
+		for (const standalonePath of [path.join(cwd, "mcp.json"), path.join(cwd, ".mcp.json")]) {
+			try {
+				const fallbackConfig = await readMCPConfigFile(standalonePath);
+				const hit = fallbackConfig.mcpServers?.[name];
+				if (hit) return hit;
+			} catch {
+				// Malformed JSON in a standalone file — skip and continue lookup.
+			}
+		}
+	}
+	return MCPManager.owned()?.getServerConfig(name);
 }
 
 async function probeRpcMcpServer(
@@ -387,11 +405,12 @@ export async function applyRpcMcpTest(
 	let serverConfig: MCPServerConfig;
 	let probeName: string;
 	if (name !== undefined) {
-		const found = await findRpcMcpTestTarget(cwd, name);
+		const enableProjectConfig = session.settings ? cfgMcpEnableProjectConfig.get(session.settings) : true;
+		const found = await findRpcMcpTestTarget(cwd, name, enableProjectConfig);
 		if (!found) {
 			return { ok: false, error: `Server "${name}" not found. Run get_mcp_servers to see configured servers.` };
 		}
-		serverConfig = found;
+		serverConfig = found.enabled === false ? { ...found, enabled: true } : found;
 		probeName = name;
 	} else {
 		serverConfig = rpcMcpInputToServerConfig(input!);

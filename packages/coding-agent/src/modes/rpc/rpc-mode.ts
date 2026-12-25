@@ -7530,7 +7530,7 @@ export async function runRpcMode(session: AgentSession, options: RpcModeOptions 
 
 			case "get_plugin_detail": {
 				try {
-					const detail = await buildRpcPluginDetail(session, command.pluginId);
+					const detail = await buildRpcPluginDetail(session, command.pluginId, command.scope);
 					return success(id, "get_plugin_detail", detail);
 				} catch (err: unknown) {
 					return error(id, "get_plugin_detail", err instanceof Error ? err.message : String(err));
@@ -7538,19 +7538,25 @@ export async function runRpcMode(session: AgentSession, options: RpcModeOptions 
 			}
 
 			case "set_plugin_features": {
-				const result = await applyRpcSetPluginFeatures(session, command.pluginId, command.features);
+				const result = await applyRpcSetPluginFeatures(session, command.pluginId, command.features, command.scope);
 				if (result.ok) await reloadPluginState();
 				return success(id, "set_plugin_features", result);
 			}
 
 			case "set_plugin_setting": {
-				const result = await applyRpcSetPluginSetting(session, command.pluginId, command.key, command.value);
+				const result = await applyRpcSetPluginSetting(
+					session,
+					command.pluginId,
+					command.key,
+					command.value,
+					command.scope,
+				);
 				if (result.ok) await reloadPluginState();
 				return success(id, "set_plugin_setting", result);
 			}
 
 			case "delete_plugin_setting": {
-				const result = await applyRpcDeletePluginSetting(session, command.pluginId, command.key);
+				const result = await applyRpcDeletePluginSetting(session, command.pluginId, command.key, command.scope);
 				if (result.ok) await reloadPluginState();
 				return success(id, "delete_plugin_setting", result);
 			}

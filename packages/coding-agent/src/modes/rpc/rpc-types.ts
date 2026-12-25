@@ -698,12 +698,13 @@ export type RpcCommand =
 
 	// Plugin detail and settings (C1). `pluginId` is the npm package name (the
 	// npm install channel backs settings/features; see rpc-plugins.ts).
-	| { id?: string; type: "get_plugin_detail"; pluginId: string }
+	| { id?: string; type: "get_plugin_detail"; pluginId: string; scope?: "user" | "project" }
 	| {
 			id?: string;
 			type: "set_plugin_features";
 			pluginId: string;
 			features: string[];
+			scope?: "user" | "project";
 	  }
 	| {
 			id?: string;
@@ -711,12 +712,14 @@ export type RpcCommand =
 			pluginId: string;
 			key: string;
 			value: unknown;
+			scope?: "user" | "project";
 	  }
 	| {
 			id?: string;
 			type: "delete_plugin_setting";
 			pluginId: string;
 			key: string;
+			scope?: "user" | "project";
 	  }
 
 	// Workspace directories (TUI /dirs /add-dir /remove-dir /move parity).
