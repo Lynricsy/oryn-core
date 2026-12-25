@@ -13,13 +13,7 @@
  */
 import * as fs from "node:fs";
 import * as path from "node:path";
-import {
-	AgentBusyError,
-	type AgentMessage,
-	type AgentTool,
-	agentPauseGate,
-	ThinkingLevel,
-} from "@oh-my-pi/pi-agent-core";
+import { type AgentMessage, type AgentTool, agentPauseGate, ThinkingLevel } from "@oh-my-pi/pi-agent-core";
 import {
 	type Api,
 	type AudioContent,
@@ -342,10 +336,7 @@ import {
 } from "./oryn-subagent-queue";
 import { OrynShellPseudoProjector } from "./oryn-shell-pseudo";
 import { OrynToolExecutor } from "./oryn-tool-exec";
-import {
-	handleOrynCancelJob,
-	orynPlanModeConflict,
-} from "./oryn-ui-parity";
+import { handleOrynCancelJob, orynPlanModeConflict } from "./oryn-ui-parity";
 import type {
 	RpcAbortAndRestoreQueueResult,
 	RpcAvailableModelsResult,
@@ -7059,21 +7050,23 @@ export async function runRpcMode(session: AgentSession, options: RpcModeOptions 
 									const admitted = Promise.withResolvers<void>();
 									// Oryn：循环的第一轮也是一条受理的输入，停止按钮靠回合标识认它（oryn-turn.ts）
 									orynTurns.admitted();
-									const run = loopController.capture(promptText, (onPromptReachedAgent, giveBack) =>
-										runRpcSkillCommand(
-											session,
-											invocation,
-											"followUp",
-											built,
-											() => {
-												wasAdmitted = true;
-												onPromptReachedAgent();
-												admitted.resolve();
-											},
-											undefined,
-											queued => promptResults.watchQueued(queued, giveBack),
-										),
-									).finally(() => orynTurns.settle());
+									const run = loopController
+										.capture(promptText, (onPromptReachedAgent, giveBack) =>
+											runRpcSkillCommand(
+												session,
+												invocation,
+												"followUp",
+												built,
+												() => {
+													wasAdmitted = true;
+													onPromptReachedAgent();
+													admitted.resolve();
+												},
+												undefined,
+												queued => promptResults.watchQueued(queued, giveBack),
+											),
+										)
+										.finally(() => orynTurns.settle());
 									try {
 										await Promise.race([admitted.promise, run]);
 									} catch (dispatchError) {
@@ -7090,18 +7083,20 @@ export async function runRpcMode(session: AgentSession, options: RpcModeOptions 
 								let wasAdmitted = false;
 								const admitted = Promise.withResolvers<void>();
 								orynTurns.admitted();
-								const run = loopController.capture(promptText, (onPromptReachedAgent, giveBack) =>
-									session.prompt(promptText, {
-										streamingBehavior: "followUp",
-										onPromptAdmitted: () => {
-											wasAdmitted = true;
-											admitted.resolve();
-										},
-										onPromptReachedAgent,
-										onPromptQueued: queued => promptResults.watchQueued(queued, giveBack),
-										throwOnDrop: true,
-									}),
-								).finally(() => orynTurns.settle());
+								const run = loopController
+									.capture(promptText, (onPromptReachedAgent, giveBack) =>
+										session.prompt(promptText, {
+											streamingBehavior: "followUp",
+											onPromptAdmitted: () => {
+												wasAdmitted = true;
+												admitted.resolve();
+											},
+											onPromptReachedAgent,
+											onPromptQueued: queued => promptResults.watchQueued(queued, giveBack),
+											throwOnDrop: true,
+										}),
+									)
+									.finally(() => orynTurns.settle());
 								try {
 									await Promise.race([admitted.promise, run]);
 								} catch (dispatchError) {
