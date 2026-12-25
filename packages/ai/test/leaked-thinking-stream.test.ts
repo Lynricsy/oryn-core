@@ -602,6 +602,42 @@ describe("wrapLeakedThinkingStream", () => {
 		]);
 	});
 
+	it("keeps the marks that say how to present a thinking block on every projection path", async () => {
+		const signature = "sig";
+		const { events, result } = await run(s => {
+			// The mark known when the block opens reaches consumers while it still streams.
+			s.emit("thinking_delta", 0, "Tests are running.", { progressUpdate: true }).emit("thinking_end", 0);
+			// `narration` is only known once the signature completes the block.
+			s.emit("thinking_delta", 1, "Now the build.").emit("thinking_end", 1, "", {
+				thinkingSignature: signature,
+				narration: true,
+			});
+			s.emit("thinking_end", 2, "", { thinkingSignature: signature, titles: true });
+			s.emit("thinking_delta", 3, "Plain reasoning.").emit("thinking_end", 3);
+			s.done();
+		});
+		expect(result.content).toEqual([
+			{ type: "thinking", thinking: "Tests are running.", progressUpdate: true, duration: expect.any(Number) },
+			{
+				type: "thinking",
+				thinking: "Now the build.",
+				thinkingSignature: signature,
+				narration: true,
+				duration: expect.any(Number),
+			},
+			{
+				type: "thinking",
+				thinking: "",
+				thinkingSignature: signature,
+				titles: true,
+				duration: expect.any(Number),
+			},
+			{ type: "thinking", thinking: "Plain reasoning.", duration: expect.any(Number) },
+		]);
+		const firstDelta = events.find(event => event.type === "thinking_delta");
+		expect(firstDelta?.partial.content[0]).toMatchObject({ progressUpdate: true });
+	});
+
 	it("preserves native tool-call ids and streamed partial JSON while healing", async () => {
 		const inner = new AssistantMessageEventStream();
 		const iterator = wrapLeakedThinkingStream(inner)[Symbol.asyncIterator]();
@@ -852,6 +888,33 @@ describe("leaked thinking healing through stream()", () => {
 				thinkingSignature: "sig_thinking",
 				duration: expect.any(Number),
 			},
+		]);
+	});
+
+	it("marks Anthropic narration served through a gateway", async () => {
+		// Header `{1: 36, 3: 2, 7: 1, 8: "narration"}` in an envelope, as Claude signs between-tool prose.
+		const signature = Buffer.from([
+			0x08,
+			0x04,
+			0x12,
+			0x13,
+			0x0a,
+			0x11,
+			0x08,
+			0x24,
+			0x18,
+			0x02,
+			0x38,
+			0x01,
+			0x42,
+			0x09,
+			...Buffer.from("narration"),
+		]).toString("base64");
+		const { fetch } = sseFetch(anthropicSse([thinkingBlock("The build is running.", signature)]));
+		const gateway = { baseUrl: "http://127.0.0.1:7811/llm/anthropic" };
+		const result = await stream(anthropicModel(gateway), context, { apiKey: "test", fetch }).result();
+		expect(thinks(result)).toMatchObject([
+			{ thinking: "The build is running.", thinkingSignature: signature, narration: true },
 		]);
 	});
 

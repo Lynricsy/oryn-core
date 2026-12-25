@@ -23,8 +23,8 @@
  * fences, so wrapping a provider that already heals (or wrapping twice) is a
  * harmless pass-through. Signatures are load-bearing for Google/Gemini/Vertex
  * thought round-tripping, so text sub-blocks carry the source `textSignature`,
- * forwarded thinking blocks their `thinkingSignature` and `summary` state, and forwarded tool calls
- * their `thoughtSignature`.
+ * forwarded thinking blocks their `thinkingSignature`, `summary` state and presentation marks
+ * (`narration`, `progressUpdate`, `titles`), and forwarded tool calls their `thoughtSignature`.
  *
  * Modeled on {@link wrapInbandToolStream} / `InbandStreamProjector` in
  * `../dialect/owned-stream.ts`. Native tool-call events are forwarded verbatim;
@@ -75,10 +75,13 @@ function syncToolCall(target: StreamingToolCall, source: StreamingToolCall): voi
 	syncToolCallSymbols(target, source);
 }
 
-/** Copy the replay-relevant state a source thinking block has gained so far. */
+/** Copy the replay state and presentation marks a source thinking block has gained so far. */
 function adoptThinkingState(target: ThinkingContent, source: ThinkingContent | undefined): void {
 	if (source?.thinkingSignature !== undefined) target.thinkingSignature = source.thinkingSignature;
 	if (source?.summary !== undefined) target.summary = source.summary;
+	if (source?.narration !== undefined) target.narration = source.narration;
+	if (source?.progressUpdate !== undefined) target.progressUpdate = source.progressUpdate;
+	if (source?.titles !== undefined) target.titles = source.titles;
 }
 
 /**
