@@ -657,11 +657,10 @@ describe("回合绑定的中止（orynTurn）", () => {
 					type: "abort",
 					orynTurn: by === "刚结束的回合" ? next.after : next.id,
 				});
-				// `/loop` 不等 800 毫秒，中止到达时下一轮可能已经开始：那就如实说换了回合，再带现在的标识停
+				// 循环一静止就开始下一轮，中止到达时它可能已经在跑：那就如实说换了回合，再停一次
 				if (answer.success) {
 					expect(answer.data).toEqual({ orynCancelled: "loop" });
 				} else {
-					expect(name).toBe("/loop");
 					expect(answer.code).toBe("turn_changed");
 					await client.data({ type: "abort" });
 				}
