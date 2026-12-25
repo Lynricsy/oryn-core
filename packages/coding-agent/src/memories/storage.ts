@@ -194,22 +194,30 @@ interface Stage1CandidateParams {
 	cwd?: string;
 }
 
-interface ThreadRow {
-	id: string;
-	updated_at: number;
-	rollout_path: string;
-	cwd: string;
-	source_kind: string;
-}
-
-function toMemoryThread(row: ThreadRow): MemoryThread {
-	return {
+/**
+ * Most recently updated thread rows, newest first: the candidates
+ * {@link claimStage1Jobs} considers, which `runPhase1` re-stats first.
+ */
+export function listRecentThreads(db: Database, limit: number, cwd?: string): MemoryThread[] {
+	const sql =
+		cwd === undefined
+			? "SELECT id, updated_at, rollout_path, cwd, source_kind FROM threads ORDER BY updated_at DESC LIMIT ?"
+			: "SELECT id, updated_at, rollout_path, cwd, source_kind FROM threads WHERE cwd = ? ORDER BY updated_at DESC LIMIT ?";
+	const args = cwd === undefined ? [limit] : [normalizeScopeCwd(cwd), limit];
+	const rows = db.prepare(sql).all(...args) as Array<{
+		id: string;
+		updated_at: number;
+		rollout_path: string;
+		cwd: string;
+		source_kind: string;
+	}>;
+	return rows.map(row => ({
 		id: row.id,
 		updatedAt: row.updated_at,
 		rolloutPath: row.rollout_path,
 		cwd: row.cwd,
 		sourceKind: row.source_kind,
-	};
+	}));
 }
 
 /** Recent, idle, not-forgotten sessions whose current content has not been read yet. */
@@ -222,17 +230,32 @@ SELECT id, updated_at, rollout_path, cwd, source_kind FROM threads
 WHERE id NOT IN (SELECT thread_id FROM forgotten_threads)${cwd === undefined ? "" : " AND cwd = ?"}
 ORDER BY updated_at DESC LIMIT ?`;
 	const candidateArgs = cwd === undefined ? [threadScanLimit] : [normalizeScopeCwd(cwd), threadScanLimit];
-	const rows = db.prepare(candidateSql).all(...candidateArgs) as ThreadRow[];
+	const rows = db.prepare(candidateSql).all(...candidateArgs) as Array<{
+		id: string;
+		updated_at: number;
+		rollout_path: string;
+		cwd: string;
+		source_kind: string;
+	}>;
 	const excluded = new Set(excludeThreadIds);
 	const outputAt = db.prepare("SELECT source_updated_at FROM stage1_outputs WHERE thread_id = ?");
-	return rows.map(toMemoryThread).filter(row => {
-		if (excluded.has(row.id)) return false;
-		if (row.sourceKind !== "cli" && row.sourceKind !== "app") return false;
-		if (nowSec - row.updatedAt > maxAgeSec) return false;
-		if (nowSec - row.updatedAt < minIdleSec) return false;
+	const candidates: MemoryThread[] = [];
+	for (const row of rows) {
+		if (excluded.has(row.id)) continue;
+		if (row.source_kind !== "cli" && row.source_kind !== "app") continue;
+		if (nowSec - row.updated_at > maxAgeSec) continue;
+		if (nowSec - row.updated_at < minIdleSec) continue;
 		const stage1 = outputAt.get(row.id) as { source_updated_at?: number } | undefined;
-		return (stage1?.source_updated_at ?? 0) < row.updatedAt;
-	});
+		if ((stage1?.source_updated_at ?? 0) >= row.updated_at) continue;
+		candidates.push({
+			id: row.id,
+			updatedAt: row.updated_at,
+			rolloutPath: row.rollout_path,
+			cwd: row.cwd,
+			sourceKind: row.source_kind,
+		});
+	}
+	return candidates;
 }
 
 /** How many sessions a claim with these parameters could still take, ignoring the concurrency cap. */
@@ -262,14 +285,6 @@ export function countClaimableStage1Threads(db: Database, params: Stage1Candidat
 		count++;
 	}
 	return count;
-}
-
-/** Most recently updated thread rows, newest first, which `runPhase1` re-stats before claiming. */
-export function listRecentThreads(db: Database, limit: number): MemoryThread[] {
-	const rows = db
-		.prepare("SELECT id, updated_at, rollout_path, cwd, source_kind FROM threads ORDER BY updated_at DESC LIMIT ?")
-		.all(limit) as ThreadRow[];
-	return rows.map(toMemoryThread);
 }
 
 export function claimStage1Jobs(

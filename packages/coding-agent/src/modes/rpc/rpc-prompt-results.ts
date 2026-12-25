@@ -76,6 +76,7 @@ interface OpenPrompt {
 export class RpcPromptResults {
 	#agentStarts = 0;
 	#open = new Map<RpcPromptTicket, OpenPrompt>();
+	#queuedWatchers = new Map<AgentMessage, () => void>();
 	readonly #session: SessionSettleState;
 	readonly #output: (frame: RpcPromptResultFrame) => void;
 	readonly #scheduledTurn: RpcScheduledTurnProbe | undefined;
@@ -150,6 +151,16 @@ export class RpcPromptResults {
 	}
 
 	/**
+	 * Track a non-ticketed queued message (e.g. from `set_loop_mode`) so {@link withdraw} runs
+	 * `onWithdrawn` if a host queue edit removes it before the agent consumes it.
+	 */
+	watchQueued(messages: readonly AgentMessage[], onWithdrawn: () => void): void {
+		const message = messages.at(-1);
+		if (!message || !this.#isQueued) return;
+		this.#queuedWatchers.set(message, onWithdrawn);
+	}
+
+	/**
 	 * The prompt's work reached the agent (dispatched or queued). Reports now if
 	 * its own run already yielded, otherwise at the next yield.
 	 */
@@ -206,6 +217,7 @@ export class RpcPromptResults {
 	 */
 	abortOpen(): void {
 		this.#failedAutoRetryError = undefined;
+		this.#pruneQueuedWatchers();
 		for (const [ticket, open] of this.#open) {
 			if (open.waiting) this.#report(ticket, true, { status: "aborted" });
 			// A prompt with no run started since it was accepted was not detached: a
@@ -225,6 +237,11 @@ export class RpcPromptResults {
 		for (const [ticket, open] of this.#open) {
 			if (open.queuedMessage && this.#isQueued?.(open.queuedMessage)) queued.push([ticket, open]);
 		}
+		const watched: [AgentMessage, () => void][] = [];
+		for (const [message, onWithdrawn] of this.#queuedWatchers) {
+			if (this.#isQueued?.(message)) watched.push([message, onWithdrawn]);
+			else this.#queuedWatchers.delete(message);
+		}
 		const result = edit();
 		let withdrawn = false;
 		for (const [ticket, open] of queued) {
@@ -233,8 +250,20 @@ export class RpcPromptResults {
 			this.#report(ticket, true, { status: "aborted" });
 			withdrawn = true;
 		}
+		for (const [message, onWithdrawn] of watched) {
+			if (this.#isQueued?.(message)) continue;
+			this.#queuedWatchers.delete(message);
+			onWithdrawn();
+			withdrawn = true;
+		}
 		if (withdrawn) this.#settledWithoutRun?.();
 		return result;
+	}
+
+	#pruneQueuedWatchers(): void {
+		for (const message of this.#queuedWatchers.keys()) {
+			if (!this.#isQueued?.(message)) this.#queuedWatchers.delete(message);
+		}
 	}
 
 	/** Track run boundaries; call after the event has been written so `prompt_result` follows its yield. */
@@ -264,6 +293,7 @@ export class RpcPromptResults {
 			return;
 		}
 		if (event.type !== "agent_end" && (event.type !== "agent_pause" || !event.yielded)) return;
+		this.#pruneQueuedWatchers();
 		const failedAutoRetryError = this.#failedAutoRetryError;
 		this.#failedAutoRetryError = undefined;
 		if (this.#open.size === 0) return;
@@ -370,6 +400,7 @@ function promptError(message: AssistantMessage): RpcPromptError {
 		errorMessage: message.errorMessage,
 		errorClassificationMessage: message.errorClassificationMessage,
 		errorStatus: message.errorStatus,
+		errorRequiresCompaction: message.errorRequiresCompaction,
 	});
 	const error: RpcPromptError = {
 		message: message.errorMessage ? stripRawHttpRequestDiagnostics(message.errorMessage) : "Provider request failed",

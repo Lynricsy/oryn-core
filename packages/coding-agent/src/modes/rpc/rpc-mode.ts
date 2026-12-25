@@ -13,7 +13,13 @@
  */
 import * as fs from "node:fs";
 import * as path from "node:path";
-import { type AgentMessage, type AgentTool, agentPauseGate, ThinkingLevel } from "@oh-my-pi/pi-agent-core";
+import {
+	AgentBusyError,
+	type AgentMessage,
+	type AgentTool,
+	agentPauseGate,
+	ThinkingLevel,
+} from "@oh-my-pi/pi-agent-core";
 import {
 	type Api,
 	type AudioContent,
@@ -90,7 +96,12 @@ import {
 } from "../view-model/prompt/word-completion";
 import { requestTextPrediction, textPredictionBackend } from "../../predict/client";
 import { AgentLifecycleManager } from "../../registry/agent-lifecycle";
-import { type AgentSession, type NavigateTreeResult, SessionBusyError } from "../../session/agent-session";
+import {
+	type AgentSession,
+	type NavigateTreeResult,
+	PromptDroppedError,
+	SessionBusyError,
+} from "../../session/agent-session";
 import type { AgentSessionHandle } from "../../session/agent-session-handle";
 import { agentMesh } from "../../irc/mesh";
 import { disposeLocalMcpHost } from "../../mcp/host/local";
@@ -117,7 +128,7 @@ import { executeAcpBuiltinSlashCommand } from "../../slash-commands/acp-builtins
 import { buildAvailableSlashCommands } from "../../slash-commands/available-commands";
 import type { SlashCommandHostFeature } from "../../slash-commands/types";
 import { listLogoutAccounts, logoutCredential } from "../../slash-commands/helpers/logout";
-import { describeRedeemOutcome, toResetUsageAccounts } from "../../slash-commands/helpers/reset-usage";
+import { describeRedeemOutcome, toResetSelectorAccounts } from "../../slash-commands/helpers/reset-usage";
 import { sttClient } from "../../stt/asr-client";
 import { resolveSttModelSpec } from "../../stt/models";
 import type { ToolSession } from "../../tools";
@@ -166,7 +177,7 @@ import {
 	saveSessionModelPreset,
 	sessionModelPresetInEffect,
 } from "../../config/model-presets";
-import { cfgModelPreset } from "../../config/model-settings";
+import { cfgModelPreset, cfgModelRoleStorage } from "../../config/model-settings";
 import type { ExtensionUISearchSource } from "../../extensibility/extensions/search-select";
 import { createModelBrowserSource } from "../model-browser-source";
 import { reviewForeignConfig } from "../foreign-config-migration";
@@ -209,6 +220,7 @@ import {
 	applyRpcMcpReauth,
 	applyRpcMcpReauthCancel,
 	applyRpcMcpTest,
+	applyRpcMcpUpdate,
 	type RpcMcpOAuthUi,
 	RpcMcpReauthBusyError,
 } from "./rpc-mcp-extra";
@@ -227,7 +239,7 @@ import {
 	buildRpcModelRoles,
 	rpcModelRoleValue,
 } from "./rpc-model-roles";
-import { RpcGoalModeController, RpcLoopModeController, RpcVibeModeController } from "./rpc-modes";
+import { RpcGoalModeController, RpcVibeModeController } from "./rpc-modes";
 import { runRpcOmfg } from "./rpc-omfg";
 import {
 	buildRpcOmpUpdate,
@@ -332,8 +344,6 @@ import { OrynShellPseudoProjector } from "./oryn-shell-pseudo";
 import { OrynToolExecutor } from "./oryn-tool-exec";
 import {
 	handleOrynCancelJob,
-	isOrynLoopPromptCandidate,
-	orynHostLoopCommand,
 	orynPlanModeConflict,
 } from "./oryn-ui-parity";
 import type {
@@ -354,6 +364,7 @@ import type {
 	RpcHostUriCancelRequest,
 	RpcHostUriRequest,
 	RpcHostUriResult,
+	RpcLoopModeState,
 	RpcModelCatalogUpdateFrame,
 	RpcOpenSessionResult,
 	RpcReloadPluginsResult,
@@ -884,6 +895,7 @@ const BACKGROUND_COMMANDS: ReadonlySet<string> = new Set<RpcCommand["type"]>([
 	"marketplace_action",
 	"mcp_action",
 	"mcp_add",
+	"mcp_update",
 	"reload_plugins",
 	"reload",
 	"set_api_key",
@@ -1026,6 +1038,7 @@ const SESSION_CHANGE_TYPES: Record<string, true> = {
 	new_session: true,
 	switch_session: true,
 	branch: true,
+	btw_branch: true,
 	fork: true,
 	open_session: true,
 };
@@ -2556,6 +2569,8 @@ export async function runRpcMode(session: AgentSession, options: RpcModeOptions 
 	const loopController = new RpcLoopController(session, {
 		onUpdate: loop => {
 			output({ type: "loop_updated", loop });
+			// Oryn：前端的循环状态条读这个帧（带循环内容），与 `loop_updated` 同源
+			output({ type: "loop_mode_update", state: projectRpcLoopModeState() });
 			orynTurns.refresh();
 			// The loop's last yield held goal continuation back; with the loop gone, the goal may go on.
 			if (loop === null) goalController.continuationUnblocked();
@@ -2635,7 +2650,7 @@ export async function runRpcMode(session: AgentSession, options: RpcModeOptions 
 	});
 	const orynEntryCommit = new OrynEntryCommit(session, output);
 	const orynTurns = new OrynTurns(session, output, () => {
-		const loop = loopController.scheduledKey ?? loopModeController.scheduledKey;
+		const loop = loopController.scheduledKey;
 		const goal = loop === undefined ? goalController.scheduledKey : undefined;
 		if (loop !== undefined) return { kind: "loop", key: loop };
 		return goal === undefined ? undefined : { kind: "goal", key: goal };
@@ -2782,6 +2797,21 @@ export async function runRpcMode(session: AgentSession, options: RpcModeOptions 
 		preciseModeController.restore();
 		await reconcilePlanAfterSwitch();
 	});
+	const hasActiveOrPausedGoal = (): boolean => {
+		const state = session.getGoalModeState();
+		return state?.enabled === true || state?.goal.status === "paused";
+	};
+	const projectRpcLoopModeState = (): RpcLoopModeState => {
+		const state = loopController.state;
+		if (!state) return { enabled: false, state: "off" };
+		return {
+			enabled: true,
+			state: state.state,
+			...(loopController.prompt !== undefined ? { prompt: loopController.prompt } : {}),
+			...(state.limit ? { limit: state.limit } : {}),
+			...(state.condition ? { condition: state.condition } : {}),
+		};
+	};
 	const setPlanModeUnified = async (
 		enabled: boolean,
 	): Promise<{ ok: true; state: PlanModeState | undefined } | { ok: false; message: string; code?: string }> => {
@@ -2820,7 +2850,7 @@ export async function runRpcMode(session: AgentSession, options: RpcModeOptions 
 			if (vibeModeController.enabled) {
 				return { ok: false, message: "Exit vibe mode first." };
 			}
-			if (goalModeController.state.enabled || goalModeController.state.status === "paused") {
+			if (hasActiveOrPausedGoal()) {
 				return { ok: false, message: "Exit goal mode first." };
 			}
 			await planApprovalController.enter({ steerIfStreaming: true });
@@ -2838,21 +2868,6 @@ export async function runRpcMode(session: AgentSession, options: RpcModeOptions 
 		session,
 		goals: goalController,
 		onError: err => output(error(undefined, "goal", err.message)),
-	});
-	const loopModeController = new RpcLoopModeController({
-		session,
-		output,
-		onError: err => output(error(undefined, "loop", err.message)),
-		// Oryn：与 TUI `submitInteractiveInput` 一致，每轮重走 skill 派发，非 skill 才作普通 prompt。
-		submit: async text => {
-			orynTurns.admitted();
-			try {
-				if (!(await tryRunRpcSkillCommand(session, text, "followUp")))
-					await session.prompt(text, { streamingBehavior: "followUp" });
-			} finally {
-				orynTurns.settle();
-			}
-		},
 	});
 
 	// Shutdown request flag (wrapped in object to allow mutation with const)
@@ -3296,8 +3311,14 @@ export async function runRpcMode(session: AgentSession, options: RpcModeOptions 
 	});
 	session.scheduledPrompts.start();
 
+	let watchedCatalogRefresh: Promise<void> | undefined;
+	let unsubscribeCatalogLanded: (() => void) | undefined;
+
 	const disposeAndExit = async (exitCode = 0): Promise<never> => {
 		try {
+			unsubscribeCatalogLanded?.();
+			unsubscribeCatalogLanded = undefined;
+			watchedCatalogRefresh = undefined;
 			unsubscribeScheduledPrompts();
 			session.scheduledPrompts.stop();
 			// The process ends regardless; report an unsaved side answer instead of skipping dispose.
@@ -3429,7 +3450,7 @@ export async function runRpcMode(session: AgentSession, options: RpcModeOptions 
 			settleWatcher.observe(event);
 		});
 
-		// Fork-specific event observers (plan/goal/loop/aside controllers).
+		// Fork-specific event observers (plan approval + aside tracking).
 		session.subscribeRunState(state => {
 			if (state === "running") btw.beginWorkingRun();
 		});
@@ -3444,7 +3465,6 @@ export async function runRpcMode(session: AgentSession, options: RpcModeOptions 
 						last?.stopReason === "aborted" || last?.stopReason === "error" ? "stopped" : "finished",
 					);
 				}
-				loopModeController.onAgentEnd();
 				// Oryn：目标与两套循环都已决定要不要自动续跑（oryn-turn.ts）
 				orynTurns.yielded();
 				if (planModelController.hasPendingSwitch) {
@@ -3523,8 +3543,7 @@ export async function runRpcMode(session: AgentSession, options: RpcModeOptions 
 			!session.restrictToolNames &&
 			!session.getPlanModeState()?.enabled &&
 			!vibeModeController.enabled &&
-			!goalModeController.state.enabled &&
-			goalModeController.state.status !== "paused";
+			!hasActiveOrPausedGoal();
 		session.setPreciseModeState(canEnable ? { enabled: true } : undefined);
 	};
 
@@ -3571,26 +3590,39 @@ export async function runRpcMode(session: AgentSession, options: RpcModeOptions 
 		refreshPending,
 		generation: session.modelRegistry.getCatalogGeneration(),
 	});
-	const modelCatalogUpdateFrame = (): RpcModelCatalogUpdateFrame => ({
+	const modelCatalogUpdateFrame = (refreshPending = false): RpcModelCatalogUpdateFrame => ({
 		type: "model_catalog_update",
-		...modelCatalogSnapshot(false),
+		...modelCatalogSnapshot(refreshPending),
 		...buildRpcProvidersResult(session),
 	});
 	let lastCatalogEventGeneration = -1;
-	const emitModelCatalogUpdate = (): void => {
+	let lastCatalogRefreshPending = false;
+	const emitModelCatalogUpdate = (refreshPending = watchedCatalogRefresh !== undefined, force = false): void => {
 		if (collabController.isGuest) return;
-		const frame = modelCatalogUpdateFrame();
-		if (frame.generation <= lastCatalogEventGeneration) return;
-		lastCatalogEventGeneration = frame.generation;
+		const frame = modelCatalogUpdateFrame(refreshPending);
+		const settledTransition = lastCatalogRefreshPending && !refreshPending;
+		if (!force && !settledTransition && frame.generation <= lastCatalogEventGeneration) return;
+		lastCatalogEventGeneration = Math.max(lastCatalogEventGeneration, frame.generation);
+		lastCatalogRefreshPending = refreshPending;
 		output(frame);
 	};
-	let watchedCatalogRefresh: Promise<void> | undefined;
 	const watchCatalogRefresh = (refresh: Promise<void>): void => {
 		if (watchedCatalogRefresh === refresh) return;
+		unsubscribeCatalogLanded?.();
+		unsubscribeCatalogLanded = undefined;
 		watchedCatalogRefresh = refresh;
+		lastCatalogRefreshPending = true;
+		lastCatalogEventGeneration = Math.max(lastCatalogEventGeneration, session.modelRegistry.getCatalogGeneration());
+		const unsubscribe = session.modelRegistry.onCatalogLanded(() => {
+			if (watchedCatalogRefresh === refresh) emitModelCatalogUpdate(true, true);
+		});
+		unsubscribeCatalogLanded = unsubscribe;
 		void refresh.finally(() => {
-			if (watchedCatalogRefresh === refresh) watchedCatalogRefresh = undefined;
-			emitModelCatalogUpdate();
+			if (watchedCatalogRefresh !== refresh) return;
+			unsubscribeCatalogLanded?.();
+			unsubscribeCatalogLanded = undefined;
+			watchedCatalogRefresh = undefined;
+			emitModelCatalogUpdate(false);
 		});
 	};
 	const refreshModelCatalog = async (forceRefresh: boolean): Promise<RpcAvailableModelsResult> => {
@@ -3687,8 +3719,6 @@ export async function runRpcMode(session: AgentSession, options: RpcModeOptions 
 					const { streamingBehavior } = command;
 					// Runs `text` as a skill when it is one; nothing when it is not and the submission is still current.
 					const dispatchSkill = async (): Promise<OrderedInputOutcome | undefined> => {
-						// Oryn: TUI records a skill submitted in loop mode as the loop prompt, streaming or not.
-						if (resolveRpcSkillInvocation(session, text)) loopModeController.onHostPrompt(text);
 						const skillResult = await dispatchRpcSkillPrompt({
 							ticket: promptTicket,
 							session,
@@ -3747,8 +3777,6 @@ export async function runRpcMode(session: AgentSession, options: RpcModeOptions 
 									},
 							// Only a prompt sent with a streamingBehavior can be queued behind a running turn.
 							runLoopCommand: args =>
-								// Oryn：`set_loop_mode` 的循环开着时由它响应，两套循环不同时运行
-								orynHostLoopCommand(loopModeController, args) ??
 								loopController.command(args, { queued: command.streamingBehavior !== undefined }),
 							runGoalCommand: args =>
 								goalController.runCommand(args, {
@@ -3808,9 +3836,6 @@ export async function runRpcMode(session: AgentSession, options: RpcModeOptions 
 				if (!(await isCurrent()) || session.sessionManager.getSessionId() !== transcriptId || !ticket) {
 					return "cancelled";
 				}
-				// Oryn: an idle user prompt in loop mode becomes the loop prompt (TUI parity).
-				if (command.type === "prompt" && isOrynLoopPromptCandidate(session, text))
-					loopModeController.onHostPrompt(text);
 				await watchAndReportPromptResult({
 					ticket,
 					// A loop waiting for its prompt takes this one only once it reaches the agent:
@@ -3958,7 +3983,6 @@ export async function runRpcMode(session: AgentSession, options: RpcModeOptions 
 				const cancelled = orynTurns.next?.kind;
 				if (command.orynNotice && (session.isStreaming || cancelled)) recordStopNotice(session, command.orynNotice);
 				// TUI Esc pauses the loop before aborting the current iteration.
-				loopModeController.pause();
 				goalController.stopForHostAbort();
 				loopController.stopForHostAbort();
 				abortBuiltinCommands("RPC command aborted by host");
@@ -3975,8 +3999,6 @@ export async function runRpcMode(session: AgentSession, options: RpcModeOptions 
 				// dequeued but never recorded) before aborting, so neither the aborted turn nor
 				// abort()'s stranded-queue drain can run it.
 				const restored = promptResults.withdraw(() => session.clearQueue({ forInterrupt: true }));
-				// Oryn：与 `abort` 一致，`set_loop_mode` 的循环也停下，否则 800 毫秒后又自己开始下一轮
-				loopModeController.pause();
 				goalController.stopForHostAbort();
 				loopController.stopForHostAbort();
 				abortBuiltinCommands("RPC command aborted by host");
@@ -4043,7 +4065,6 @@ export async function runRpcMode(session: AgentSession, options: RpcModeOptions 
 				const refused = orynTurns.refuse(command.orynTurn);
 				if (refused) return error(id, "abort_and_prompt", refused.message, refused.code);
 				orynTurns.cancelInput();
-				loopModeController.pause();
 				if (collabController.sendAbort()) {
 					collabController.sendPrompt(command.message, command.images);
 					return success(id, "abort_and_prompt");
@@ -4053,7 +4074,6 @@ export async function runRpcMode(session: AgentSession, options: RpcModeOptions 
 				abortBuiltinCommands("RPC command aborted by host");
 				await session.abort({ reason: USER_INTERRUPT_LABEL });
 				// After the abort so the aborted run's terminal agent_end cannot settle this prompt.
-				loopModeController.onHostPrompt(command.message);
 				const ticket = promptResults.begin(id);
 				void dispatchOrderedUserInput(command, ticket, audios).then(
 					outcome => {
@@ -4157,7 +4177,7 @@ export async function runRpcMode(session: AgentSession, options: RpcModeOptions 
 				await stopDictationForSessionChange();
 				await btw.close();
 				await goalController.beginSessionChange();
-				if (command.type === "branch" && command.interrupt) loopModeController.pause();
+				if (command.type === "branch" && command.interrupt) loopController.stopForHostAbort();
 				using runEnd = watchRunEnd(session);
 				let result: RpcSessionChangeResult | undefined;
 				planSwitchRestoresJournal = change.type === "switch_session";
@@ -5259,7 +5279,9 @@ export async function runRpcMode(session: AgentSession, options: RpcModeOptions 
 					const hostModel = collabController.guestState?.model ?? session.model;
 					const efforts = hostModel ? getSupportedEfforts(hostModel) : [];
 					if (efforts.length === 0) return success(id, "cycle_thinking_level", null);
-					const levels: Array<ThinkingLevel | "auto"> = [ThinkingLevel.Off, "auto", ...efforts];
+					const levels: Array<ThinkingLevel | "auto"> = canTurnThinkingOff(hostModel)
+						? [ThinkingLevel.Off, "auto", ...efforts]
+						: ["auto", ...efforts];
 					const rawCurrent = collabController.guestState
 						? (collabController.guestState.thinkingConfigured ??
 							collabController.guestState.thinkingLevel ??
@@ -5287,9 +5309,13 @@ export async function runRpcMode(session: AgentSession, options: RpcModeOptions 
 				if (collabController.isGuest) {
 					const hostModel = collabController.guestState?.model ?? session.model;
 					const efforts = hostModel ? getSupportedEfforts(hostModel) : [];
-					return success(id, "get_available_thinking_levels", {
-						levels: efforts.length > 0 ? [ThinkingLevel.Off, ...efforts] : [ThinkingLevel.Off],
-					});
+					const levels =
+						efforts.length > 0
+							? canTurnThinkingOff(hostModel)
+								? [ThinkingLevel.Off, ...efforts]
+								: [...efforts]
+							: [ThinkingLevel.Off];
+					return success(id, "get_available_thinking_levels", { levels });
 				}
 				// Pi-compatible discovery: the selectable levels for the live model,
 				// including `off` where the model can stop thinking (the
@@ -5325,7 +5351,7 @@ export async function runRpcMode(session: AgentSession, options: RpcModeOptions 
 				// Preserve delivery lanes and cross-lane enqueue order so a remote
 				// editor can pull back the newest message and re-queue the rest
 				// without demoting steers to follow-ups.
-				const messages = session.clearQueueWithDelivery();
+				const messages = promptResults.withdraw(() => session.clearQueueWithDelivery());
 				return success(id, "dequeue", { messages });
 			}
 
@@ -5343,7 +5369,11 @@ export async function runRpcMode(session: AgentSession, options: RpcModeOptions 
 
 			case "queue_remove": {
 				try {
-					return success(id, "queue_remove", applyRpcQueueRemove(session, command.queueId));
+					return success(
+						id,
+						"queue_remove",
+						promptResults.withdraw(() => applyRpcQueueRemove(session, command.queueId)),
+					);
 				} catch (err) {
 					return error(id, "queue_remove", err instanceof Error ? err.message : String(err));
 				}
@@ -5362,7 +5392,11 @@ export async function runRpcMode(session: AgentSession, options: RpcModeOptions 
 			}
 
 			case "queue_clear": {
-				return success(id, "queue_clear", applyRpcQueueClear(session, command.lane));
+				return success(
+					id,
+					"queue_clear",
+					promptResults.withdraw(() => applyRpcQueueClear(session, command.lane)),
+				);
 			}
 
 			case "get_subagent_queue":
@@ -5649,7 +5683,7 @@ export async function runRpcMode(session: AgentSession, options: RpcModeOptions 
 			}
 
 			case "list_reset_credits": {
-				const accounts = toResetUsageAccounts(await session.listResetCredits()).map(account => ({
+				const accounts = toResetSelectorAccounts(await session.listResetCredits()).map(account => ({
 					label: account.label,
 					provider: account.provider,
 					providerLabel: account.providerLabel,
@@ -5660,6 +5694,8 @@ export async function runRpcMode(session: AgentSession, options: RpcModeOptions 
 					error: account.error,
 					unavailableReason: account.unavailableReason,
 					expiresAt: account.expiresAt,
+					...(account.creditLine ? { creditLine: account.creditLine } : {}),
+					...(account.creditLines?.length ? { creditLines: account.creditLines } : {}),
 				}));
 				return success(id, "list_reset_credits", { accounts });
 			}
@@ -6333,7 +6369,7 @@ export async function runRpcMode(session: AgentSession, options: RpcModeOptions 
 						},
 					});
 					await session.refreshAfterLogin(command.providerId);
-					emitModelCatalogUpdate();
+					emitModelCatalogUpdate(undefined, true);
 					return success(id, "login", { providerId: command.providerId });
 				} catch (err: unknown) {
 					// After a host cancel, whichever rejection reaches here first is the cancel.
@@ -6376,7 +6412,7 @@ export async function runRpcMode(session: AgentSession, options: RpcModeOptions 
 						error: toError(err).message,
 					});
 				}
-				emitModelCatalogUpdate();
+				emitModelCatalogUpdate(undefined, true);
 				return success(id, "set_api_key", { providerId: command.providerId });
 			}
 
@@ -6413,7 +6449,7 @@ export async function runRpcMode(session: AgentSession, options: RpcModeOptions 
 				if (!removed) {
 					return error(id, "logout", `Credential ${command.credentialId} is not stored for ${command.providerId}`);
 				}
-				emitModelCatalogUpdate();
+				emitModelCatalogUpdate(undefined, true);
 				return success(id, "logout", { remainingSource, ...(signOutError === undefined ? {} : { signOutError }) });
 			}
 
@@ -6918,19 +6954,36 @@ export async function runRpcMode(session: AgentSession, options: RpcModeOptions 
 			}
 
 			case "btw_branch": {
-				try {
-					const result = await btw.branch();
-					if (!result.cancelled) {
-						planModelController.reset();
-						subagentRegistry?.clear();
-						await emitAvailableCommandsUpdate();
-						planApprovalController.syncArmed();
-						syncPreciseModeFromSession();
-					}
-					return success(id, "btw_branch", result);
-				} catch (err: unknown) {
-					return error(id, "btw_branch", err instanceof Error ? err.message : String(err));
+				if (!btw.hasCompleted) {
+					return error(id, "btw_branch", "No completed /btw answer is available to branch.");
 				}
+				if (session.isBusyForSnapshot) {
+					return error(id, "btw_branch", new SessionBusyError("branch /btw").message, "session_busy");
+				}
+				await stopDictationForSessionChange();
+				await goalController.beginSessionChange();
+				let result: { cancelled: boolean; sessionFile: string | undefined } | undefined;
+				try {
+					result = await btw.branch();
+				} catch (err: unknown) {
+					if (err instanceof SessionBusyError) return error(id, "btw_branch", err.message, "session_busy");
+					return error(id, "btw_branch", err instanceof Error ? err.message : String(err));
+				} finally {
+					await goalController.endSessionChange({ detachedRun: false });
+					await goalController.settled();
+				}
+				if (!result.cancelled) {
+					inputGate.commitSessionChange(command);
+					promptResults.abortOpen();
+					planModelController.reset();
+					subagentRegistry?.clear();
+					void settleWatcher.check();
+					await emitAvailableCommandsUpdate();
+					emitSessionInfoUpdate();
+					planApprovalController.syncArmed();
+					syncPreciseModeFromSession();
+				}
+				return success(id, "btw_branch", result);
 			}
 
 			case "tan": {
@@ -6965,7 +7018,7 @@ export async function runRpcMode(session: AgentSession, options: RpcModeOptions 
 			}
 
 			case "get_loop_mode": {
-				return success(id, "get_loop_mode", loopModeController.state);
+				return success(id, "get_loop_mode", projectRpcLoopModeState());
 			}
 
 			case "set_loop_mode": {
@@ -6977,13 +7030,100 @@ export async function runRpcMode(session: AgentSession, options: RpcModeOptions 
 						"mode_unavailable_in_chat",
 					);
 				}
-				// Oryn：与 `/loop` 文本命令的循环互斥；关闭时两者都关
-				if (loopController.enabled) {
-					if (command.enabled) return error(id, "set_loop_mode", "A /loop is already on. Send `/loop off` first.");
-					loopController.command("off");
-				}
 				try {
-					return success(id, "set_loop_mode", loopModeController.setEnabled(command.enabled, command.args));
+					if (!command.enabled) {
+						loopController.command("off");
+						return success(id, "set_loop_mode", projectRpcLoopModeState());
+					}
+					const rawArgs = command.args?.trim() ?? "";
+					const wasEnabled = loopController.enabled;
+					let configuredGen: number | undefined;
+					const releaseSettle = settleWatcher.hold();
+					try {
+						const result = loopController.configure(rawArgs, { queued: true });
+						if ("error" in result) throw new Error(result.error);
+						configuredGen = loopController.generation;
+						if (result.prompt) {
+							const promptText = result.prompt;
+							const transcriptId = session.sessionManager.getSessionId();
+							const loopGen = configuredGen;
+							const isLoopStillCurrent = (): boolean =>
+								loopController.enabled &&
+								loopController.generation === loopGen &&
+								session.sessionManager.getSessionId() === transcriptId;
+							const invocation = resolveRpcSkillInvocation(session, promptText);
+							if (invocation) {
+								const built = await buildRpcSkillPrompt(session, invocation, isLoopStillCurrent);
+								if (built !== "cancelled" && isLoopStillCurrent()) {
+									let wasAdmitted = false;
+									const admitted = Promise.withResolvers<void>();
+									// Oryn：循环的第一轮也是一条受理的输入，停止按钮靠回合标识认它（oryn-turn.ts）
+									orynTurns.admitted();
+									const run = loopController.capture(promptText, (onPromptReachedAgent, giveBack) =>
+										runRpcSkillCommand(
+											session,
+											invocation,
+											"followUp",
+											built,
+											() => {
+												wasAdmitted = true;
+												onPromptReachedAgent();
+												admitted.resolve();
+											},
+											undefined,
+											queued => promptResults.watchQueued(queued, giveBack),
+										),
+									).finally(() => orynTurns.settle());
+									try {
+										await Promise.race([admitted.promise, run]);
+									} catch (dispatchError) {
+										if (!(dispatchError instanceof PromptDroppedError)) throw dispatchError;
+									}
+									if (wasAdmitted) {
+										void run.catch(dispatchError => {
+											if (dispatchError instanceof PromptDroppedError) return;
+											logger.warn("Loop skill prompt failed", { error: String(dispatchError) });
+										});
+									}
+								}
+							} else {
+								let wasAdmitted = false;
+								const admitted = Promise.withResolvers<void>();
+								orynTurns.admitted();
+								const run = loopController.capture(promptText, (onPromptReachedAgent, giveBack) =>
+									session.prompt(promptText, {
+										streamingBehavior: "followUp",
+										onPromptAdmitted: () => {
+											wasAdmitted = true;
+											admitted.resolve();
+										},
+										onPromptReachedAgent,
+										onPromptQueued: queued => promptResults.watchQueued(queued, giveBack),
+										throwOnDrop: true,
+									}),
+								).finally(() => orynTurns.settle());
+								try {
+									await Promise.race([admitted.promise, run]);
+								} catch (dispatchError) {
+									if (!(dispatchError instanceof PromptDroppedError)) throw dispatchError;
+								}
+								if (wasAdmitted) {
+									void run.catch(dispatchError => {
+										if (dispatchError instanceof PromptDroppedError) return;
+										logger.warn("Loop prompt failed", { error: String(dispatchError) });
+									});
+								}
+							}
+						}
+					} catch (setupError) {
+						if (!wasEnabled && loopController.enabled && loopController.generation === configuredGen) {
+							loopController.command("off");
+						}
+						throw setupError;
+					} finally {
+						releaseSettle();
+					}
+					return success(id, "set_loop_mode", projectRpcLoopModeState());
 				} catch (err: unknown) {
 					return error(id, "set_loop_mode", err instanceof Error ? err.message : String(err));
 				}
@@ -7035,9 +7175,16 @@ export async function runRpcMode(session: AgentSession, options: RpcModeOptions 
 						session.modelRegistry,
 					);
 					const activePreset = sessionModelPresetInEffect(session.settings);
+					const storage = cfgModelRoleStorage.get(session.settings);
 					let savedToPreset: string | undefined;
-					if (activePreset && editSessionModelRole(session.settings, session, command.role, roleValue)) {
-						savedToPreset = activePreset.preset;
+					let savedToSession = false;
+					if (activePreset || storage === "session") {
+						editSessionModelRole(session.settings, session, command.role, roleValue);
+						savedToPreset = activePreset?.preset;
+						savedToSession = savedToPreset === undefined;
+					} else if (storage === "project") {
+						if (roleValue === undefined) session.settings.clearProjectModelRole(command.role);
+						else session.settings.setProjectModelRole(command.role, roleValue);
 					} else {
 						session.settings.setModelRole(command.role, roleValue);
 					}
@@ -7052,6 +7199,7 @@ export async function runRpcMode(session: AgentSession, options: RpcModeOptions 
 						role: command.role,
 						modelId: roleValue ?? null,
 						...(savedToPreset ? { savedToPreset } : {}),
+						...(savedToSession ? { savedToSession: true } : {}),
 					});
 				} catch (err: unknown) {
 					return error(id, "set_model_role", err instanceof Error ? err.message : String(err));
@@ -7551,6 +7699,21 @@ export async function runRpcMode(session: AgentSession, options: RpcModeOptions 
 				}
 			}
 
+			case "mcp_update": {
+				try {
+					const result = await applyRpcMcpUpdate(
+						session,
+						command.name,
+						command.config,
+						command.scope,
+						command.targetName,
+					);
+					return success(id, "mcp_update", result);
+				} catch (err: unknown) {
+					return error(id, "mcp_update", err instanceof Error ? err.message : String(err));
+				}
+			}
+
 			case "mcp_test": {
 				// Background-dispatched (dispatchRpcInputFrame). Every outcome —
 				// including argument and probe failures — rides the result shape.
@@ -7599,7 +7762,7 @@ export async function runRpcMode(session: AgentSession, options: RpcModeOptions 
 
 			case "get_plugin_detail": {
 				try {
-					const detail = await buildRpcPluginDetail(session, command.pluginId);
+					const detail = await buildRpcPluginDetail(session, command.pluginId, command.scope);
 					return success(id, "get_plugin_detail", detail);
 				} catch (err: unknown) {
 					return error(id, "get_plugin_detail", err instanceof Error ? err.message : String(err));
@@ -7607,19 +7770,25 @@ export async function runRpcMode(session: AgentSession, options: RpcModeOptions 
 			}
 
 			case "set_plugin_features": {
-				const result = await applyRpcSetPluginFeatures(session, command.pluginId, command.features);
+				const result = await applyRpcSetPluginFeatures(session, command.pluginId, command.features, command.scope);
 				if (result.ok) await reloadPluginState();
 				return success(id, "set_plugin_features", result);
 			}
 
 			case "set_plugin_setting": {
-				const result = await applyRpcSetPluginSetting(session, command.pluginId, command.key, command.value);
+				const result = await applyRpcSetPluginSetting(
+					session,
+					command.pluginId,
+					command.key,
+					command.value,
+					command.scope,
+				);
 				if (result.ok) await reloadPluginState();
 				return success(id, "set_plugin_setting", result);
 			}
 
 			case "delete_plugin_setting": {
-				const result = await applyRpcDeletePluginSetting(session, command.pluginId, command.key);
+				const result = await applyRpcDeletePluginSetting(session, command.pluginId, command.key, command.scope);
 				if (result.ok) await reloadPluginState();
 				return success(id, "delete_plugin_setting", result);
 			}

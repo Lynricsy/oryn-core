@@ -77,13 +77,14 @@ export class StatsLive {
 		return () => this.#listeners.delete(listener);
 	}
 
-	/** Begin background ingest: an immediate full sync, the transcript watcher, and periodic resyncs. Idempotent. */
-	start(): void {
-		if (this.#started) return;
+	/** Begin background ingest: an immediate full sync, the transcript watcher, and periodic resyncs. Idempotent. Returns true when started now. */
+	start(): boolean {
+		if (this.#started) return false;
 		this.#started = true;
 		this.#watch();
 		// Each full sync schedules the next when it ends (see #runSync).
 		this.requestSync();
+		return true;
 	}
 
 	stop(): void {

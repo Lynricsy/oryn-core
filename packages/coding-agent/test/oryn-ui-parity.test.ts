@@ -203,68 +203,54 @@ describe("loop mode over RPC", () => {
 		]);
 	}, 60_000);
 
-	test("loop.mode=reset re-runs the skill in the fresh session", async () => {
+	test("loop.mode=reset is refused instead of silently looping in one session", async () => {
 		const client = await start({ ORYN_LOOP_MODE: "reset" });
-		await client.data({ type: "set_loop_mode", enabled: true, args: "1" });
-		await client.data({ type: "prompt", message: "/skill:hello" });
-		// reset 后的新会话里只有这一轮：skill 指令，不是字面 `/skill:hello`。
-		expect(await shapesAfterLoopOff(client)).toEqual(["custom:skill-prompt", "assistant"]);
+		const refused = await client.send({ type: "set_loop_mode", enabled: true, args: "1" });
+		expect(refused).toMatchObject({ success: false, error: expect.stringContaining('"reset" loop mode') });
+		expect((await client.data<RpcLoopModeState>({ type: "get_loop_mode" })).state).toBe("off");
 	}, 60_000);
 
-	test("a skill submitted while streaming becomes the loop prompt and the iteration re-runs the skill", async () => {
+	test("a message sent while the loop runs is executed once and leaves the loop prompt alone", async () => {
 		const client = await start({ ORYN_RPC_HOLD_FIRST_TURN: "1" });
 		await client.data({ type: "set_loop_mode", enabled: true, args: "1" });
 		await client.data({ type: "prompt", message: "say hi" });
 		// 首个模型回合被夹具挂住，此时提交的 skill 是流式中的引导消息。
 		await client.waitFor(frame => frame.type === "agent_start");
 		await client.data({ type: "prompt", message: "/skill:hello" });
-		expect((await client.data<RpcLoopModeState>({ type: "get_loop_mode" })).prompt).toBe("/skill:hello");
+		expect((await client.data<RpcLoopModeState>({ type: "get_loop_mode" })).prompt).toBe("say hi");
 		await client.data({ type: "prompt", message: "/oryntest-release" });
-		expect(await shapesAfterLoopOff(client)).toEqual([
-			"user:say hi",
-			"assistant",
-			"custom:skill-prompt",
-			"assistant",
-			"custom:skill-prompt",
-			"assistant",
-		]);
+		const shapes = await shapesAfterLoopOff(client);
+		expect(shapes.filter(shape => shape === "custom:skill-prompt")).toHaveLength(1);
+		expect(shapes.filter(shape => shape === "user:say hi")).toHaveLength(2);
 	}, 60_000);
 });
 
-describe("`/loop` text command beside set_loop_mode", () => {
-	const loopState = async (client: FixtureRpc) =>
-		(await client.data<{ loop: { state: string } | null }>({ type: "get_state" })).loop?.state ?? "off";
-	const hostLoopState = async (client: FixtureRpc) =>
-		(await client.data<RpcLoopModeState>({ type: "get_loop_mode" })).state;
+describe("`/loop` text command and set_loop_mode drive one loop", () => {
+	const hostLoop = (client: FixtureRpc) => client.data<RpcLoopModeState>({ type: "get_loop_mode" });
 	const commandOutput = (client: FixtureRpc, text: string) =>
 		client.waitFor(frame => frame.type === "command_output" && String(frame.text).includes(text));
 
-	test("a set_loop_mode loop answers /loop: a prompt is refused and a bare /loop ends it", async () => {
+	test("a bare /loop ends the loop set_loop_mode turned on, and the host hears of it", async () => {
 		const client = await start();
 		await client.data({ type: "set_loop_mode", enabled: true, args: "3" });
-
-		await client.data({ type: "prompt", message: "/loop 2 say hi" });
-		await commandOutput(client, "Loop mode is already on.");
-		expect(await loopState(client)).toBe("off");
-		expect(await hostLoopState(client)).toBe("waiting");
-
 		await client.data({ type: "prompt", message: "/loop" });
 		await commandOutput(client, "Loop mode disabled.");
-		expect(await loopState(client)).toBe("off");
-		expect(await hostLoopState(client)).toBe("off");
+		await client.waitFor(
+			frame => frame.type === "loop_mode_update" && (frame.state as RpcLoopModeState).state === "off",
+		);
+		expect((await hostLoop(client)).state).toBe("off");
 	}, 60_000);
 
-	test("a /loop loop blocks set_loop_mode from turning on, and set_loop_mode off ends it", async () => {
+	test("set_loop_mode sees, reconfigures and ends a loop started by /loop", async () => {
 		const client = await start();
 		await client.data({ type: "prompt", message: "/loop 3" });
-		expect(await loopState(client)).toBe("waiting");
+		expect(await hostLoop(client)).toMatchObject({ state: "waiting", limit: { initial: 3 } });
 
-		const refused = await client.send({ type: "set_loop_mode", enabled: true });
-		expect(refused.success).toBe(false);
-		expect(await hostLoopState(client)).toBe("off");
+		await client.data({ type: "set_loop_mode", enabled: true, args: "5" });
+		expect(await hostLoop(client)).toMatchObject({ state: "waiting", limit: { initial: 5 } });
 
 		await client.data({ type: "set_loop_mode", enabled: false });
-		expect(await loopState(client)).toBe("off");
+		expect((await hostLoop(client)).state).toBe("off");
 	}, 60_000);
 });
 

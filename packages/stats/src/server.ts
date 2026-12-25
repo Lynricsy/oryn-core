@@ -345,7 +345,8 @@ export async function handleApi(req: Request): Promise<Response> {
 
 	if (path === "/api/sync") {
 		if (req.method !== "POST") return Response.json({ error: "POST required" }, { status: 405 });
-		statsLive().requestSync();
+		// `start()` already queues an initial full sync; only call `requestSync()` when already running.
+		if (!statsLive().start()) statsLive().requestSync();
 		return Response.json(statsLive().status(), { status: 202 });
 	}
 

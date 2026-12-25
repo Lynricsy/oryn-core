@@ -53,6 +53,8 @@ export interface RpcTerminalHostOptions {
 	environment: () => Promise<TerminalEnvironment>;
 	flushMs?: number;
 	scrollbackChars?: number;
+	/** Host platform override for tests; defaults to `process.platform`. */
+	platform?: NodeJS.Platform;
 }
 
 /**
@@ -104,6 +106,8 @@ interface TerminalEntry {
 	virtual?: VirtualTerminalCallbacks;
 	/** A session's driver (see {@link RpcTerminalHost.openSession}). */
 	driver?: SessionTerminalCallbacks;
+	/** Per-chunk consumer for interactive commands (`runCommand`). */
+	onChunk?: (chunk: string) => void;
 	pending: string;
 	/** Characters sent in `terminal_output` frames so far (the last frame's `seq`). */
 	emitted: number;
@@ -113,6 +117,12 @@ interface TerminalEntry {
 	closeRequested: boolean;
 	/** Whether the agent's `terminal send` tool is allowed to type into this terminal. */
 	writableByAgent: boolean;
+	/**
+	 * Buffered initial bytes on Windows ConPTY while checking for the startup
+	 * `ESC[6n` DSR query that native `pty.rs` already answered with `ESC[1;1R`.
+	 * `null` once the startup check completes (so later in-session DSR queries pass through).
+	 */
+	pendingStartupDsr: string | null;
 	/** Settles when the process exits (or never started). */
 	exited: PromiseWithResolvers<void>;
 }
@@ -180,6 +190,69 @@ export async function renderTerminalLines(data: string, cols: number, rows: numb
 	}
 }
 
+const CONPTY_STARTUP_DSR = "\x1b[6n";
+const CSI_PRIVATE_PREFIX = "\x1b[?";
+const MAX_PARTIAL_PRIVATE_MODE_LEN = 32;
+
+function skipLeadingPrivateModes(text: string): number {
+	let pos = 0;
+	while (text.startsWith(CSI_PRIVATE_PREFIX, pos)) {
+		let cursor = pos + CSI_PRIVATE_PREFIX.length;
+		let hasDigit = false;
+		while (cursor < text.length) {
+			const code = text.charCodeAt(cursor);
+			if (code >= 48 && code <= 57) {
+				hasDigit = true;
+			} else if (code !== 59) {
+				break;
+			}
+			cursor++;
+		}
+		const final = text[cursor];
+		if (!hasDigit || (final !== "h" && final !== "l")) break;
+		pos = cursor + 1;
+	}
+	return pos;
+}
+
+function isPartialPrivateMode(text: string): boolean {
+	if (text.length === 0 || text.length > MAX_PARTIAL_PRIVATE_MODE_LEN) return false;
+	if (CSI_PRIVATE_PREFIX.startsWith(text)) return true;
+	if (!text.startsWith(CSI_PRIVATE_PREFIX)) return false;
+	for (let i = CSI_PRIVATE_PREFIX.length; i < text.length; i++) {
+		const code = text.charCodeAt(i);
+		const isDigitOrSemicolon = (code >= 48 && code <= 57) || code === 59;
+		if (!isDigitOrSemicolon) return false;
+	}
+	return true;
+}
+
+/**
+ * Strip the one-shot Windows ConPTY startup cursor-position query (`ESC[6n`)
+ * that `crates/natives/src/pty.rs` already answered synchronously with
+ * `ESC[1;1R`. Forwarding that stale `ESC[6n` to a remote terminal emulator
+ * (xterm.js over RPC) causes a duplicate late `ESC[1;1R` reply whose trailing
+ * `R` lands in Git Bash's readline prompt (`$ R`).
+ *
+ * Leading DEC private-mode sequences (e.g. `ESC[?9001h`) are emitted right away
+ * while keeping the filter armed for a split `ESC[6n` that follows them.
+ * Returns `{ emit, remaining }`: `remaining === null` ends startup filtering so
+ * any subsequent `ESC[6n` emitted by interactive programs passes through untouched.
+ */
+export function consumeConptyStartupDsr(buffered: string, chunk: string): { emit: string; remaining: string | null } {
+	const combined = buffered + chunk;
+	const prefixEnd = skipLeadingPrivateModes(combined);
+	const prefix = combined.slice(0, prefixEnd);
+	const tail = combined.slice(prefixEnd);
+	if (tail.startsWith(CONPTY_STARTUP_DSR)) {
+		return { emit: prefix + tail.slice(CONPTY_STARTUP_DSR.length), remaining: null };
+	}
+	if (tail.length === 0 || CONPTY_STARTUP_DSR.startsWith(tail) || isPartialPrivateMode(tail)) {
+		return { emit: prefix, remaining: tail };
+	}
+	return { emit: combined, remaining: null };
+}
+
 /** Keep the newest `max` characters, starting at a line boundary when one is near the cut. */
 export function trimScrollback(text: string, max: number): string {
 	if (text.length <= max) return text;
@@ -193,6 +266,7 @@ export class RpcTerminalHost {
 	readonly #environment: () => Promise<TerminalEnvironment>;
 	readonly #flushMs: number;
 	readonly #scrollbackChars: number;
+	readonly #platform: NodeJS.Platform;
 	readonly #terminals = new Map<string, TerminalEntry>();
 	/** Per-process id prefix: a restarted host must not reuse ids a client still holds. */
 	readonly #idPrefix = crypto.randomUUID().slice(0, 8);
@@ -204,6 +278,7 @@ export class RpcTerminalHost {
 		this.#environment = options.environment;
 		this.#flushMs = options.flushMs ?? FLUSH_MS;
 		this.#scrollbackChars = options.scrollbackChars ?? TERMINAL_SCROLLBACK_CHARS;
+		this.#platform = options.platform ?? process.platform;
 	}
 
 	/** Open a login shell terminal; resolves once its process is spawned. */
@@ -382,6 +457,7 @@ export class RpcTerminalHost {
 			undefined,
 			true,
 		);
+		entry.onChunk = onChunk;
 		const pty = entry.session as PtySession;
 		const options = {
 			cwd: request.cwd,
@@ -394,7 +470,6 @@ export class RpcTerminalHost {
 		const output = (err: Error | null, chunk: string) => {
 			if (err || !chunk) return;
 			this.#append(entry, chunk);
-			onChunk?.(chunk);
 		};
 		const started = (err: Error | null, pid: number) => {
 			if (!err) onStart?.(pid);
@@ -411,7 +486,6 @@ export class RpcTerminalHost {
 			(error: unknown) => {
 				const notice = `PTY error: ${error instanceof Error ? error.message : String(error)}\r\n`;
 				this.#append(entry, notice);
-				onChunk?.(notice);
 				const result: PtyRunResult = { exitCode: undefined, cancelled: false, timedOut: false };
 				this.#exited(entry, result);
 				return result;
@@ -611,6 +685,7 @@ export class RpcTerminalHost {
 			scrollback: "",
 			closeRequested: false,
 			writableByAgent: writableByAgent && virtual === undefined,
+			pendingStartupDsr: this.#platform === "win32" && virtual === undefined ? "" : null,
 			exited: Promise.withResolvers<void>(),
 		};
 		this.#terminals.set(terminalId, entry);
@@ -624,14 +699,22 @@ export class RpcTerminalHost {
 	}
 
 	#append(entry: TerminalEntry, chunk: string): void {
-		entry.driver?.onOutput(chunk);
-		entry.scrollback = trimScrollback(entry.scrollback + chunk, this.#scrollbackChars);
-		entry.pending += chunk;
+		let data = chunk;
+		if (entry.pendingStartupDsr !== null) {
+			const next = consumeConptyStartupDsr(entry.pendingStartupDsr, chunk);
+			entry.pendingStartupDsr = next.remaining;
+			data = next.emit;
+			if (!data) return;
+		}
+		entry.driver?.onOutput(data);
+		entry.scrollback = trimScrollback(entry.scrollback + data, this.#scrollbackChars);
+		entry.pending += data;
 		if (entry.pending.length >= FLUSH_CHARS) {
 			this.#flush(entry);
-			return;
+		} else {
+			entry.flushTimer ??= setTimeout(() => this.#flush(entry), this.#flushMs);
 		}
-		entry.flushTimer ??= setTimeout(() => this.#flush(entry), this.#flushMs);
+		entry.onChunk?.(data);
 	}
 
 	#flush(entry: TerminalEntry): void {
@@ -648,6 +731,13 @@ export class RpcTerminalHost {
 
 	#exited(entry: TerminalEntry, result: PtyRunResult): void {
 		if (!entry.info.running) return;
+		if (entry.pendingStartupDsr) {
+			const tail = entry.pendingStartupDsr;
+			entry.pendingStartupDsr = null;
+			this.#append(entry, tail);
+		} else {
+			entry.pendingStartupDsr = null;
+		}
 		entry.exited.resolve();
 		this.#flush(entry);
 		entry.info.running = false;

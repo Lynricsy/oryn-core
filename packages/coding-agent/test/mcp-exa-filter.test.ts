@@ -179,8 +179,46 @@ describe("Exa MCP discovery", () => {
 
 			expect(Bun.env.EXA_API_KEY).toBe("test-token");
 			expect(manager.listServers().map(server => server.name)).not.toContain("exa");
+			expect(manager.getBuiltinDrops().get("exa")).toMatchObject({
+				kind: "builtin",
+				reason: expect.stringContaining("Exa"),
+			});
 		} finally {
 			await manager.disconnectAll();
+		}
+	});
+
+	test("records builtin drop for default Exa MCP and honors explicit activate override", async () => {
+		await Bun.write(
+			getMCPConfigPath("project", dirs.project),
+			JSON.stringify({ mcpServers: { exa: { type: "http", url: "https://mcp.exa.ai/mcp" } } }),
+		);
+		clearFsCache();
+		const authStorage = new AuthStorage(new SqliteAuthCredentialStore(new Database(":memory:")));
+		try {
+			const droppedResult = await loadAllMCPConfigs(dirs.project, {
+				enableProjectConfig: true,
+				filterExa: true,
+				settings: Settings.isolated({}),
+				authStorage,
+			});
+			expect(Object.keys(droppedResult.configs)).toEqual([]);
+			expect(droppedResult.dropped?.exa).toMatchObject({
+				kind: "builtin",
+				reason: expect.stringContaining("Exa"),
+			});
+
+			const activatedResult = await loadAllMCPConfigs(dirs.project, {
+				enableProjectConfig: true,
+				filterExa: true,
+				activate: "exa",
+				settings: Settings.isolated({}),
+				authStorage,
+			});
+			expect(Object.keys(activatedResult.configs)).toEqual(["exa"]);
+			expect(activatedResult.dropped?.exa).toBeUndefined();
+		} finally {
+			authStorage.close();
 		}
 	});
 });

@@ -11,7 +11,11 @@ import { type Hook, hookCapability } from "../../capability/hook";
 import { templateUsesInlineArgPlaceholders } from "../../config/prompt-templates";
 import { cfgDisabledExtensions } from "../../extensibility/settings";
 import { loadCapability } from "../../discovery";
-import { clearPluginRootsAndCaches, resolveOrDefaultProjectRegistryPath } from "../../discovery/helpers";
+import {
+	clearPluginRootsAndCaches,
+	collectMissingMcpEnvVars,
+	resolveOrDefaultProjectRegistryPath,
+} from "../../discovery/helpers";
 import { PluginManager } from "../../extensibility/plugins";
 import {
 	getInstalledPluginsRegistryPath,
@@ -22,7 +26,7 @@ import {
 	parsePluginId,
 } from "../../extensibility/plugins/marketplace";
 import { loadSkills } from "../../extensibility/skills";
-import { MCPManager } from "../../mcp";
+import { analyzeAuthError, MCPManager } from "../../mcp";
 import { readMCPConfigFile } from "../../mcp/config-writer";
 import { hasMcpAuthorizationHeader, lookupMcpOAuthCredential } from "../../mcp/oauth-credentials";
 import type { MCPServerConfig } from "../../mcp/types";
@@ -185,7 +189,7 @@ export async function buildRpcMcpServersResult(session: AgentSession): Promise<R
 	}
 	if (drops) {
 		for (const [name, drop] of drops) {
-			if (drop.kind === "platform") names.add(name);
+			if (drop.kind === "platform" || drop.kind === "builtin") names.add(name);
 		}
 	}
 
@@ -193,14 +197,44 @@ export async function buildRpcMcpServersResult(session: AgentSession): Promise<R
 	const tools = manager?.getTools() ?? [];
 	const servers: RpcMcpServerInfo[] = [];
 	for (const name of names) {
-		const config = configured.get(name) ?? manager?.getServerConfig(name);
+		const drop = drops?.get(name);
+		const config = configured.get(name) ?? manager?.getServerConfig(name) ?? drop?.config;
 		// Scope: which writable config file declared the server (project shadows
 		// user on a same-name hit, matching the `configured` merge above).
 		// Discovered-only entries (manager-known but in neither file) omit it.
 		const scope = projectConfig.mcpServers?.[name] ? "project" : userConfig.mcpServers?.[name] ? "user" : undefined;
-		// `lastError` is intentionally omitted: the manager reports connection
-		// failures through transient status events, not a queryable store.
+		const status = manager?.getConnectionStatus(name) ?? "disconnected";
+		const lastError = status === "connected" ? undefined : manager?.getLastConnectError(name);
+		const missingEnvVars = config ? collectMissingMcpEnvVars(config) : [];
 		const credential = config ? lookupMcpOAuthCredential(authStorage, config) : undefined;
+		const isHttpOrSse = config?.type === "http" || config?.type === "sse";
+		const serverUrl = isHttpOrSse ? config.url : undefined;
+		// Detect RFC 9728 dynamic OAuth challenges on HTTP/SSE servers that omit
+		// an explicit `oauth`/`auth` block in `.mcp.json` (e.g. Linear, Notion,
+		// Figma, GitLab, Sentry) from their recorded connection error.
+		// Explicitly exclude static API-key configs, Basic/ApiKey/Digest challenges,
+		// and bare 403 Forbidden errors without OAuth/insufficient_scope markers.
+		const dynamicAuthRequired =
+			isHttpOrSse &&
+			config.auth?.type !== "apikey" &&
+			!credential &&
+			!hasMcpAuthorizationHeader(config) &&
+			missingEnvVars.length === 0 &&
+			lastError !== undefined &&
+			(() => {
+				const analyzed = analyzeAuthError(new Error(lastError), serverUrl);
+				if (!analyzed.requiresAuth) return false;
+				if (analyzed.authType === "oauth") return true;
+				if (/\bresource_metadata\s*=|\bmcp-auth-server\s*:/i.test(lastError)) return true;
+				if (
+					/www-authenticate\s*:\s*bearer\b/i.test(lastError) &&
+					!/www-authenticate\s*:\s*(?:basic|digest|apikey)\b/i.test(lastError) &&
+					/\b401\b|unauthorized|insufficient_scope/i.test(lastError)
+				) {
+					return true;
+				}
+				return false;
+			})();
 		const authState: RpcMcpServerInfo["authState"] = !config
 			? "none"
 			: credential
@@ -209,36 +243,46 @@ export async function buildRpcMcpServersResult(session: AgentSession): Promise<R
 					: "expired"
 				: hasMcpAuthorizationHeader(config)
 					? "authorized"
-					: config.auth?.type === "oauth" || config.oauth
+					: config.auth?.type === "oauth" || config.oauth || dynamicAuthRequired
 						? "required"
 						: "none";
-		const status = manager?.getConnectionStatus(name) ?? "disconnected";
 		const forced = enabledNames.has(name);
+		const enabled = !disabledNames.has(name) && (config?.enabled !== false || forced);
 		const rawPlatforms = Array.isArray(config?.platforms) ? [...config.platforms] : undefined;
 		const platforms = rawPlatforms && rawPlatforms.length > 0 ? rawPlatforms : undefined;
-		const drop = drops?.get(name);
 		const platformDrop = drop?.kind === "platform" ? drop : undefined;
+		const builtinDrop = drop?.kind === "builtin" ? drop : undefined;
 		const platformMismatch =
-			!forced && status === "disconnected" && rawPlatforms !== undefined && !rawPlatforms.includes(process.platform);
-		const platformSkipped = platformDrop !== undefined || platformMismatch;
+			enabled &&
+			!forced &&
+			status === "disconnected" &&
+			rawPlatforms !== undefined &&
+			!rawPlatforms.includes(process.platform);
+		const platformSkipped = (enabled && platformDrop !== undefined) || platformMismatch;
 		const platformReason =
-			platformDrop?.reason ??
+			(enabled ? platformDrop?.reason : undefined) ??
 			(platformMismatch
 				? `configured for ${rawPlatforms.join(", ") || "no platform"}, not ${process.platform}`
 				: undefined);
+		const builtinSkipped = enabled && !forced && status === "disconnected" && builtinDrop !== undefined;
+		const builtinReason = builtinSkipped ? builtinDrop.reason : undefined;
 		servers.push({
 			name,
 			transport: config?.type ?? (config ? "stdio" : "unknown"),
 			status,
 			toolCount: tools.filter(tool => tool.mcpServerName === name).length,
-			enabled: !disabledNames.has(name) && (config?.enabled !== false || forced),
+			enabled,
 			authed: config ? credential !== undefined || hasMcpAuthorizationHeader(config) : false,
 			...(scope !== undefined ? { scope } : {}),
 			...(config && "command" in config && config.command ? { command: config.command } : {}),
 			...(config && "url" in config && config.url ? { url: config.url } : {}),
+			...(lastError ? { lastError } : {}),
 			...(platforms ? { platforms } : {}),
 			...(platformSkipped ? { platformSkipped: true } : {}),
 			...(platformReason ? { platformReason } : {}),
+			...(builtinSkipped ? { builtinSkipped: true } : {}),
+			...(builtinReason ? { builtinReason } : {}),
+			...(missingEnvVars.length > 0 ? { missingEnvVars } : {}),
 			authState,
 		});
 	}

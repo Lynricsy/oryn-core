@@ -36,7 +36,14 @@ import {
 } from "../../mcp";
 import { connectToServer, disconnectServer, listTools } from "../../mcp/client";
 import { validateServerConfig } from "../../mcp/config";
-import { addMCPServer, readMCPConfigFile, updateMCPServer } from "../../mcp/config-writer";
+import {
+	addMCPServer,
+	migrateMcpOverrideLists,
+	mutateMCPServer,
+	readMCPConfigFile,
+	updateMCPServer,
+	validateServerName,
+} from "../../mcp/config-writer";
 import { lookupMcpOAuthCredentialForServer, removeManagedMcpOAuthCredential } from "../../mcp/oauth-credentials";
 import { MCPOAuthFlow, type MCPStoredOAuthCredential, mcpOAuthCredentialId } from "../../mcp/oauth-flow";
 import type { MCPAuthConfig, MCPServerConfig, MCPServerConnection } from "../../mcp/types";
@@ -50,6 +57,7 @@ import type {
 	RpcMcpReauthResult,
 	RpcMcpServerInput,
 	RpcMcpTestResult,
+	RpcMcpUpdateResult,
 } from "./rpc-types";
 
 const MCP_TEST_TIMEOUT_MS = 30_000;
@@ -198,24 +206,152 @@ export async function applyRpcMcpAdd(
 }
 
 // ============================================================================
+// mcp_update
+// ============================================================================
+
+/**
+ * Atomically update (or safely rename) an existing MCP server config in-place
+ * using locked config-writer primitives. In-place edits preserve existing OAuth
+ * `auth`/`oauth` metadata when the transport and URL stay unchanged so tweaking
+ * headers/timeouts never drops credentials; renames add the new entry first
+ * before removing the old one so validation/collision failures never lose data.
+ */
+export async function applyRpcMcpUpdate(
+	session: AgentSession,
+	name: string,
+	input: RpcMcpServerInput,
+	scope?: "user" | "project",
+	targetName?: string,
+): Promise<RpcMcpUpdateResult> {
+	const cleanName = name.trim();
+	if (!cleanName) throw new Error("Server name cannot be empty");
+	if (targetName !== undefined && !targetName.trim()) {
+		throw new Error("Target server name cannot be empty");
+	}
+	const resolvedTarget = targetName !== undefined ? targetName.trim() : cleanName;
+	const targetNameError = validateServerName(resolvedTarget);
+	if (targetNameError) throw new Error(targetNameError);
+
+	const cwd = session.sessionManager.getCwd();
+	const nextConfig = rpcMcpInputToServerConfig(input);
+	const validationErrors = validateServerConfig(resolvedTarget, nextConfig);
+	if (validationErrors.length > 0) {
+		throw new Error(`Invalid server config: ${validationErrors.join("; ")}`);
+	}
+
+	const enableProjectConfig = cfgMcpEnableProjectConfig.get(session.settings);
+	const userPath = getMCPConfigPath("user", cwd);
+	let resolvedScope: "user" | "project";
+	let filePath: string;
+
+	if (scope) {
+		resolvedScope = scope;
+		filePath = getMCPConfigPath(scope, cwd);
+	} else {
+		const projectPath = enableProjectConfig ? getMCPConfigPath("project", cwd) : undefined;
+		const [projectConfig, userConfig] = await Promise.all([
+			projectPath ? readMCPConfigFile(projectPath) : Promise.resolve({ mcpServers: {} }),
+			readMCPConfigFile(userPath),
+		]);
+		if (projectPath && Object.hasOwn(projectConfig.mcpServers ?? {}, cleanName)) {
+			resolvedScope = "project";
+			filePath = projectPath;
+		} else if (Object.hasOwn(userConfig.mcpServers ?? {}, cleanName)) {
+			resolvedScope = "user";
+			filePath = userPath;
+		} else {
+			throw new Error(
+				`Server "${cleanName}" not found in ${enableProjectConfig ? "user or project" : "user"} config.`,
+			);
+		}
+	}
+
+	// Single-lock atomic read-modify-write so concurrent reauth/toggle mutations
+	// cannot be clobbered and renames never leave duplicate entries on disk.
+	await mutateMCPServer(filePath, cleanName, resolvedTarget, existing => {
+		const existingWithAuth = existing as MCPServerConfig & { auth?: MCPAuthConfig };
+		const sameHttpTarget =
+			(existing.type === "http" || existing.type === "sse") &&
+			existing.type === nextConfig.type &&
+			existing.url === (nextConfig as { url?: string }).url;
+		const sameStdio = (!existing.type || existing.type === "stdio") && nextConfig.type === "stdio";
+		const sameHttpKind =
+			(existing.type === "http" || existing.type === "sse") &&
+			(nextConfig.type === "http" || nextConfig.type === "sse");
+
+		return {
+			...nextConfig,
+			...(existing.enabled !== undefined ? { enabled: existing.enabled } : {}),
+			...(existing.requestIdFormat !== undefined ? { requestIdFormat: existing.requestIdFormat } : {}),
+			...(existing.instructions !== undefined ? { instructions: existing.instructions } : {}),
+			...(sameStdio && "cwd" in existing && existing.cwd !== undefined ? { cwd: existing.cwd } : {}),
+			...(sameStdio && "envPolicy" in existing && existing.envPolicy !== undefined
+				? { envPolicy: existing.envPolicy }
+				: {}),
+			...(sameStdio && "envLiteralKeys" in existing && existing.envLiteralKeys !== undefined
+				? { envLiteralKeys: existing.envLiteralKeys }
+				: {}),
+			...(sameHttpKind && "headerPolicy" in existing && existing.headerPolicy !== undefined
+				? { headerPolicy: existing.headerPolicy }
+				: {}),
+			...(sameHttpTarget && existingWithAuth.auth ? { auth: existingWithAuth.auth } : {}),
+			...(sameHttpTarget && existing.oauth ? { oauth: existing.oauth } : {}),
+		} as MCPServerConfig;
+	});
+
+	if (resolvedScope === "project" && resolvedTarget !== cleanName) {
+		await migrateMcpOverrideLists(userPath, cleanName, resolvedTarget);
+	}
+
+	await reloadRpcMcpServers(session);
+
+	const { servers } = await buildRpcMcpServersResult(session);
+	const server = servers.find(entry => entry.name === resolvedTarget);
+	if (!server) {
+		throw new Error(
+			`Server "${resolvedTarget}" was updated in ${resolvedScope} config but is not visible in the refreshed server list.`,
+		);
+	}
+	return { updated: true, server };
+}
+
+// ============================================================================
 // mcp_test
 // ============================================================================
 
 /**
- * Find a configured server for probing. Mirrors `getMcpConfiguredServers`
- * (slash-commands/helpers/mcp.ts): project config shadows user config and
- * disabled servers are invisible to `/mcp test`.
+ * Find a configured, disabled, standalone, or runtime-discovered server for
+ * probing. Project config shadows user config when `enableProjectConfig` is
+ * enabled; falls back to standalone `mcp.json`/`.mcp.json` (when project
+ * config is enabled) and live `MCPManager` (plugin / external discovery).
  */
-async function findRpcMcpTestTarget(cwd: string, name: string): Promise<MCPServerConfig | undefined> {
+async function findRpcMcpTestTarget(
+	cwd: string,
+	name: string,
+	enableProjectConfig: boolean,
+): Promise<MCPServerConfig | undefined> {
 	const [userConfig, projectConfig] = await Promise.all([
 		readMCPConfigFile(getMCPConfigPath("user", cwd)),
-		readMCPConfigFile(getMCPConfigPath("project", cwd)),
+		enableProjectConfig ? readMCPConfigFile(getMCPConfigPath("project", cwd)) : Promise.resolve(null),
 	]);
-	const projectHit = projectConfig.mcpServers?.[name];
-	if (projectHit && projectHit.enabled !== false) return projectHit;
+	if (enableProjectConfig) {
+		const projectHit = projectConfig?.mcpServers?.[name];
+		if (projectHit) return projectHit;
+	}
 	const userHit = userConfig.mcpServers?.[name];
-	if (userHit && userHit.enabled !== false) return userHit;
-	return undefined;
+	if (userHit) return userHit;
+	if (enableProjectConfig) {
+		for (const standalonePath of [path.join(cwd, "mcp.json"), path.join(cwd, ".mcp.json")]) {
+			try {
+				const fallbackConfig = await readMCPConfigFile(standalonePath);
+				const hit = fallbackConfig.mcpServers?.[name];
+				if (hit) return hit;
+			} catch {
+				// Malformed JSON in a standalone file — skip and continue lookup.
+			}
+		}
+	}
+	return MCPManager.owned()?.getServerConfig(name);
 }
 
 async function probeRpcMcpServer(
@@ -269,11 +405,12 @@ export async function applyRpcMcpTest(
 	let serverConfig: MCPServerConfig;
 	let probeName: string;
 	if (name !== undefined) {
-		const found = await findRpcMcpTestTarget(cwd, name);
+		const enableProjectConfig = session.settings ? cfgMcpEnableProjectConfig.get(session.settings) : true;
+		const found = await findRpcMcpTestTarget(cwd, name, enableProjectConfig);
 		if (!found) {
 			return { ok: false, error: `Server "${name}" not found. Run get_mcp_servers to see configured servers.` };
 		}
-		serverConfig = found;
+		serverConfig = found.enabled === false ? { ...found, enabled: true } : found;
 		probeName = name;
 	} else {
 		serverConfig = rpcMcpInputToServerConfig(input!);

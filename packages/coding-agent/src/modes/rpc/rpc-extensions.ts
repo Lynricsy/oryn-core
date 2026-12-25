@@ -51,6 +51,7 @@ function mapUsageLimit(limit: UsageReport["limits"][number]): RpcUsageLimit {
 		usedFraction: fraction,
 		used: limit.amount.used,
 		limit: limit.amount.limit,
+		...(limit.amount.remaining !== undefined ? { remaining: limit.amount.remaining } : {}),
 		unit: limit.amount.unit,
 		remainingFraction: limit.amount.remainingFraction,
 		windowLabel: limit.window?.label,

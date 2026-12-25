@@ -1277,4 +1277,35 @@ describe("RpcPromptResults with input left queued", () => {
 		await flushFrames();
 		expect(frames).toEqual([outcome("J")]);
 	});
+
+	test("watchQueued invokes onWithdrawn and settledWithoutRun when withdraw removes a non-ticketed queued message", async () => {
+		const frames: unknown[] = [];
+		const queue = new Set<AgentMessage>();
+		let settledChecks = 0;
+		const session = {
+			isStreaming: false,
+			isRunActive: false,
+			hasAdmittedSubmission: false,
+			queuedMessageCount: 0,
+		};
+		const results = new RpcPromptResults(session, frame => frames.push(frame), undefined, {
+			isQueued: message => queue.has(message),
+			settledWithoutRun: () => {
+				settledChecks += 1;
+			},
+		});
+		const message = userMessage("loop prompt");
+		queue.add(message);
+		let gaveBack = 0;
+		results.watchQueued([message], () => {
+			gaveBack += 1;
+		});
+
+		results.withdraw(() => queue.delete(message));
+		await flushFrames();
+
+		expect(gaveBack).toBe(1);
+		expect(settledChecks).toBe(1);
+		expect(frames).toEqual([]);
+	});
 });

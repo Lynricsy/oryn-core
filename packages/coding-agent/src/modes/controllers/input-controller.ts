@@ -1664,12 +1664,6 @@ export class InputController {
 			const btwQuestion = parseBtwShortcutInput(text);
 			if (btwQuestion) text = `/btw ${btwQuestion}`;
 
-			// The `->` / `=>` yield-queue shorthand parses BEFORE any steer
-			// decision (focused-chat steer below, streaming steer further down):
-			// a prefixed draft always routes to a followUp lane with the prefix
-			// stripped, regardless of streaming state. Recomputed after the
-			// extension input handler, which may rewrite the text.
-			const initialQueueBody = parseQueueShorthand(text);
 			// An explicit address takes precedence over the viewed chat, note or tangent.
 			const address = draftAddress(text);
 			if (
@@ -1709,6 +1703,13 @@ export class InputController {
 				}
 				return;
 			}
+
+			// The `->` / `=>` yield-queue shorthand parses BEFORE any steer
+			// decision (focused-chat steer below, streaming steer further down):
+			// a prefixed draft always routes to a followUp lane with the prefix
+			// stripped, regardless of streaming state. Recomputed after the
+			// extension input handler, which may rewrite the text.
+			const initialQueueBody = parseQueueShorthand(text);
 
 			// A `/btw` note the composer talks to takes plain drafts as its follow-ups (an empty
 			// Enter does nothing); commands, queue shorthand and shell drafts run as usual.
