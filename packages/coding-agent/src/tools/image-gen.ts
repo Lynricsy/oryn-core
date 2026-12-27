@@ -344,7 +344,14 @@ export const imageGenTool: CustomTool<typeof imageGenSchema, ImageGenToolDetails
 						carrier: carrier && withRegistryHeaders(carrier, registry),
 						sessionId,
 					});
-					record({ model: result.model ?? model.id, usage: result.usage, stopReason: "stop" });
+					// A reply without an image (a refusal, plain text) fails the call below, yet its tokens were used.
+					const empty = result.images.length === 0;
+					record({
+						model: result.model ?? model.id,
+						usage: result.usage,
+						stopReason: empty ? "error" : "stop",
+						...(empty ? { errorMessage: "returned no image" } : {}),
+					});
 					return buildToolResult(model, result, params.image_size);
 				} catch (error) {
 					const refused = error instanceof ProviderHttpError;

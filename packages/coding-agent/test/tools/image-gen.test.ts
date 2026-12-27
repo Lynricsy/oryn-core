@@ -150,6 +150,17 @@ function codexClient(respond: () => Response) {
 
 const input = [{ data: PNG_DATA, mime_type: "image/png" }];
 
+/** The usage rows the session recorded for the image requests. */
+function journaled(ctx: CustomToolContext) {
+	return ctx.sessionManager
+		.getEntries()
+		.flatMap(entry =>
+			entry.type === "model_usage"
+				? [{ model: entry.model, stop: entry.stopReason, unknown: entry.usage.tokensMissing, usage: entry.usage }]
+				: [],
+		);
+}
+
 describe("imageGenTool catalog routing", () => {
 	afterEach(() => vi.restoreAllMocks());
 
@@ -238,19 +249,6 @@ describe("imageGenTool catalog routing", () => {
 	});
 
 	it("records what every attempt used, including the ones that failed", async () => {
-		const journaled = (ctx: CustomToolContext) =>
-			ctx.sessionManager.getEntries().flatMap(entry =>
-				entry.type === "model_usage"
-					? [
-							{
-								model: entry.model,
-								stop: entry.stopReason,
-								unknown: entry.usage.tokensMissing,
-								usage: entry.usage,
-							},
-						]
-					: [],
-			);
 		const opts = { models: [first, second], settings: imageRole(first, second) };
 		const priced = imageClient(opts, index =>
 			index === 0
@@ -429,7 +427,16 @@ describe("imageGenTool catalog routing", () => {
 	});
 
 	it("fails when Codex returns no image", async () => {
-		await expect(codexClient(() => codexResponse(completed([]))).run()).rejects.toThrow(/returned no image/);
+		const { ctx, run } = codexClient(() =>
+			codexResponse({
+				type: "response.completed",
+				response: { output: [], usage: { input_tokens: 40, output_tokens: 12 } },
+			}),
+		);
+		await expect(run()).rejects.toThrow(/returned no image/);
+		const rows = journaled(ctx);
+		expect(rows).toHaveLength(1);
+		expect(rows[0]).toMatchObject({ stop: "error", unknown: undefined, usage: { input: 40, output: 12 } });
 	});
 
 	it.each([
