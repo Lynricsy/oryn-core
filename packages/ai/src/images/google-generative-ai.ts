@@ -1,7 +1,15 @@
 import type { Model } from "@oh-my-pi/pi-catalog/types";
 import { withAuth } from "../auth-retry";
 import * as AIError from "../error";
-import { errorMessage, ImageApiError, imageBaseUrl, modelHeaders, usageFromWire, validateImageInput } from "./shared";
+import {
+	emptyUsage,
+	errorMessage,
+	ImageApiError,
+	imageBaseUrl,
+	modelHeaders,
+	validateImageInput,
+	withImageTokens,
+} from "./shared";
 import type { GeneratedImage, ImageGenerationOptions, ImageGenerationRequest, ImageGenerationResult } from "./types";
 
 interface GeminiPart {
@@ -11,7 +19,23 @@ interface GeminiPart {
 
 interface GeminiResponse {
 	candidates?: Array<{ content?: { parts?: GeminiPart[] } }>;
-	usageMetadata?: { promptTokenCount?: number; candidatesTokenCount?: number; totalTokenCount?: number };
+	usageMetadata?: {
+		promptTokenCount?: number;
+		candidatesTokenCount?: number;
+		thoughtsTokenCount?: number;
+		promptTokensDetails?: GeminiModalityCount[];
+		candidatesTokensDetails?: GeminiModalityCount[];
+	};
+}
+
+interface GeminiModalityCount {
+	modality?: string;
+	tokenCount?: number;
+}
+
+/** Image tokens among the listed modalities; `undefined` when the response has no breakdown. */
+function imageTokenCount(details: GeminiModalityCount[] | undefined): number | undefined {
+	return details?.reduce((sum, part) => sum + (part.modality === "IMAGE" ? (part.tokenCount ?? 0) : 0), 0);
 }
 
 export async function generateGoogleImage(
@@ -82,11 +106,13 @@ export async function generateGoogleImage(
 		}
 	}
 	const text = textParts.join("\n").trim();
-	const wireUsage = response.usageMetadata;
-	const usage = usageFromWire(
-		wireUsage
-			? { input_tokens: wireUsage.promptTokenCount, output_tokens: wireUsage.candidatesTokenCount }
-			: undefined,
+	const wire = response.usageMetadata;
+	const thoughts = wire?.thoughtsTokenCount ?? 0;
+	const usage = withImageTokens(
+		emptyUsage(wire?.promptTokenCount, (wire?.candidatesTokenCount ?? 0) + thoughts),
+		imageTokenCount(wire?.promptTokensDetails),
+		imageTokenCount(wire?.candidatesTokensDetails),
 	);
+	if (thoughts > 0) usage.reasoningTokens = thoughts;
 	return { images, ...(text ? { text } : {}), usage };
 }

@@ -10,6 +10,8 @@ import type { GeneratedImage, ImageInput } from "./types";
 
 export class ImageApiError extends AIError.ProviderHttpError {
 	override readonly name = "ImageApiError";
+	/** What the provider had already reported, when only fetching the finished image failed. */
+	usage?: Usage;
 }
 
 export function emptyUsage(input = 0, output = 0, cost = 0): Usage {
@@ -23,14 +25,31 @@ export function emptyUsage(input = 0, output = 0, cost = 0): Usage {
 	};
 }
 
+/** `usage` with the image share of its tokens, when the provider reported either side. */
+export function withImageTokens(usage: Usage, input: number | undefined, output: number | undefined): Usage {
+	if (input === undefined && output === undefined) return usage;
+	return {
+		...usage,
+		imageTokens: { ...(input === undefined ? {} : { input }), ...(output === undefined ? {} : { output }) },
+	};
+}
+
 export function usageFromWire(value: unknown): Usage {
 	if (value === null || typeof value !== "object") return emptyUsage();
 	const usage = value as Record<string, unknown>;
 	const number = (key: string): number => (typeof usage[key] === "number" ? usage[key] : 0);
-	return emptyUsage(
-		number("input_tokens") || number("prompt_tokens"),
-		number("output_tokens") || number("completion_tokens"),
-		number("cost"),
+	const imageTokens = (key: string): number | undefined => {
+		const details = usage[key];
+		return isRecord(details) && typeof details.image_tokens === "number" ? details.image_tokens : undefined;
+	};
+	return withImageTokens(
+		emptyUsage(
+			number("input_tokens") || number("prompt_tokens"),
+			number("output_tokens") || number("completion_tokens"),
+			number("cost"),
+		),
+		imageTokens("input_tokens_details"),
+		imageTokens("output_tokens_details"),
 	);
 }
 
@@ -181,6 +200,7 @@ export async function decodeImageResponse(
 	if (!Array.isArray(root.data)) {
 		throw new AIError.ProviderResponseError("Image API response is missing data", { kind: "envelope" });
 	}
+	const usage = usageFromWire(root.usage);
 	const images: GeneratedImage[] = [];
 	for (const item of root.data) {
 		if (item === null || typeof item !== "object") continue;
@@ -192,10 +212,15 @@ export async function decodeImageResponse(
 					: (sniffBase64ImageMimeType(image.b64_json) ?? "image/png");
 			images.push({ data: image.b64_json, mimeType });
 		} else if (typeof image.url === "string" && image.url.length > 0) {
-			images.push(await imageFromUrl(image.url, fetch, signal));
+			try {
+				images.push(await imageFromUrl(image.url, fetch, signal));
+			} catch (error) {
+				if (error instanceof ImageApiError) error.usage = usage;
+				throw error;
+			}
 		}
 	}
-	return { images, usage: usageFromWire(root.usage) };
+	return { images, usage };
 }
 
 /**

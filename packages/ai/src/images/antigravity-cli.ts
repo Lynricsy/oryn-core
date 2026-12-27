@@ -42,7 +42,7 @@ export async function generateAntigravityCliImage(
 	options: ImageGenerationOptions,
 ): Promise<ImageGenerationResult> {
 	for (const image of request.inputImages ?? []) validateImageInput(image);
-	return withAuth(options.apiKey, apiKey => runImageSession(model, apiKey, request, options.signal), {
+	return withAuth(options.apiKey, apiKey => runImageSession(model, apiKey, request, options), {
 		signal: options.signal,
 	});
 }
@@ -51,7 +51,7 @@ async function runImageSession(
 	model: Model,
 	apiKey: string,
 	request: ImageGenerationRequest,
-	signal: AbortSignal | undefined,
+	{ signal, onRequest }: ImageGenerationOptions,
 ): Promise<ImageGenerationResult> {
 	const geminiDir = path.join(agyGeminiDir(), agyCredentialKey(apiKey));
 	await stageAgyCredentials(apiKey, geminiDir);
@@ -97,6 +97,7 @@ async function runImageSession(
 			...(imagePaths.length > 0 ? { ImagePaths: imagePaths } : {}),
 		};
 		const text = prompt.render(requestTemplate, { count: request.count ?? 1, arguments: JSON.stringify(args) });
+		onRequest?.();
 		await agy.connection.prompt({ sessionId: conversationId, prompt: [{ type: "text", text }] });
 		const images = await readImages(path.join(geminiDir, "antigravity-cli", "brain", conversationId));
 		if (images.length > 0) return { images, usage: emptyUsage() };

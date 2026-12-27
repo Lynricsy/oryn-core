@@ -2,6 +2,7 @@ import * as fs from "node:fs";
 import * as path from "node:path";
 import { afterAll, afterEach, describe, expect, it, vi } from "bun:test";
 import { type Api, type FetchImpl, type Model } from "@oh-my-pi/pi-ai";
+import { setProviderHooks } from "@oh-my-pi/pi-ai/provider-hooks";
 import { buildModel } from "@oh-my-pi/pi-catalog/build";
 import { modelKind } from "@oh-my-pi/pi-catalog/types";
 import { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
@@ -150,6 +151,17 @@ function codexClient(respond: () => Response) {
 
 const input = [{ data: PNG_DATA, mime_type: "image/png" }];
 
+/** The usage rows the session recorded for the image requests. */
+function journaled(ctx: CustomToolContext) {
+	return ctx.sessionManager
+		.getEntries()
+		.flatMap(entry =>
+			entry.type === "model_usage"
+				? [{ model: entry.model, stop: entry.stopReason, unknown: entry.usage.tokensMissing, usage: entry.usage }]
+				: [],
+		);
+}
+
 describe("imageGenTool catalog routing", () => {
 	afterEach(() => vi.restoreAllMocks());
 
@@ -235,6 +247,172 @@ describe("imageGenTool catalog routing", () => {
 		});
 		await expect(run()).rejects.toThrow("socket closed");
 		expect(requests).toHaveLength(1);
+	});
+
+	it("records what every attempt used, including the ones that failed", async () => {
+		const opts = { models: [first, second], settings: imageRole(first, second) };
+		const priced = imageClient(opts, index =>
+			index === 0
+				? new Response("bad size", { status: 400 })
+				: Response.json({
+						data: [{ b64_json: PNG_DATA, media_type: "image/png" }],
+						usage: {
+							input_tokens: 350,
+							output_tokens: 1100,
+							input_tokens_details: { text_tokens: 50, image_tokens: 300 },
+							output_tokens_details: { text_tokens: 0, image_tokens: 1100 },
+						},
+					}),
+		);
+		await priced.run();
+		expect(journaled(priced.ctx)).toMatchObject([
+			{ model: "first-image", stop: "error", unknown: undefined, usage: { totalTokens: 0 } },
+			{
+				model: "second-image",
+				stop: "stop",
+				usage: { input: 350, output: 1100, imageTokens: { input: 300, output: 1100 } },
+			},
+		]);
+
+		const down = imageClient(opts, () => new Response("gateway timeout", { status: 504 }));
+		await expect(down.run()).rejects.toThrow("504");
+		expect(journaled(down.ctx)).toMatchObject([
+			{ model: "first-image", stop: "error", unknown: true },
+			{ model: "second-image", stop: "error", unknown: true },
+		]);
+
+		// The connection broke after the request went out: it may still have been billed.
+		const broken = imageClient(opts, () => {
+			throw new TypeError("socket closed");
+		});
+		await expect(broken.run()).rejects.toThrow("socket closed");
+		expect(journaled(broken.ctx)).toMatchObject([{ model: "first-image", stop: "error", unknown: true }]);
+
+		const cancel = new AbortController();
+		const cancelled = imageClient(opts, () => {
+			cancel.abort();
+			throw cancel.signal.reason;
+		});
+		await expect(
+			imageGenTool.execute("image-gen", { subject: "a lighthouse" }, undefined, cancelled.ctx, cancel.signal),
+		).rejects.toThrow();
+		expect(journaled(cancelled.ctx)).toMatchObject([{ model: "first-image", stop: "aborted", unknown: true }]);
+
+		// Rejected before sending: nothing was used.
+		const local = imageClient(opts);
+		await expect(local.run({ input: [{ data: "not base64!", mime_type: "image/png" }] })).rejects.toThrow();
+		expect(local.requests).toHaveLength(0);
+		expect(journaled(local.ctx)).toEqual([]);
+	});
+
+	it("records a cancel at once, even when the provider call never unwinds or ends quietly", async () => {
+		const execute = (ctx: CustomToolContext, signal: AbortSignal) =>
+			imageGenTool.execute("image-gen", { subject: "a lighthouse" }, undefined, ctx, signal);
+		const hanging = new AbortController();
+		const stuck = createContext({
+			models: [first],
+			settings: imageRole(first),
+			fetch: () => {
+				queueMicrotask(() => hanging.abort());
+				return Promise.withResolvers<Response>().promise;
+			},
+		});
+		await expect(execute(stuck, hanging.signal)).rejects.toThrow();
+		expect(journaled(stuck)).toMatchObject([{ model: "first-image", stop: "aborted", unknown: true }]);
+
+		// A cancelled event stream ends like a finished one, here with an image already received.
+		const midway = new AbortController();
+		const streaming = createContext({
+			models: [codexImage, codexCarrier],
+			settings: imageRole(codexImage),
+			fetch: async () =>
+				new Response(
+					new ReadableStream({
+						async start(controller) {
+							const item = { type: "response.output_item.done", item: imageItem(WEBP_DATA) };
+							controller.enqueue(new TextEncoder().encode(`data: ${JSON.stringify(item)}\n\n`));
+							await Bun.sleep(5);
+							midway.abort();
+						},
+					}),
+					{ headers: { "content-type": "text/event-stream" } },
+				),
+		});
+		await expect(execute(streaming, midway.signal)).rejects.toThrow();
+		await Bun.sleep(20);
+		const rows = journaled(streaming);
+		expect(rows).toHaveLength(1);
+		expect(rows[0]).toMatchObject({ stop: "aborted", unknown: true });
+	});
+
+	it("records nothing when the key cannot be resolved, so no request goes out", async () => {
+		const { ctx, run, requests } = imageClient({ models: [first], settings: imageRole(first) });
+		vi.spyOn(ctx.modelRegistry, "resolver").mockReturnValue(async () => {
+			throw new Error("key store is locked");
+		});
+		await expect(run()).rejects.toThrow("key store is locked");
+		expect(requests).toHaveLength(0);
+		expect(journaled(ctx)).toEqual([]);
+	});
+
+	it("records an extension provider that brings its own transport", async () => {
+		const model = catalogModel("own-transport", "own-image", "openai-images");
+		setProviderHooks("own-transport", {
+			generateImage: async () => ({
+				images: [{ data: PNG_DATA, mimeType: "image/png" }],
+				usage: {
+					input: 5,
+					output: 60,
+					cacheRead: 0,
+					cacheWrite: 0,
+					totalTokens: 65,
+					cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0.02 },
+				},
+			}),
+		});
+		try {
+			const { ctx, run } = imageClient({ models: [model], settings: imageRole(model) });
+			await run();
+			expect(journaled(ctx)).toMatchObject([{ model: "own-image", stop: "stop", usage: { cost: { total: 0.02 } } }]);
+		} finally {
+			setProviderHooks("own-transport", undefined);
+		}
+	});
+
+	it("keeps the reported usage when only downloading the finished image fails", async () => {
+		const { ctx, run } = imageClient({ models: [first], settings: imageRole(first) });
+		const tokens = { input_tokens: 9, output_tokens: 70 };
+		ctx.fetch = async input =>
+			String(input).startsWith("https://cdn.example/")
+				? new Response("expired", { status: 403 })
+				: Response.json({ data: [{ url: "https://cdn.example/a.png" }], usage: tokens });
+		await expect(run()).rejects.toThrow("403");
+		expect(journaled(ctx)).toMatchObject([{ stop: "error", unknown: undefined, usage: { input: 9, output: 70 } }]);
+	});
+
+	it("counts Gemini's thinking and tells image tokens from text", async () => {
+		const model = catalogModel("google", "gemini-selected-image", "google-generative-ai");
+		const { run } = imageClient({ models: [model], settings: imageRole(model) }, () =>
+			Response.json({
+				candidates: [{ content: { parts: [{ inlineData: { data: PNG_DATA, mimeType: "image/png" } }] } }],
+				usageMetadata: {
+					promptTokenCount: 20,
+					candidatesTokenCount: 1150,
+					thoughtsTokenCount: 200,
+					promptTokensDetails: [{ modality: "TEXT", tokenCount: 20 }],
+					candidatesTokensDetails: [
+						{ modality: "TEXT", tokenCount: 30 },
+						{ modality: "IMAGE", tokenCount: 1120 },
+					],
+				},
+			}),
+		);
+		expect((await run()).details?.usage).toMatchObject({
+			input: 20,
+			output: 1350,
+			reasoningTokens: 200,
+			imageTokens: { input: 0, output: 1120 },
+		});
 	});
 
 	it("falls back from missing OpenAI edits to generations, forwarding the selected model and references", async () => {
@@ -335,7 +513,16 @@ describe("imageGenTool catalog routing", () => {
 	});
 
 	it("fails when Codex returns no image", async () => {
-		await expect(codexClient(() => codexResponse(completed([]))).run()).rejects.toThrow(/returned no image/);
+		const { ctx, run } = codexClient(() =>
+			codexResponse({
+				type: "response.completed",
+				response: { output: [], usage: { input_tokens: 40, output_tokens: 12 } },
+			}),
+		);
+		await expect(run()).rejects.toThrow(/returned no image/);
+		const rows = journaled(ctx);
+		expect(rows).toHaveLength(1);
+		expect(rows[0]).toMatchObject({ stop: "error", unknown: undefined, usage: { input: 40, output: 12 } });
 	});
 
 	it.each([

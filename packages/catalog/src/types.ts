@@ -268,6 +268,11 @@ export interface Usage {
 	 */
 	reasoningTokens?: number;
 	/**
+	 * Image tokens included in `input` / `output`, when an image model reports them; the rest is text.
+	 * Image and text are priced differently. `undefined` means unknown, NOT zero.
+	 */
+	imageTokens?: { input?: number; output?: number };
+	/**
 	 * Cache-write TTL breakdown (Anthropic only). When set, the components sum to
 	 * `cacheWrite`. Absent providers do not populate this.
 	 */
