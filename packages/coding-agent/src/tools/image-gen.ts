@@ -370,6 +370,8 @@ export const imageGenTool: CustomTool<typeof imageGenSchema, ImageGenToolDetails
 						carrier: carrier && withRegistryHeaders(carrier, registry),
 						sessionId,
 					});
+					// An extension's own transport may use neither hook; its result proves a request went out.
+					onRequest();
 					// A reply without an image (a refusal, plain text) fails the call below, yet its tokens were used.
 					if (result.images.length === 0) {
 						record({

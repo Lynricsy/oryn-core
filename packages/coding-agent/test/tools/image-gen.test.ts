@@ -2,6 +2,7 @@ import * as fs from "node:fs";
 import * as path from "node:path";
 import { afterAll, afterEach, describe, expect, it, vi } from "bun:test";
 import { type Api, type FetchImpl, type Model } from "@oh-my-pi/pi-ai";
+import { setProviderHooks } from "@oh-my-pi/pi-ai/provider-hooks";
 import { buildModel } from "@oh-my-pi/pi-catalog/build";
 import { modelKind } from "@oh-my-pi/pi-catalog/types";
 import { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
@@ -352,6 +353,30 @@ describe("imageGenTool catalog routing", () => {
 		await expect(run()).rejects.toThrow("key store is locked");
 		expect(requests).toHaveLength(0);
 		expect(journaled(ctx)).toEqual([]);
+	});
+
+	it("records an extension provider that brings its own transport", async () => {
+		const model = catalogModel("own-transport", "own-image", "openai-images");
+		setProviderHooks("own-transport", {
+			generateImage: async () => ({
+				images: [{ data: PNG_DATA, mimeType: "image/png" }],
+				usage: {
+					input: 5,
+					output: 60,
+					cacheRead: 0,
+					cacheWrite: 0,
+					totalTokens: 65,
+					cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0.02 },
+				},
+			}),
+		});
+		try {
+			const { ctx, run } = imageClient({ models: [model], settings: imageRole(model) });
+			await run();
+			expect(journaled(ctx)).toMatchObject([{ model: "own-image", stop: "stop", usage: { cost: { total: 0.02 } } }]);
+		} finally {
+			setProviderHooks("own-transport", undefined);
+		}
 	});
 
 	it("keeps the reported usage when only downloading the finished image fails", async () => {
