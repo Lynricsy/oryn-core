@@ -304,6 +304,67 @@ describe("imageGenTool catalog routing", () => {
 		expect(journaled(local.ctx)).toEqual([]);
 	});
 
+	it("records a cancel at once, even when the provider call never unwinds or ends quietly", async () => {
+		const execute = (ctx: CustomToolContext, signal: AbortSignal) =>
+			imageGenTool.execute("image-gen", { subject: "a lighthouse" }, undefined, ctx, signal);
+		const hanging = new AbortController();
+		const stuck = createContext({
+			models: [first],
+			settings: imageRole(first),
+			fetch: () => {
+				queueMicrotask(() => hanging.abort());
+				return Promise.withResolvers<Response>().promise;
+			},
+		});
+		await expect(execute(stuck, hanging.signal)).rejects.toThrow();
+		expect(journaled(stuck)).toMatchObject([{ model: "first-image", stop: "aborted", unknown: true }]);
+
+		// A cancelled event stream ends like a finished one, here with an image already received.
+		const midway = new AbortController();
+		const streaming = createContext({
+			models: [codexImage, codexCarrier],
+			settings: imageRole(codexImage),
+			fetch: async () =>
+				new Response(
+					new ReadableStream({
+						async start(controller) {
+							const item = { type: "response.output_item.done", item: imageItem(WEBP_DATA) };
+							controller.enqueue(new TextEncoder().encode(`data: ${JSON.stringify(item)}\n\n`));
+							await Bun.sleep(5);
+							midway.abort();
+						},
+					}),
+					{ headers: { "content-type": "text/event-stream" } },
+				),
+		});
+		await expect(execute(streaming, midway.signal)).rejects.toThrow();
+		await Bun.sleep(20);
+		const rows = journaled(streaming);
+		expect(rows).toHaveLength(1);
+		expect(rows[0]).toMatchObject({ stop: "aborted", unknown: true });
+	});
+
+	it("records nothing when the key cannot be resolved, so no request goes out", async () => {
+		const { ctx, run, requests } = imageClient({ models: [first], settings: imageRole(first) });
+		vi.spyOn(ctx.modelRegistry, "resolver").mockReturnValue(async () => {
+			throw new Error("key store is locked");
+		});
+		await expect(run()).rejects.toThrow("key store is locked");
+		expect(requests).toHaveLength(0);
+		expect(journaled(ctx)).toEqual([]);
+	});
+
+	it("keeps the reported usage when only downloading the finished image fails", async () => {
+		const { ctx, run } = imageClient({ models: [first], settings: imageRole(first) });
+		const tokens = { input_tokens: 9, output_tokens: 70 };
+		ctx.fetch = async input =>
+			String(input).startsWith("https://cdn.example/")
+				? new Response("expired", { status: 403 })
+				: Response.json({ data: [{ url: "https://cdn.example/a.png" }], usage: tokens });
+		await expect(run()).rejects.toThrow("403");
+		expect(journaled(ctx)).toMatchObject([{ stop: "error", unknown: undefined, usage: { input: 9, output: 70 } }]);
+	});
+
 	it("counts Gemini's thinking and tells image tokens from text", async () => {
 		const model = catalogModel("google", "gemini-selected-image", "google-generative-ai");
 		const { run } = imageClient({ models: [model], settings: imageRole(model) }, () =>

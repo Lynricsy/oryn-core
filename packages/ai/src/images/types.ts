@@ -42,4 +42,6 @@ export interface ImageGenerationOptions {
 	carrier?: Model<Api>;
 	/** Stable provider session id, used by the Codex Responses carrier. */
 	sessionId?: string;
+	/** Called when the generation goes out over a transport other than `fetch` (the Antigravity CLI). */
+	onRequest?: () => void;
 }
