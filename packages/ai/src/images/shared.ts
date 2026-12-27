@@ -23,14 +23,31 @@ export function emptyUsage(input = 0, output = 0, cost = 0): Usage {
 	};
 }
 
+/** `usage` with the image share of its tokens, when the provider reported either side. */
+export function withImageTokens(usage: Usage, input: number | undefined, output: number | undefined): Usage {
+	if (input === undefined && output === undefined) return usage;
+	return {
+		...usage,
+		imageTokens: { ...(input === undefined ? {} : { input }), ...(output === undefined ? {} : { output }) },
+	};
+}
+
 export function usageFromWire(value: unknown): Usage {
 	if (value === null || typeof value !== "object") return emptyUsage();
 	const usage = value as Record<string, unknown>;
 	const number = (key: string): number => (typeof usage[key] === "number" ? usage[key] : 0);
-	return emptyUsage(
-		number("input_tokens") || number("prompt_tokens"),
-		number("output_tokens") || number("completion_tokens"),
-		number("cost"),
+	const imageTokens = (key: string): number | undefined => {
+		const details = usage[key];
+		return isRecord(details) && typeof details.image_tokens === "number" ? details.image_tokens : undefined;
+	};
+	return withImageTokens(
+		emptyUsage(
+			number("input_tokens") || number("prompt_tokens"),
+			number("output_tokens") || number("completion_tokens"),
+			number("cost"),
+		),
+		imageTokens("input_tokens_details"),
+		imageTokens("output_tokens_details"),
 	);
 }
 

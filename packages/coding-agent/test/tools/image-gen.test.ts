@@ -237,6 +237,100 @@ describe("imageGenTool catalog routing", () => {
 		expect(requests).toHaveLength(1);
 	});
 
+	it("records what every attempt used, including the ones that failed", async () => {
+		const journaled = (ctx: CustomToolContext) =>
+			ctx.sessionManager.getEntries().flatMap(entry =>
+				entry.type === "model_usage"
+					? [
+							{
+								model: entry.model,
+								stop: entry.stopReason,
+								unknown: entry.usage.tokensMissing,
+								usage: entry.usage,
+							},
+						]
+					: [],
+			);
+		const opts = { models: [first, second], settings: imageRole(first, second) };
+		const priced = imageClient(opts, index =>
+			index === 0
+				? new Response("bad size", { status: 400 })
+				: Response.json({
+						data: [{ b64_json: PNG_DATA, media_type: "image/png" }],
+						usage: {
+							input_tokens: 350,
+							output_tokens: 1100,
+							input_tokens_details: { text_tokens: 50, image_tokens: 300 },
+							output_tokens_details: { text_tokens: 0, image_tokens: 1100 },
+						},
+					}),
+		);
+		await priced.run();
+		expect(journaled(priced.ctx)).toMatchObject([
+			{ model: "first-image", stop: "error", unknown: undefined, usage: { totalTokens: 0 } },
+			{
+				model: "second-image",
+				stop: "stop",
+				usage: { input: 350, output: 1100, imageTokens: { input: 300, output: 1100 } },
+			},
+		]);
+
+		const down = imageClient(opts, () => new Response("gateway timeout", { status: 504 }));
+		await expect(down.run()).rejects.toThrow("504");
+		expect(journaled(down.ctx)).toMatchObject([
+			{ model: "first-image", stop: "error", unknown: true },
+			{ model: "second-image", stop: "error", unknown: true },
+		]);
+
+		// The connection broke after the request went out: it may still have been billed.
+		const broken = imageClient(opts, () => {
+			throw new TypeError("socket closed");
+		});
+		await expect(broken.run()).rejects.toThrow("socket closed");
+		expect(journaled(broken.ctx)).toMatchObject([{ model: "first-image", stop: "error", unknown: true }]);
+
+		const cancel = new AbortController();
+		const cancelled = imageClient(opts, () => {
+			cancel.abort();
+			throw cancel.signal.reason;
+		});
+		await expect(
+			imageGenTool.execute("image-gen", { subject: "a lighthouse" }, undefined, cancelled.ctx, cancel.signal),
+		).rejects.toThrow();
+		expect(journaled(cancelled.ctx)).toMatchObject([{ model: "first-image", stop: "aborted", unknown: true }]);
+
+		// Rejected before sending: nothing was used.
+		const local = imageClient(opts);
+		await expect(local.run({ input: [{ data: "not base64!", mime_type: "image/png" }] })).rejects.toThrow();
+		expect(local.requests).toHaveLength(0);
+		expect(journaled(local.ctx)).toEqual([]);
+	});
+
+	it("counts Gemini's thinking and tells image tokens from text", async () => {
+		const model = catalogModel("google", "gemini-selected-image", "google-generative-ai");
+		const { run } = imageClient({ models: [model], settings: imageRole(model) }, () =>
+			Response.json({
+				candidates: [{ content: { parts: [{ inlineData: { data: PNG_DATA, mimeType: "image/png" } }] } }],
+				usageMetadata: {
+					promptTokenCount: 20,
+					candidatesTokenCount: 1150,
+					thoughtsTokenCount: 200,
+					promptTokensDetails: [{ modality: "TEXT", tokenCount: 20 }],
+					candidatesTokensDetails: [
+						{ modality: "TEXT", tokenCount: 30 },
+						{ modality: "IMAGE", tokenCount: 1120 },
+					],
+				},
+			}),
+		);
+		expect((await run()).details?.usage).toMatchObject({
+			input: 20,
+			output: 1350,
+			reasoningTokens: 200,
+			imageTokens: { input: 0, output: 1120 },
+		});
+	});
+
 	it("falls back from missing OpenAI edits to generations, forwarding the selected model and references", async () => {
 		const { run, requests } = imageClient({ models: [first], settings: imageRole(first) }, index =>
 			index === 0 ? new Response("missing edits", { status: 404 }) : imageResponse(),

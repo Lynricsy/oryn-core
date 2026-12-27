@@ -2,6 +2,7 @@ import * as fs from "node:fs/promises";
 import { type } from "@oh-my-pi/omptype";
 import type { AgentToolResult } from "@oh-my-pi/pi-agent-core";
 import {
+	type AssistantMessage,
 	type GeneratedImage,
 	generateImage,
 	type ImageContent,
@@ -10,7 +11,8 @@ import {
 	isImageGenerationApi,
 	type Model,
 } from "@oh-my-pi/pi-ai";
-import { ProviderHttpError } from "@oh-my-pi/pi-ai/error";
+import { ProviderHttpError, ValidationError } from "@oh-my-pi/pi-ai/error";
+import { emptyUsage } from "@oh-my-pi/pi-ai/images/shared";
 import { ToolError } from "./tool-errors";
 import { getEffectiveTokenCost } from "@oh-my-pi/pi-catalog/models";
 import { isEnoent, logger, parseImageMetadata, prompt, ptree, truncate, untilAborted } from "@oh-my-pi/pi-utils";
@@ -28,8 +30,13 @@ import { resolveReadPath, specialFileKind } from "./path-utils";
 
 const IMAGE_TIMEOUT = 3 * 60 * 1000;
 const MAX_IMAGE_SIZE = 35 * 1024 * 1024;
-/** 单条失败原因的字符上限：网关 HTML 错误页等原始响应体不应整段进入模型与 TUI。 */
+/** 单条失败原因的字符上限：网关 HTML 错误页等原始响应体不应整段进入模型、TUI 与会话记录。 */
 const MAX_FAILURE_REASON_CHARS = 300;
+
+function failureReason(error: unknown): string {
+	const message = error instanceof Error ? error.message : String(error);
+	return truncate(message.replace(/\s+/g, " ").trim(), MAX_FAILURE_REASON_CHARS);
+}
 
 const aspectRatioSchema = type('"1:1" | "3:4" | "4:3" | "9:16" | "16:9" | "3:2" | "2:3"').describe("aspect ratio");
 const imageSizeSchema = type('"1024x1024" | "1536x1024" | "1024x1536"').describe("image size");
@@ -316,8 +323,20 @@ export const imageGenTool: CustomTool<typeof imageGenSchema, ImageGenToolDetails
 					role: "image",
 					usageOnly: true,
 				});
+				const started = performance.now();
+				const record = (
+					outcome: Pick<AssistantMessage, "model" | "usage" | "stopReason"> & { errorMessage?: string },
+				) =>
+					journal?.({
+						role: "assistant",
+						content: [],
+						api: model.api,
+						provider: model.provider,
+						...outcome,
+						timestamp: Date.now(),
+						duration: Math.round(performance.now() - started),
+					});
 				try {
-					const started = performance.now();
 					const result = await generateImage(withRegistryHeaders(model, registry), request, {
 						apiKey: registry.resolver(carrier ?? model, sessionId),
 						fetch: ctx.fetch ?? fetch,
@@ -325,29 +344,30 @@ export const imageGenTool: CustomTool<typeof imageGenSchema, ImageGenToolDetails
 						carrier: carrier && withRegistryHeaders(carrier, registry),
 						sessionId,
 					});
-					journal?.({
-						role: "assistant",
-						content: [],
-						api: model.api,
-						provider: model.provider,
-						model: result.model ?? model.id,
-						usage: result.usage,
-						stopReason: "stop",
-						timestamp: Date.now(),
-						duration: Math.round(performance.now() - started),
-					});
+					record({ model: result.model ?? model.id, usage: result.usage, stopReason: "stop" });
 					return buildToolResult(model, result, params.image_size);
 				} catch (error) {
-					if (!(error instanceof ProviderHttpError) || requestSignal?.aborted) throw error;
+					const refused = error instanceof ProviderHttpError;
+					// A request rejected by our own validation never left, so there is nothing to account for.
+					if (!(error instanceof ValidationError)) {
+						const usage = emptyUsage();
+						// A 4xx bills nothing. A 5xx, a timeout, a cancel or a broken reply may have been billed.
+						if (!refused || error.status >= 500) usage.tokensMissing = true;
+						record({
+							model: model.id,
+							usage,
+							stopReason: requestSignal?.aborted ? "aborted" : "error",
+							errorMessage: failureReason(error),
+						});
+					}
+					if (!refused || requestSignal?.aborted) throw error;
 					failures.push(error);
 				}
 			}
 
 			const attempted = candidates.map(model => `${model.provider}/${model.id}`).join(", ");
-			// 压平空白并截断每条 provider 错误；去掉句末句号，避免与统一补的标点叠成 `..`。
-			const reasons = failures.map(error =>
-				truncate(error.message.replace(/\s+/g, " ").trim(), MAX_FAILURE_REASON_CHARS).replace(/\.$/, ""),
-			);
+			// 去掉句末句号，避免与统一补的标点叠成 `..`。
+			const reasons = failures.map(error => failureReason(error).replace(/\.$/, ""));
 			const failed = failures.length > 0 ? ` Failures: ${reasons.join("; ")}.` : "";
 			const suffix = skipped.length > 0 ? ` Skipped: ${skipped.join(", ")}.` : "";
 			throw new AggregateError(
