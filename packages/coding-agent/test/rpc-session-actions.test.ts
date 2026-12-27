@@ -261,7 +261,7 @@ describe("applyRpcReloadPlugins", () => {
 	it("returns post-reload counts and hands the rebuilt command list to the frame callback", async () => {
 		// The MCP branch mirrors applyRpcMcpAction's tested steps; pin it off so
 		// the contract here is the reload pipeline, not the process-global manager.
-		vi.spyOn(MCPManager, "instance").mockReturnValue(undefined);
+		vi.spyOn(MCPManager, "owned").mockReturnValue(undefined);
 		let refreshed: RpcAvailableSlashCommand[] | undefined;
 		const result = await applyRpcReloadPlugins(session, commands => {
 			refreshed = commands;
@@ -273,6 +273,40 @@ describe("applyRpcReloadPlugins", () => {
 		expect(result.commands).toBe(refreshed.length);
 		// The palette list always carries the builtins, even in an empty cwd.
 		expect(result.commands).toBeGreaterThan(0);
+	});
+
+	it("does not block on MCP disconnect/connect when asyncMcpReload is enabled and registers pending discovery", async () => {
+		const disconnectStarted = Promise.withResolvers<void>();
+		const releaseConnect = Promise.withResolvers<void>();
+		const setCwd = vi.fn();
+		const disconnectAll = vi.fn(async () => {
+			disconnectStarted.resolve();
+		});
+		const discoverAndConnect = vi.fn(async () => {
+			await releaseConnect.promise;
+		});
+		const fakeManager = {
+			setCwd,
+			disconnectAll,
+			discoverAndConnect,
+			getTools: () => [],
+		};
+		vi.spyOn(MCPManager, "owned").mockReturnValue(fakeManager as unknown as MCPManager);
+		const pendingSpy = vi.spyOn(session, "setPendingMCPDiscovery");
+
+		try {
+			// Must return without waiting for discoverAndConnect to settle.
+			const result = await applyRpcReloadPlugins(session, undefined, undefined, { asyncMcpReload: true });
+			expect(result.commands).toBeGreaterThan(0);
+			await disconnectStarted.promise;
+			expect(setCwd).toHaveBeenCalledWith(session.sessionManager.getCwd());
+			expect(disconnectAll).toHaveBeenCalledTimes(1);
+			expect(discoverAndConnect).toHaveBeenCalledTimes(1);
+			expect(pendingSpy).toHaveBeenCalledTimes(1);
+		} finally {
+			releaseConnect.resolve();
+			await session.startPendingMCPDiscovery();
+		}
 	});
 });
 

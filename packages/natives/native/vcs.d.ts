@@ -86,10 +86,19 @@ export declare function detachGitDir(
 /** Preserve isolation-local Git objects in the source without changing its refs or index. */
 export declare function copyGitObjects(isolationRoot: string, sourceRoot: string): Promise<void>;
 
+/** Options for {@link runPostCheckoutHook}. */
+export interface VcsPostCheckoutHookOptions {
+	/** Abort running the hook early (kills the hook process with SIGTERM then SIGKILL). */
+	signal?: AbortSignal;
+	/** Maximum runtime before killing the hook process (defaults to 120_000 ms). */
+	timeoutMs?: number;
+}
+
 /** Run Git's checkout hook in a new linked worktree and return its output and exit status. */
 export declare function runPostCheckoutHook(
 	worktreeRoot: string,
 	head: string,
+	options?: VcsPostCheckoutHookOptions,
 ): Promise<{ exitCode: number; stdout: Uint8Array; stderr: Uint8Array }>;
 
 /** Join patch fragments, preserving each part's trailing newline. */

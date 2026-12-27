@@ -108,12 +108,13 @@ const HOOK_OUTPUT_TAIL_BYTES = 4096;
 export async function runSessionWorktreeHook(
 	worktree: SessionWorktree,
 	session: Pick<AgentSession, "isDisposed" | "refreshSkillsAndCommands">,
+	signal?: AbortSignal,
 ): Promise<string[]> {
 	// Without a `git` executable no hook can run: stay silent, as `/wt` was before it ran hooks.
 	if (!$which("git")) return [];
 	const warnings: string[] = [];
 	try {
-		const hook = await vcs.runPostCheckoutHook(worktree.path, worktree.baseCommit);
+		const hook = await vcs.runPostCheckoutHook(worktree.path, worktree.baseCommit, signal ? { signal } : undefined);
 		if (hook.exitCode !== 0) {
 			// `git hook run` sends the hook's stdout to stderr; the fallback for git older than 2.36 keeps
 			// them apart, and stderr's last line wins.
@@ -150,14 +151,16 @@ export async function createSessionWorktree(
 	cwd: string,
 	settings: Settings,
 	branch: string,
-	options: { keepChanges?: boolean; session?: string } = {},
+	options: { keepChanges?: boolean; session?: string; signal?: AbortSignal } = {},
 ): Promise<SessionWorktree> {
+	options.signal?.throwIfAborted();
 	const keepChanges = options.keepChanges ?? true;
 	try {
 		await settings.flush();
 	} catch (err) {
 		throw new Error(`Failed to save pending settings: ${err instanceof Error ? err.message : String(err)}`);
 	}
+	options.signal?.throwIfAborted();
 	const repository = vcs.git(cwd);
 	if (!repository) {
 		throw new Error(`Not inside a git repository: ${cwd}`);
@@ -181,6 +184,7 @@ export async function createSessionWorktree(
 		baseCommit,
 		keptChanges: keepChanges,
 		session: options.session,
+		signal: options.signal,
 	});
 }
 

@@ -302,6 +302,7 @@ import {
 	applyRpcFresh,
 	applyRpcGetForceTool,
 	applyRpcReloadPlugins,
+	type RpcReloadPluginsOptions,
 	applyRpcSetForceTool,
 	applyRpcSetPrewalk,
 	applyRpcShakeContext,
@@ -344,6 +345,7 @@ import type {
 	RpcRemoveQueuedMessageResult,
 	RpcResponse,
 	RpcSamplingState,
+	RpcSessionInfoUpdateFrame,
 	RpcSessionState,
 	RpcSettingProvenance,
 	RpcSubagentSubscriptionLevel,
@@ -367,7 +369,13 @@ import {
 	RpcWorkspaceBusyError,
 	RpcWorkspaceRestoreError,
 } from "./rpc-workspace";
-import { buildRpcGitStatus, createRpcWorktree, RpcWorktreeError, removeRpcWorktree } from "./rpc-worktree";
+import {
+	buildRpcGitStatus,
+	createRpcWorktree,
+	resolveRpcSessionWorktree,
+	RpcWorktreeError,
+	removeRpcWorktree,
+} from "./rpc-worktree";
 
 const INVALID_TEXT_CURSOR_ERROR = "cursor must be an integer UTF-16 offset within text";
 
@@ -954,6 +962,8 @@ const BACKGROUND_COMMANDS: ReadonlySet<string> = new Set<RpcCommand["type"]>([
 	"abort_branch_summary",
 	// Runs beside a background handoff instead of queueing behind it.
 	"abort_compaction",
+	// Synchronous cancel for a scheduled auto-retry timer; never touches conversation ordering.
+	"abort_retry",
 	// Live searchSelect queries must run concurrently with the blocking dialog &
 	// abort superseded searches instead of deadlocking behind the serial tail.
 	"search_select_query",
@@ -2437,6 +2447,47 @@ export function registerRpcPersistenceSurface(
 	};
 }
 
+/** Maximum time `clear_context` waits for an aborted compaction to settle before returning an error. */
+export const CLEAR_CONTEXT_COMPACTION_ABORT_TIMEOUT_MS = 30_000;
+
+/**
+ * Abort an active compaction and wait up to `timeoutMs` for it to settle.
+ * Returns `false` if compaction did not settle before the deadline, preventing
+ * `clear_context` from spinning forever on the serial RPC queue.
+ */
+export async function waitForCompactionAbortBeforeClear(
+	session: Pick<AgentSession, "isCompacting" | "abortCompaction">,
+	timeoutMs = CLEAR_CONTEXT_COMPACTION_ABORT_TIMEOUT_MS,
+): Promise<boolean> {
+	if (!session.isCompacting) return true;
+	session.abortCompaction();
+	const deadline = Date.now() + Math.max(0, timeoutMs);
+	while (session.isCompacting) {
+		const remaining = deadline - Date.now();
+		if (remaining <= 0) return false;
+		await Bun.sleep(Math.min(10, remaining));
+	}
+	return true;
+}
+
+/** Build the wire `session_info_update` frame from live session metadata. */
+export function buildRpcSessionInfoUpdate(
+	session: Pick<AgentSession, "sessionName" | "sessionFile" | "sessionManager">,
+): RpcSessionInfoUpdateFrame {
+	const cwd = session.sessionManager.getCwd();
+	return {
+		type: "session_info_update",
+		// JSON.stringify drops undefined properties. Null is the protocol's
+		// explicit "clear the previous session title" value.
+		title: session.sessionName ?? null,
+		sessionId: session.sessionManager.getSessionId(),
+		kind: session.sessionManager.getHeader()?.kind,
+		cwd,
+		sessionFile: session.sessionFile ?? null,
+		worktree: resolveRpcSessionWorktree(cwd),
+	};
+}
+
 /** Re-scope a moved RPC session before acknowledging the move to its host. */
 export async function rebindRpcSessionCwd(
 	session: AgentSession,
@@ -3599,15 +3650,16 @@ export async function runRpcMode(session: AgentSession, options: RpcModeOptions 
 		pluginReloadChain = result.catch(() => {});
 		return result;
 	};
-	const runReloadPluginsNow = (): Promise<RpcReloadPluginsResult> =>
+	const runReloadPluginsNow = (reloadOptions?: RpcReloadPluginsOptions): Promise<RpcReloadPluginsResult> =>
 		applyRpcReloadPlugins(
 			session,
 			commands => {
 				output({ type: "available_commands_update", commands });
 			},
 			hostFeatures,
+			reloadOptions,
 		);
-	const reloadPluginState = (): Promise<RpcReloadPluginsResult> => serializePluginReload(runReloadPluginsNow);
+	const reloadPluginState = (): Promise<RpcReloadPluginsResult> => serializePluginReload(() => runReloadPluginsNow());
 	const syncPreciseModeFromSession = () => {
 		const restoredMode = resolveBranchMode(session.sessionManager.getBranchView()).mode;
 		const canEnable =
@@ -3630,14 +3682,7 @@ export async function runRpcMode(session: AgentSession, options: RpcModeOptions 
 		});
 	};
 	const emitSessionInfoUpdate = () => {
-		output({
-			type: "session_info_update",
-			// JSON.stringify drops undefined properties. Null is the protocol's
-			// explicit "clear the previous session title" value.
-			title: session.sessionName ?? null,
-			sessionId: session.sessionId,
-			kind: session.sessionManager.getHeader()?.kind,
-		});
+		output(buildRpcSessionInfoUpdate(session));
 	};
 	// A session is named in the background, well after the commands that report it.
 	session.sessionManager.onSessionNameChanged(emitSessionInfoUpdate);
@@ -3965,11 +4010,10 @@ export async function runRpcMode(session: AgentSession, options: RpcModeOptions 
 								shutdownCoordinator.track(task().finally(() => builtinCommandAborts.delete(builtinAbort)));
 							},
 							notifyTitleChanged: async () => {
-								output({
-									type: "session_info_update",
-									title: session.sessionName,
-									sessionId: session.sessionManager.getSessionId(),
-								});
+								emitSessionInfoUpdate();
+								if (meshWorkspace !== null && session.sessionManager.getCwd() !== meshWorkspace) {
+									attachDesktopMesh();
+								}
 							},
 							notifyConfigChanged: async () => {
 								output({ type: "config_update", model: session.model, thinkingLevel: session.thinkingLevel });
@@ -4245,9 +4289,13 @@ export async function runRpcMode(session: AgentSession, options: RpcModeOptions 
 			}
 
 			case "clear_context": {
-				if (session.isCompacting) {
-					session.abortCompaction();
-					while (session.isCompacting) await Bun.sleep(10);
+				if (!(await waitForCompactionAbortBeforeClear(session))) {
+					return error(
+						id,
+						"clear_context",
+						"Timed out waiting for active compaction to abort before clearing context.",
+						"compaction_abort_timeout",
+					);
 				}
 				const clear = Promise.withResolvers<void>();
 				clearingContext = clear.promise;
@@ -5873,11 +5921,12 @@ export async function runRpcMode(session: AgentSession, options: RpcModeOptions 
 				try {
 					const result = await applyRpcMoveSession(session, command.path, {
 						applyCwdChange: async newCwd => {
-							await rebindRpcSessionCwd(session, newCwd, reloadPluginState);
+							await rebindRpcSessionCwd(session, newCwd, () => runReloadPluginsNow({ asyncMcpReload: true }));
 							attachDesktopMesh();
 						},
 					});
 					attachDesktopMesh();
+					emitSessionInfoUpdate();
 					return success(id, "move_session", result);
 				} catch (err) {
 					attachDesktopMesh();
@@ -8112,7 +8161,17 @@ export async function runRpcMode(session: AgentSession, options: RpcModeOptions 
 	const inputDispatcher = new RpcInputDispatcher({
 		deps: dispatchFrameDeps,
 		afterSerialCommand: () => shutdownCoordinator.checkShutdownRequested(),
-		acceptInput: command => inputGate.accept(command),
+		acceptInput: command => {
+			inputGate.accept(command);
+			if (
+				!collabController.state.readOnly &&
+				(command.type === "abort" ||
+					command.type === "abort_and_restore_queue" ||
+					command.type === "abort_and_prompt")
+			) {
+				abortBuiltinCommands("RPC command aborted by host");
+			}
+		},
 	});
 
 	// Start the sole reader BEFORE session_start. UI/host side channels must

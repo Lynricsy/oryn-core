@@ -149,18 +149,178 @@ export async function copyGitObjects(isolationRoot, sourceRoot) {
 	}
 }
 
+const DEFAULT_POST_CHECKOUT_HOOK_TIMEOUT_MS = 120_000;
+const HOOK_KILL_GRACE_MS = 2_000;
+const HOOK_STREAM_DRAIN_AFTER_KILL_MS = 200;
+
+function formatHookTimeout(timeoutMs) {
+	if (timeoutMs >= 1000 && timeoutMs % 1000 === 0) return `${timeoutMs / 1000}s`;
+	if (timeoutMs >= 1000) return `${(timeoutMs / 1000).toFixed(1)}s`;
+	return `${timeoutMs}ms`;
+}
+
+function concatBytes(chunks) {
+	if (chunks.length === 0) return new Uint8Array();
+	if (chunks.length === 1) return chunks[0];
+	let total = 0;
+	for (const chunk of chunks) total += chunk.byteLength;
+	const combined = new Uint8Array(total);
+	let offset = 0;
+	for (const chunk of chunks) {
+		combined.set(chunk, offset);
+		offset += chunk.byteLength;
+	}
+	return combined;
+}
+
+function appendDiagnosticStderr(stderr, message) {
+	const suffix = new TextEncoder().encode(stderr.byteLength > 0 ? `\n${message}` : message);
+	return concatBytes(stderr.byteLength > 0 ? [stderr, suffix] : [suffix]);
+}
+
+function signalProcessGroupOrChild(child, signal) {
+	if (process.platform !== "win32" && typeof child.pid === "number" && child.pid > 0) {
+		try {
+			process.kill(-child.pid, signal);
+			return;
+		} catch {
+			// Fall back to direct child termination if the process group already exited.
+		}
+	}
+	try {
+		child.kill(signal);
+	} catch {
+		// Child already exited.
+	}
+}
+
+function collectStream(stream) {
+	const chunks = [];
+	const reader = stream.getReader();
+	let done = false;
+	const reading = (async () => {
+		try {
+			for (;;) {
+				const { value, done: streamDone } = await reader.read();
+				if (streamDone) break;
+				if (value) chunks.push(value);
+			}
+		} catch {
+			// Stream closed or cancelled during forced teardown.
+		} finally {
+			done = true;
+			reader.releaseLock();
+		}
+	})();
+	return {
+		reading,
+		cancel: () => {
+			if (!done) void reader.cancel().catch(() => {});
+		},
+		bytes: () => concatBytes(chunks),
+	};
+}
+
+async function runHookProcess(argv, { cwd, env, signal, timeoutMs = DEFAULT_POST_CHECKOUT_HOOK_TIMEOUT_MS }) {
+	const effectiveTimeoutMs =
+		typeof timeoutMs === "number" && Number.isFinite(timeoutMs) && timeoutMs > 0
+			? timeoutMs
+			: DEFAULT_POST_CHECKOUT_HOOK_TIMEOUT_MS;
+
+	if (signal?.aborted) {
+		return {
+			exitCode: 130,
+			stdout: new Uint8Array(),
+			stderr: new TextEncoder().encode("aborted"),
+		};
+	}
+
+	const child = Bun.spawn(argv, {
+		cwd,
+		env: { ...(env ?? process.env), ...(process.platform !== "win32" ? { PWD: cwd } : {}) },
+		stdin: "ignore",
+		stdout: "pipe",
+		stderr: "pipe",
+		detached: process.platform !== "win32",
+		windowsHide: true,
+	});
+
+	const stdoutCollector = collectStream(child.stdout);
+	const stderrCollector = collectStream(child.stderr);
+
+	let termination = null;
+	let killTimer;
+	let exited = false;
+
+	const terminate = reason => {
+		if (termination !== null || exited) return;
+		termination = reason;
+		signalProcessGroupOrChild(child, "SIGTERM");
+		killTimer = setTimeout(() => {
+			if (!exited) signalProcessGroupOrChild(child, "SIGKILL");
+		}, HOOK_KILL_GRACE_MS);
+		killTimer.unref?.();
+	};
+
+	const timeoutTimer = setTimeout(() => terminate("timeout"), effectiveTimeoutMs);
+	timeoutTimer.unref?.();
+
+	const onAbort = () => terminate("abort");
+	signal?.addEventListener("abort", onAbort, { once: true });
+
+	let exitCode;
+	try {
+		exitCode = await child.exited;
+		exited = true;
+	} finally {
+		clearTimeout(timeoutTimer);
+		if (killTimer !== undefined) clearTimeout(killTimer);
+		signal?.removeEventListener("abort", onAbort);
+	}
+
+	if (termination !== null) {
+		await Promise.race([
+			Promise.all([stdoutCollector.reading, stderrCollector.reading]),
+			Bun.sleep(HOOK_STREAM_DRAIN_AFTER_KILL_MS),
+		]);
+		stdoutCollector.cancel();
+		stderrCollector.cancel();
+		const diagnostic =
+			termination === "timeout" ? `timed out after ${formatHookTimeout(effectiveTimeoutMs)}` : "aborted";
+		return {
+			exitCode: termination === "timeout" ? 124 : 130,
+			stdout: stdoutCollector.bytes(),
+			stderr: appendDiagnosticStderr(stderrCollector.bytes(), diagnostic),
+		};
+	}
+
+	await Promise.all([stdoutCollector.reading, stderrCollector.reading]);
+	return {
+		exitCode: typeof exitCode === "number" ? exitCode : 1,
+		stdout: stdoutCollector.bytes(),
+		stderr: stderrCollector.bytes(),
+	};
+}
+
 /**
  * Run Git's checkout hook in a newly created linked worktree, using the same
  * null old HEAD and branch-switch flag as `git worktree add`.
  */
-export async function runPostCheckoutHook(worktreeRoot, head) {
+export async function runPostCheckoutHook(worktreeRoot, head, options) {
+	if (options?.signal?.aborted) {
+		return {
+			exitCode: 130,
+			stdout: new Uint8Array(),
+			stderr: new TextEncoder().encode("aborted"),
+		};
+	}
 	const nullOid = "0".repeat(head.length);
-	if (await gitPredatesHookRun()) return runPostCheckoutHookFile(worktreeRoot, nullOid, head);
-	const result = await $`git hook run --ignore-missing post-checkout -- ${nullOid} ${head} 1`
-		.cwd(worktreeRoot)
-		.quiet()
-		.nothrow();
-	return { exitCode: result.exitCode, stdout: result.stdout, stderr: result.stderr };
+	if (await gitPredatesHookRun()) return runPostCheckoutHookFile(worktreeRoot, nullOid, head, options);
+	return runHookProcess(["git", "hook", "run", "--ignore-missing", "post-checkout", "--", nullOid, head, "1"], {
+		cwd: worktreeRoot,
+		signal: options?.signal,
+		timeoutMs: options?.timeoutMs,
+	});
 }
 
 /** True when the `git` on PATH predates the `git hook run` subcommand (Git 2.36). */
@@ -182,7 +342,14 @@ async function gitPredatesHookRun() {
  * PATH, an empty GIT_PREFIX) and no stdin, and keep the hook's exit status
  * and output.
  */
-async function runPostCheckoutHookFile(worktreeRoot, nullOid, head) {
+async function runPostCheckoutHookFile(worktreeRoot, nullOid, head, options) {
+	if (options?.signal?.aborted) {
+		return {
+			exitCode: 130,
+			stdout: new Uint8Array(),
+			stderr: new TextEncoder().encode("aborted"),
+		};
+	}
 	const configured = (await $`git config --path --get core.hooksPath`.cwd(worktreeRoot).quiet().nothrow().text()).trim();
 	const commonDir = (await $`git rev-parse --git-common-dir`.cwd(worktreeRoot).quiet().nothrow().text()).trim();
 	const hooksDir = configured || path.join(commonDir || ".git", "hooks");
@@ -193,17 +360,18 @@ async function runPostCheckoutHookFile(worktreeRoot, nullOid, head) {
 	);
 	if (!executable) return { exitCode: 0, stdout: new Uint8Array(), stderr: new Uint8Array() };
 	const execPath = (await $`git --exec-path`.quiet().nothrow().text()).trim();
-	const result = await $`${file} ${nullOid} ${head} 1 < /dev/null`
-		.cwd(worktreeRoot)
-		.env({
+	const currentPath = process.env.PATH;
+	return runHookProcess([file, nullOid, head, "1"], {
+		cwd: worktreeRoot,
+		env: {
 			...process.env,
 			GIT_EXEC_PATH: execPath,
 			GIT_PREFIX: "",
-			PATH: execPath ? `${execPath}:${process.env.PATH}` : process.env.PATH,
-		})
-		.quiet()
-		.nothrow();
-	return { exitCode: result.exitCode, stdout: result.stdout, stderr: result.stderr };
+			PATH: execPath ? (currentPath ? `${execPath}${path.delimiter}${currentPath}` : execPath) : currentPath,
+		},
+		signal: options?.signal,
+		timeoutMs: options?.timeoutMs,
+	});
 }
 
 /** Join patch fragments, preserving each part's trailing newline. */

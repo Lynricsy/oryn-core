@@ -119,11 +119,11 @@ describe("dispatchRpcInputFrame", () => {
 
 	test("non-bash commands are dispatched serially (ordering preserved)", async () => {
 		const { deps, outputs, started } = makeDeps({
-			abort_retry: () => undefined,
+			set_steering_mode: () => undefined,
 			set_auto_retry: () => undefined,
 		});
 
-		const first = dispatchRpcInputFrame({ id: "c1", type: "abort_retry" }, deps);
+		const first = dispatchRpcInputFrame({ id: "c1", type: "set_steering_mode", mode: "all" }, deps);
 		expect(first).toBeInstanceOf(Promise);
 		// The input loop awaits each command's promise before pulling the next
 		// frame; simulate that contract by awaiting before the next dispatch.
@@ -216,8 +216,11 @@ describe("RpcInputDispatcher", () => {
 
 	test("ordinary commands stay serialized while first command is blocked", async () => {
 		const releaseFirst = Promise.withResolvers<void>();
-		const { started, ids, dispatcher } = makeDeps({ abort_retry: () => releaseFirst.promise, get_state: () => ({}) });
-		dispatcher.dispatch({ id: "first", type: "abort_retry" });
+		const { started, ids, dispatcher } = makeDeps({
+			set_steering_mode: () => releaseFirst.promise,
+			get_state: () => ({}),
+		});
+		dispatcher.dispatch({ id: "first", type: "set_steering_mode", mode: "all" });
 		dispatcher.dispatch({ id: "second", type: "get_state" });
 		await flushMicrotasks();
 		expect(started).toEqual(["first"]);
@@ -232,12 +235,12 @@ describe("RpcInputDispatcher", () => {
 		const releaseFirst = Promise.withResolvers<void>();
 		const releaseCompact = Promise.withResolvers<void>();
 		const { started, ids, dispatcher } = makeDeps({
-			abort_retry: () => releaseFirst.promise,
+			set_steering_mode: () => releaseFirst.promise,
 			compact: () => releaseCompact.promise,
 			abort: () => undefined,
 		});
 
-		dispatcher.dispatch({ id: "first", type: "abort_retry" });
+		dispatcher.dispatch({ id: "first", type: "set_steering_mode", mode: "all" });
 		dispatcher.dispatch({ id: "compact", type: "compact" });
 		dispatcher.dispatch({ id: "abort", type: "abort" });
 		await flushMicrotasks();
@@ -301,6 +304,7 @@ describe("RpcInputDispatcher", () => {
 			set_auto_retry: () => blockedSerial.promise,
 			abort_bash: () => undefined,
 			abort_eval: () => undefined,
+			abort_retry: () => undefined,
 			get_session_lease: () => ({ held: [], unknown: [] }),
 			get_skills: () => ({ skills: [] }),
 			get_settings_schema: () => ({ entries: [], tabs: [] }),
@@ -308,16 +312,17 @@ describe("RpcInputDispatcher", () => {
 		dispatcher.dispatch({ id: "serial", type: "set_auto_retry", enabled: true });
 		dispatcher.dispatch({ id: "c-bash", type: "abort_bash" });
 		dispatcher.dispatch({ id: "c-eval", type: "abort_eval" });
+		dispatcher.dispatch({ id: "c-retry", type: "abort_retry" });
 		dispatcher.dispatch({ id: "q-lease", type: "get_session_lease", sessionIds: [] });
 		dispatcher.dispatch({ id: "q-skills", type: "get_skills" });
 		dispatcher.dispatch({ id: "q-schema", type: "get_settings_schema" });
 		await flushMicrotasks();
 		await flushMicrotasks();
-		expect(ids()).toEqual(["c-bash", "c-eval", "q-lease", "q-skills", "q-schema"]);
+		expect(ids()).toEqual(["c-bash", "c-eval", "c-retry", "q-lease", "q-skills", "q-schema"]);
 
 		blockedSerial.resolve();
 		await dispatcher.drain();
-		expect(ids()).toEqual(["c-bash", "c-eval", "q-lease", "q-skills", "q-schema", "serial"]);
+		expect(ids()).toEqual(["c-bash", "c-eval", "c-retry", "q-lease", "q-skills", "q-schema", "serial"]);
 	});
 
 	test("a prompt waits for an earlier session change without blocking a later abort", async () => {
@@ -362,16 +367,16 @@ describe("RpcInputDispatcher", () => {
 
 	test("serial command rejection emits an error response and does not poison the queue", async () => {
 		const { outputs, dispatcher } = makeDeps({
-			abort_retry: () => {
-				throw new Error("retry controller exploded");
+			set_steering_mode: () => {
+				throw new Error("steering controller exploded");
 			},
 			set_auto_retry: () => undefined,
 		});
-		dispatcher.dispatch({ id: "bad", type: "abort_retry" });
+		dispatcher.dispatch({ id: "bad", type: "set_steering_mode", mode: "all" });
 		dispatcher.dispatch({ id: "next", type: "set_auto_retry", enabled: true });
 		await dispatcher.drain();
 		expect(outputs).toEqual([
-			failed("bad", "abort_retry", "retry controller exploded"),
+			failed("bad", "set_steering_mode", "steering controller exploded"),
 			ok("next", "set_auto_retry"),
 		]);
 	});

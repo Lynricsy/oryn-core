@@ -15,6 +15,7 @@
  * - set/get_force_tool: /force's AgentSession.setForcedToolChoice plus the
  *   session-side pending-force tracking (get/clear — no TUI equivalent).
  */
+import { logger } from "@oh-my-pi/pi-utils";
 import { reset as resetCapabilities } from "../../capability";
 import {
 	DEFAULT_PREWALK_TARGET,
@@ -115,10 +116,20 @@ const DEFAULT_RPC_HOST_FEATURES: Readonly<Record<SlashCommandHostFeature, boolea
 	goal: true,
 };
 
+export interface RpcReloadPluginsOptions {
+	/**
+	 * Reconnect MCP servers asynchronously and register the reload with
+	 * `session.setPendingMCPDiscovery(...)` (matching `/move`), instead of
+	 * blocking the caller until every MCP server disconnects and reconnects.
+	 */
+	asyncMcpReload?: boolean;
+}
+
 export async function applyRpcReloadPlugins(
 	session: AgentSession,
 	onCommandsRefreshed?: (commands: RpcAvailableSlashCommand[]) => void,
 	hostFeatures: Readonly<Record<SlashCommandHostFeature, boolean>> = DEFAULT_RPC_HOST_FEATURES,
+	options?: RpcReloadPluginsOptions,
 ): Promise<RpcReloadPluginsResult> {
 	const cwd = session.sessionManager.getCwd();
 	const projectPath = await resolveActiveProjectRegistryPath(cwd);
@@ -135,18 +146,31 @@ export async function applyRpcReloadPlugins(
 	// (mirrors the TUI controller's `if (!ctx.mcpManager) return`).
 	const manager = MCPManager.owned();
 	if (manager) {
-		await serializeMcpReload(async () => {
-			await manager.disconnectAll();
-			// Clear prompt commands before rediscovery so removed servers cannot
-			// leave stale entries; new prompts repopulate via the manager callback.
-			session.setMCPPromptCommands([]);
-			await manager.discoverAndConnect({
-				enableProjectConfig: cfgMcpEnableProjectConfig.get(session.settings),
-				filterExa: true,
-				filterBrowser: cfgBrowserEnabled.get(session.settings),
+		const reloadMcp = () =>
+			serializeMcpReload(async () => {
+				if (session.isDisposed) return;
+				manager.setCwd?.(session.sessionManager.getCwd());
+				await manager.disconnectAll();
+				// Clear prompt commands before rediscovery so removed servers cannot
+				// leave stale entries; new prompts repopulate via the manager callback.
+				session.setMCPPromptCommands([]);
+				await manager.discoverAndConnect({
+					enableProjectConfig: cfgMcpEnableProjectConfig.get(session.settings),
+					filterExa: true,
+					filterBrowser: cfgBrowserEnabled.get(session.settings),
+				});
+				await session.refreshMCPTools(manager.getTools());
 			});
-			await session.refreshMCPTools(manager.getTools());
-		});
+		if (options?.asyncMcpReload) {
+			const pending = reloadMcp().catch(error => {
+				logger.error("MCP reload after cwd change failed", {
+					error: error instanceof Error ? error.message : String(error),
+				});
+			});
+			session.setPendingMCPDiscovery(pending);
+		} else {
+			await reloadMcp();
+		}
 	}
 
 	const commands = await buildAvailableSlashCommands(session, hostFeatures, async () => loadedSlashCommands, {

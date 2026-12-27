@@ -4352,6 +4352,24 @@ export interface RpcLoopUpdatedFrame {
 	loop: RpcLoopState | null;
 }
 
+/** Linked Git worktree metadata attached to {@link RpcSessionInfoUpdateFrame}. */
+export interface RpcSessionInfoWorktree {
+	path: string;
+	branch: string;
+	baseCwd: string;
+}
+
+/** Session metadata update pushed on title, session-switch, deletion, or relocation changes. */
+export interface RpcSessionInfoUpdateFrame {
+	type: "session_info_update";
+	title: string | null;
+	sessionId: string;
+	kind?: "chat";
+	cwd?: string;
+	sessionFile?: string | null;
+	worktree?: RpcSessionInfoWorktree | null;
+}
+
 /** Full record snapshot on every lifecycle change: started, complete, cancelled, error. */
 export interface RpcBtwRecordFrame {
 	type: "btw_record";
