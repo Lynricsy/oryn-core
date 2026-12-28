@@ -4,10 +4,17 @@ import { formatEstimatedCost } from "../src/client/data/formatters";
 import {
 	buildCostSummary,
 	buildDecisionModelShare,
+	buildFolderRows,
 	buildModelPerformanceLookup,
 	buildUsageTokenShare,
 } from "../src/client/data/view-models";
-import type { AgentTypeStats, CostTimeSeriesPoint, ModelPerformancePoint, SideChannelStats } from "../src/shared-types";
+import type {
+	AgentTypeStats,
+	CostTimeSeriesPoint,
+	FolderStats,
+	ModelPerformancePoint,
+	SideChannelStats,
+} from "../src/shared-types";
 
 const DAY = 24 * 60 * 60 * 1000;
 
@@ -186,5 +193,35 @@ describe("side channels in the token share", () => {
 		const card = buildDecisionModelShare(sideChannels).categoryColors;
 		expect([...card.keys()].sort()).toEqual(["find", "judge"]);
 		expect(new Set(card.values()).size).toBe(2);
+	});
+});
+
+describe("buildFolderRows cacheRate parity", () => {
+	it("includes cache write tokens in the denominator to match rollup AggregatedStats", () => {
+		const folder: FolderStats = {
+			folder: "/work/app",
+			totalRequests: 2,
+			successfulRequests: 2,
+			failedRequests: 0,
+			errorRate: 0,
+			totalInputTokens: 100,
+			totalOutputTokens: 50,
+			totalCacheReadTokens: 300,
+			totalCacheWriteTokens: 100,
+			cacheRate: 300 / 500,
+			cacheSavings: 0.5,
+			totalCost: 0.05,
+			unpricedRequests: 0,
+			totalPremiumRequests: 0,
+			totalAiuNano: null,
+			avgDuration: 1000,
+			avgTtft: 200,
+			avgTokensPerSecond: 50,
+			firstTimestamp: 1,
+			lastTimestamp: 2,
+		};
+		const view = buildFolderRows([folder]);
+		expect(view.cacheRate).toBeCloseTo(300 / 500, 8);
+		expect(view.rows[0].cacheRate).toBeCloseTo(view.cacheRate, 8);
 	});
 });

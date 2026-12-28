@@ -314,4 +314,351 @@ describe("RPC model catalog freshness", () => {
 			await stopProcess(process);
 		}
 	}, 60_000);
+
+	test("get_model_picker returns immediately without stalling on slow background discovery when models exist", async () => {
+		const releaseDiscovery = Promise.withResolvers<void>();
+		const server = Bun.serve({
+			port: 0,
+			async fetch(request) {
+				if (new URL(request.url).pathname !== "/v1/models") return new Response("not found", { status: 404 });
+				await releaseDiscovery.promise;
+				return Response.json({ data: [{ id: "slow-discovered-model" }] });
+			},
+		});
+		using agentDir = TempDir.createSync("@omp-rpc-picker-nonblocking-");
+		await Bun.write(
+			path.join(agentDir.path(), "models.yml"),
+			[
+				"providers:",
+				"  fast-static:",
+				"    api: openai-completions",
+				"    baseUrl: https://models.example.com/v1",
+				"    auth: none",
+				"    models:",
+				"      - id: instant-model",
+				"  slow-discovery:",
+				"    api: openai-completions",
+				`    baseUrl: http://127.0.0.1:${server.port}/v1`,
+				"    auth: none",
+				"    discovery:",
+				"      type: openai-models-list",
+				"      timeoutMs: 15000",
+			].join("\n"),
+		);
+		await Bun.write(
+			path.join(agentDir.path(), "settings.json"),
+			JSON.stringify({ enabledModels: ["fast-static/*", "slow-discovery/*"] }),
+		);
+		const process = Bun.spawn(["bun", cliPath, "--mode", "rpc"], {
+			cwd: packageRoot,
+			env: {
+				...Bun.env,
+				PI_TEST_RUNTIME: "0",
+				PI_CODING_AGENT_DIR: agentDir.path(),
+				PI_NO_PTY: "1",
+				PI_NO_TITLE: "1",
+				NO_COLOR: "1",
+			},
+			stdin: "pipe",
+			stdout: "pipe",
+			stderr: "pipe",
+		});
+		const lines = readLines(process.stdout, AbortSignal.timeout(30_000))[Symbol.asyncIterator]();
+
+		try {
+			const startedAt = Date.now();
+			process.stdin.write(`${JSON.stringify({ type: "get_model_picker", id: "instant-picker", query: "" })}\n`);
+			await process.stdin.flush();
+			const response = await readResponseFrom(lines, "instant-picker");
+			const elapsedMs = Date.now() - startedAt;
+			expect(response?.success).toBe(true);
+			// Must return immediately using the already-available model rather than blocking on slow-discovery.
+			expect(elapsedMs).toBeLessThan(3_000);
+
+			// Releasing the slow discovery pushes a live catalog update frame.
+			releaseDiscovery.resolve();
+			const update = await readFrameTypeFrom(lines, "model_catalog_update");
+			expect(update?.models).toEqual(
+				expect.arrayContaining([expect.objectContaining({ id: "slow-discovered-model" })]),
+			);
+		} finally {
+			releaseDiscovery.resolve();
+			await stopProcess(process);
+			server.stop(true);
+		}
+	}, 60_000);
+
+	test("catalog reads run off the serial queue and set_model bounds discovery waits", async () => {
+		const releaseDiscovery = Promise.withResolvers<void>();
+		const server = Bun.serve({
+			port: 0,
+			async fetch(request) {
+				if (new URL(request.url).pathname !== "/v1/models") return new Response("not found", { status: 404 });
+				await releaseDiscovery.promise;
+				return Response.json({ data: [{ id: "slow-discovered-model" }] });
+			},
+		});
+		using agentDir = TempDir.createSync("@omp-rpc-bg-catalog-");
+		await Bun.write(
+			path.join(agentDir.path(), "models.yml"),
+			[
+				"providers:",
+				"  fast-static:",
+				"    api: openai-completions",
+				"    baseUrl: https://models.example.com/v1",
+				"    auth: none",
+				"    models:",
+				"      - id: instant-model",
+				"  slow-discovery:",
+				"    api: openai-completions",
+				`    baseUrl: http://127.0.0.1:${server.port}/v1`,
+				"    auth: none",
+				"    discovery:",
+				"      type: openai-models-list",
+				"      timeoutMs: 15000",
+			].join("\n"),
+		);
+		await Bun.write(
+			path.join(agentDir.path(), "settings.json"),
+			JSON.stringify({ enabledModels: ["fast-static/*", "slow-discovery/*"] }),
+		);
+		const process = Bun.spawn(["bun", cliPath, "--mode", "rpc"], {
+			cwd: packageRoot,
+			env: {
+				...Bun.env,
+				PI_TEST_RUNTIME: "0",
+				PI_CODING_AGENT_DIR: agentDir.path(),
+				PI_NO_PTY: "1",
+				PI_NO_TITLE: "1",
+				NO_COLOR: "1",
+			},
+			stdin: "pipe",
+			stdout: "pipe",
+			stderr: "pipe",
+		});
+		const lines = readLines(process.stdout, AbortSignal.timeout(30_000))[Symbol.asyncIterator]();
+
+		try {
+			// Kick off a forced catalog refresh (which holds on slow-discovery up to the discovery wait bound)
+			// and immediately issue get_state + set_model; neither may wait behind get_available_models.
+			const startedAt = Date.now();
+			process.stdin.write(
+				`${JSON.stringify({ type: "get_available_models", id: "forced-models", forceRefresh: true })}\n`,
+			);
+			process.stdin.write(`${JSON.stringify({ type: "get_state", id: "concurrent-state" })}\n`);
+			process.stdin.write(
+				`${JSON.stringify({ type: "set_model", id: "known-model", provider: "fast-static", modelId: "instant-model" })}\n`,
+			);
+			await process.stdin.flush();
+
+			const decoder = new TextDecoder();
+			const seen = new Map<string, { success?: boolean; elapsedMs: number }>();
+			while (!seen.has("concurrent-state") || !seen.has("known-model")) {
+				const next = await lines.next();
+				if (next.done) break;
+				let frame: { type?: string; id?: string; success?: boolean };
+				try {
+					frame = JSON.parse(decoder.decode(next.value)) as { type?: string; id?: string; success?: boolean };
+				} catch {
+					continue;
+				}
+				if (frame.type === "response" && frame.id) {
+					seen.set(frame.id, { success: frame.success, elapsedMs: Date.now() - startedAt });
+				}
+			}
+			expect(seen.get("concurrent-state")?.success).toBe(true);
+			expect(seen.get("known-model")?.success).toBe(true);
+			expect(seen.get("concurrent-state")!.elapsedMs).toBeLessThan(3_000);
+			expect(seen.get("known-model")!.elapsedMs).toBeLessThan(3_000);
+
+			// An unknown model during slow discovery must still fail within the bounded wait, never 15s.
+			const missStart = Date.now();
+			process.stdin.write(
+				`${JSON.stringify({ type: "set_model", id: "missing-model", provider: "slow-discovery", modelId: "does-not-exist" })}\n`,
+			);
+			await process.stdin.flush();
+			const missResponse = await readResponseFrom(lines, "missing-model");
+			const missElapsed = Date.now() - missStart;
+			expect(missResponse?.success).toBe(false);
+			expect(missElapsed).toBeLessThan(8_000);
+		} finally {
+			releaseDiscovery.resolve();
+			await stopProcess(process);
+			server.stop(true);
+		}
+	}, 60_000);
+
+	test("unforced get_available_models and get_providers share in-flight refresh and return immediately when models exist", async () => {
+		let discoveryHits = 0;
+		const releaseDiscovery = Promise.withResolvers<void>();
+		const server = Bun.serve({
+			port: 0,
+			async fetch(request) {
+				if (new URL(request.url).pathname !== "/v1/models") return new Response("not found", { status: 404 });
+				discoveryHits++;
+				await releaseDiscovery.promise;
+				return Response.json({ data: [{ id: "shared-discovered-model" }] });
+			},
+		});
+		using agentDir = TempDir.createSync("@omp-rpc-dedup-catalog-");
+		await Bun.write(
+			path.join(agentDir.path(), "models.yml"),
+			[
+				"providers:",
+				"  fast-static:",
+				"    api: openai-completions",
+				"    baseUrl: https://models.example.com/v1",
+				"    auth: none",
+				"    models:",
+				"      - id: instant-model",
+				"  slow-discovery:",
+				"    api: openai-completions",
+				`    baseUrl: http://127.0.0.1:${server.port}/v1`,
+				"    auth: none",
+				"    discovery:",
+				"      type: openai-models-list",
+				"      timeoutMs: 15000",
+			].join("\n"),
+		);
+		await Bun.write(
+			path.join(agentDir.path(), "settings.json"),
+			JSON.stringify({ enabledModels: ["fast-static/*", "slow-discovery/*"] }),
+		);
+		const process = Bun.spawn(["bun", cliPath, "--mode", "rpc"], {
+			cwd: packageRoot,
+			env: {
+				...Bun.env,
+				PI_TEST_RUNTIME: "0",
+				PI_CODING_AGENT_DIR: agentDir.path(),
+				PI_NO_PTY: "1",
+				PI_NO_TITLE: "1",
+				NO_COLOR: "1",
+			},
+			stdin: "pipe",
+			stdout: "pipe",
+			stderr: "pipe",
+		});
+		const lines = readLines(process.stdout, AbortSignal.timeout(30_000))[Symbol.asyncIterator]();
+
+		try {
+			// Wait for ready first so we measure command latency, not process spawn.
+			await readFrameTypeFrom(lines, "ready");
+			const startedAt = Date.now();
+			process.stdin.write(`${JSON.stringify({ type: "get_available_models", id: "fast-models" })}\n`);
+			process.stdin.write(`${JSON.stringify({ type: "get_providers", id: "fast-providers" })}\n`);
+			await process.stdin.flush();
+
+			const decoder = new TextDecoder();
+			const responses = new Map<string, RpcFrame>();
+			while (!responses.has("fast-models") || !responses.has("fast-providers")) {
+				const next = await lines.next();
+				if (next.done) break;
+				const frame = JSON.parse(decoder.decode(next.value)) as RpcFrame;
+				if (frame.type === "response" && frame.id) responses.set(frame.id, frame);
+			}
+			const elapsedMs = Date.now() - startedAt;
+			expect(responses.get("fast-models")?.success).toBe(true);
+			expect(responses.get("fast-providers")?.success).toBe(true);
+			// Must NOT stall for 4,000ms in awaitDiscoveryBounded when static models already exist!
+			expect(elapsedMs).toBeLessThan(2_000);
+			// A single refresh pass probes + fetches /v1/models (<= 2 hits total, never 2 separate passes = 4 hits).
+			expect(discoveryHits).toBeLessThanOrEqual(2);
+
+			releaseDiscovery.resolve();
+			const update = await readFrameTypeFrom(lines, "model_catalog_update");
+			expect(update?.models).toEqual(
+				expect.arrayContaining([expect.objectContaining({ id: "shared-discovered-model" })]),
+			);
+		} finally {
+			releaseDiscovery.resolve();
+			await stopProcess(process);
+			server.stop(true);
+		}
+	}, 60_000);
+
+	test("rpc-ui defers startup-safe extensions past ready while preserving commands and session_start hooks", async () => {
+		using agentDir = TempDir.createSync("@omp-rpc-ui-deferred-ext-");
+		const extPath = path.join(agentDir.path(), "extensions", "deferred-probe.ts");
+		await Bun.write(
+			extPath,
+			[
+				"export default function (pi) {",
+				'  pi.registerCommand("deferred-hello", {',
+				'    description: "Deferred probe command",',
+				"    handler: async (_args, ctx) => {",
+				'      ctx.ui.notify("deferred-ran", "info");',
+				"    },",
+				"  });",
+				'  pi.on("session_start", async (_event, ctx) => {',
+				'    ctx.ui.setStatus("deferred-probe", "loaded");',
+				"  });",
+				"}",
+			].join("\n"),
+		);
+		await Bun.write(
+			path.join(agentDir.path(), "settings.json"),
+			JSON.stringify({ enabledModels: ["__rpc_startup_without_model__"] }),
+		);
+
+		// Launch 1 records the startup-safe verdict; Launch 2 exercises deferred post-`ready` extension loading.
+		for (const pass of [1, 2] as const) {
+			const child = Bun.spawn(["bun", cliPath, "--mode", "rpc-ui"], {
+				cwd: packageRoot,
+				env: {
+					...Bun.env,
+					PI_CODING_AGENT_DIR: agentDir.path(),
+					PI_NO_PTY: "1",
+					PI_NO_TITLE: "1",
+					NO_COLOR: "1",
+				},
+				stdin: "pipe",
+				stdout: "pipe",
+				stderr: "pipe",
+			});
+			const lines = readLines(child.stdout, AbortSignal.timeout(30_000))[Symbol.asyncIterator]();
+			try {
+				const decoder = new TextDecoder();
+				let sawReady = false;
+				let statusBeforeReady = false;
+				let sawDeferredCommand = false;
+				let sawSessionStartStatus = false;
+				while (!sawReady || !sawDeferredCommand || !sawSessionStartStatus) {
+					const next = await lines.next();
+					if (next.done) break;
+					const frame = JSON.parse(decoder.decode(next.value)) as {
+						type?: string;
+						id?: string;
+						method?: string;
+						statusKey?: string;
+						statusText?: string;
+						data?: { commands?: Array<{ name?: string }> };
+					};
+					if (frame.type === "ready") {
+						sawReady = true;
+						child.stdin.write(`${JSON.stringify({ type: "get_available_commands", id: `cmds-${pass}` })}\n`);
+						await child.stdin.flush();
+					}
+					if (
+						frame.type === "extension_ui_request" &&
+						frame.method === "setStatus" &&
+						frame.statusKey === "deferred-probe"
+					) {
+						expect(frame.statusText).toBe("loaded");
+						sawSessionStartStatus = true;
+						if (!sawReady) statusBeforeReady = true;
+					}
+					if (frame.type === "response" && frame.id === `cmds-${pass}`) {
+						sawDeferredCommand = Boolean(frame.data?.commands?.some(cmd => cmd.name === "deferred-hello"));
+					}
+				}
+				expect(sawReady).toBe(true);
+				expect(sawDeferredCommand).toBe(true);
+				expect(sawSessionStartStatus).toBe(true);
+				// Pass 1 loads eagerly and records the startup-safe verdict; Pass 2 defers loading past `ready`!
+				expect(statusBeforeReady).toBe(pass === 1);
+			} finally {
+				await stopProcess(child);
+			}
+		}
+	}, 60_000);
 });

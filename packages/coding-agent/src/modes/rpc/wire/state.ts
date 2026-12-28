@@ -549,6 +549,7 @@ export const stateDefs = {
 			reset: doc("boolean", "`fromByte` exceeded the file size and reading restarted at zero."),
 			entries: `${JSON_OBJECT}[]`,
 			messages: "AgentMessage[]",
+			"hasMore?": doc("boolean", "True when `maxBytes` bounded the read and more bytes remain in the file."),
 		},
 		"Incremental subagent transcript read.",
 	),

@@ -38,7 +38,7 @@ interface HeldDelta {
 	type: string;
 	contentIndex: number;
 	delta: string;
-	lines: Iterable<string>;
+	encode: (delta: string) => Iterable<string>;
 }
 
 function deltaEventOf(value: unknown): { type: string; contentIndex: number; delta: string } | undefined {
@@ -177,17 +177,17 @@ export class RpcOutputWriter {
 			const held = this.#held.get(update.key);
 			if (held && held.type === update.type && held.contentIndex === update.contentIndex) {
 				held.delta += update.delta;
-				// Superseded lines are dropped unread; nothing has been emitted from them.
-				held.lines = update.encode(held.delta);
+				// Defer serialization until flush so superseded increments never run JSON.stringify.
+				held.encode = update.encode;
 				return;
 			}
 			if (held) {
 				this.#held.delete(update.key);
-				this.#emit(held.lines, "stream_delta");
+				this.#emit(held.encode(held.delta), "stream_delta");
 			}
 			if (this.#backlogged) {
-				const { type, contentIndex, delta } = update;
-				this.#held.set(update.key, { type, contentIndex, delta, lines: update.encode(delta) });
+				const { type, contentIndex, delta, encode } = update;
+				this.#held.set(update.key, { type, contentIndex, delta, encode });
 			} else {
 				this.#emit(update.encode(update.delta), "stream_delta");
 			}
@@ -236,7 +236,7 @@ export class RpcOutputWriter {
 
 	#releaseHeld(): void {
 		if (this.#held.size === 0) return;
-		for (const held of this.#held.values()) this.#emit(held.lines, "stream_delta");
+		for (const held of this.#held.values()) this.#emit(held.encode(held.delta), "stream_delta");
 		this.#held.clear();
 	}
 

@@ -98,7 +98,7 @@ class Client {
 	}
 
 	async tools(): Promise<string[]> {
-		const { data } = await this.send({ type: "get_state" });
+		const { data } = await this.send({ type: "get_state", includeDump: true });
 		const tools = isRecord(data) && Array.isArray(data.dumpTools) ? data.dumpTools : [];
 		return tools.map((tool: { name: string }) => tool.name);
 	}

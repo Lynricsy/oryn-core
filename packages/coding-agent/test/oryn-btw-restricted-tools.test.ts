@@ -74,7 +74,8 @@ describe("/btw in a session limited to named tools", () => {
 		expect(await btwSeesMarker("grep", { toolNames: ["read"], restrictToolNames: true })).toBe(false);
 	});
 
-	it("still reads in an unrestricted session whose active tools leave reading out", async () => {
-		expect(await btwSeesMarker("read", { toolNames: ["todo"] })).toBe(true);
+	it("only executes tools declared by the main session, even without a restriction", async () => {
+		expect(await btwSeesMarker("read", { toolNames: ["todo"] })).toBe(false);
+		expect(await btwSeesMarker("read", { toolNames: ["read"] })).toBe(true);
 	});
 });

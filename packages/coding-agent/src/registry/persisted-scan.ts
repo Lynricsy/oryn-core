@@ -1,7 +1,7 @@
 import * as fs from "node:fs";
 import * as path from "node:path";
 import type { AssistantMessage } from "@oh-my-pi/pi-ai";
-import { tryParseJson } from "@oh-my-pi/pi-utils";
+import { ConcatSink, tryParseJson } from "@oh-my-pi/pi-utils";
 import { ADVISOR_TRANSCRIPT_FILENAME, isAdvisorTranscriptName } from "../advisor/transcript-names";
 import { resolveExplicitModelRole } from "../config/model-resolver";
 import { type AiuTotals, addCallAiu, callAiu } from "../session/aiu-billing";
@@ -211,11 +211,12 @@ function isFilesystemError(error: unknown): boolean {
 	return typeof code === "string" && code !== "ENOENT";
 }
 
-export async function readPersistedAgentHistory(
-	transcript: PersistedTranscript,
-	shouldContinue: () => boolean,
-	storage?: SessionStorage,
-): Promise<AgentHistorySummary> {
+export interface PersistedAgentHistoryVisitor {
+	visit(entry: unknown): void;
+	finish(): AgentHistorySummary;
+}
+
+export function createPersistedAgentHistoryVisitor(transcript: PersistedTranscript): PersistedAgentHistoryVisitor {
 	const parents = new Map<string, string | undefined>();
 	const assistantById = new Map<string, AssistantMetrics>();
 	const modelChangeById = new Map<string, { model: string; role?: string; resolvedModelIsFallback: boolean }>();
@@ -225,54 +226,139 @@ export async function readPersistedAgentHistory(
 	let leafTimestamp: number | undefined;
 	let directCost = 0;
 	const directAiu: AiuTotals = { nano: 0, unknownCalls: 0 };
+
+	return {
+		visit(entry: unknown): void {
+			const record = recordOf(entry);
+			if (!record) return;
+			const id = typeof record.id === "string" ? record.id : undefined;
+			if (!id) return;
+			const parentId = typeof record.parentId === "string" ? record.parentId : undefined;
+			parents.set(id, parentId);
+			// Same replay rule as `sessionEntryLeafId`: an entry written off the active
+			// branch (late usage, a routed bash result) restores the leaf it captured
+			// instead of becoming the leaf itself.
+			if (typeof record.activeLeafId === "string") {
+				leafId = record.activeLeafId;
+			} else if (record.activeLeafId === null) {
+				leafId = undefined;
+			} else {
+				leafId = id;
+				selfSelectedLeafId = id;
+			}
+			const parsedTimestamp = timestampOf(record.timestamp);
+			if (parsedTimestamp !== undefined) leafTimestamp = parsedTimestamp;
+			if (record.type === "model_usage") {
+				const usage = recordOf(record.usage);
+				const cost = recordOf(usage?.cost);
+				directCost += finiteNumber(cost?.total);
+				addCallAiu(directAiu, callAiu(record));
+				return;
+			}
+			if (record.type === "model_change" && typeof record.model === "string") {
+				modelChangeById.set(id, {
+					model: record.model,
+					role: typeof record.role === "string" ? record.role : undefined,
+					resolvedModelIsFallback: record.resolvedModelIsFallback === true,
+				});
+				return;
+			}
+			if (record.type !== "message") return;
+			const message = recordOf(record.message);
+			if (message?.role === "assistant") {
+				const assistant = assistantMetrics(message);
+				assistantById.set(id, assistant);
+				directCost += assistant.cost;
+				addCallAiu(directAiu, callAiu(message));
+			}
+		},
+		finish(): AgentHistorySummary {
+			let resolvedLeafId = leafId;
+			if (resolvedLeafId !== undefined && !parents.has(resolvedLeafId)) resolvedLeafId = selfSelectedLeafId;
+			const metrics: AgentMetricsSummary = {
+				tokens: 0,
+				requests: 0,
+				tools: 0,
+				cost: 0,
+				durationMs: Math.max(
+					0,
+					(leafTimestamp ?? transcript.lastActivity ?? transcript.createdAt ?? 0) -
+						(transcript.createdAt ?? leafTimestamp ?? 0),
+				),
+				durationKind: "span",
+			};
+			// Attribution walks leaf → root and stops at the newest turn that actually
+			// produced output: that model did this run's work. A `model_change` newer
+			// than it was never served (a fallback the session died on), so crediting the
+			// run to it would report work the previous model did.
+			let resolvedModel: string | undefined;
+			let resolvedModelIsFallback: boolean | undefined;
+			let modelRole: string | undefined;
+			let contextTokens: number | undefined;
+			let servedModel: string | undefined;
+			let latestModelChange: { model: string; resolvedModelIsFallback: boolean } | undefined;
+			const visited = new Set<string>();
+			for (let id = resolvedLeafId; id && !visited.has(id); id = parents.get(id)) {
+				visited.add(id);
+				const modelChange = modelChangeById.get(id);
+				if (modelChange) {
+					latestModelChange ??= modelChange;
+					modelRole ??= modelRoleOf(modelChange.role);
+					// The transition that installed the serving model: it carries the
+					// fallback flag the raw message lacks. Every writer records the selector
+					// through `formatModelStringWithRouting`, which appends an `@upstream`
+					// gateway route the message's bare `provider/model` never has.
+					if (
+						servedModel !== undefined &&
+						resolvedModel === undefined &&
+						(modelChange.model === servedModel || modelChange.model.startsWith(`${servedModel}@`))
+					) {
+						resolvedModel = modelChange.model;
+						resolvedModelIsFallback = modelChange.resolvedModelIsFallback;
+					}
+				}
+				const assistant = assistantById.get(id);
+				if (!assistant) continue;
+				if (servedModel === undefined && assistant.served && assistant.resolvedModel) {
+					servedModel = assistant.resolvedModel;
+				}
+				metrics.requests++;
+				metrics.tokens += assistant.tokens;
+				metrics.tools += assistant.tools;
+				metrics.cost += assistant.cost;
+				contextTokens ??= assistant.contextTokens;
+			}
+			// No transition described the serving model (pre-`model_change` transcript, or
+			// the spawn record was pruned) — the message's own model still beats a
+			// transition that never ran. Nothing served at all leaves only the last
+			// transition to report.
+			if (resolvedModel === undefined) {
+				resolvedModel = servedModel ?? latestModelChange?.model;
+				resolvedModelIsFallback = servedModel !== undefined ? false : latestModelChange?.resolvedModelIsFallback;
+			}
+			if (contextTokens !== undefined) metrics.contextTokens = contextTokens;
+			return {
+				directCost,
+				directAiu,
+				...(metrics.requests > 0 ? { metrics } : {}),
+				...(resolvedModel ? { resolvedModel, resolvedModelIsFallback } : {}),
+				...(modelRole ? { modelRole } : {}),
+			};
+		},
+	};
+}
+
+export async function readPersistedAgentHistory(
+	transcript: PersistedTranscript,
+	shouldContinue: () => boolean,
+	storage?: SessionStorage,
+): Promise<AgentHistorySummary> {
+	const visitor = createPersistedAgentHistoryVisitor(transcript);
 	// Direct cost and credits mirror lifetime SessionManager usage; legacy metrics below stay leaf-scoped.
 	try {
 		await visitPersistedRecords(
 			transcript.sessionFile,
-			entry => {
-				const record = recordOf(entry);
-				if (!record) return;
-				const id = typeof record.id === "string" ? record.id : undefined;
-				if (!id) return;
-				const parentId = typeof record.parentId === "string" ? record.parentId : undefined;
-				parents.set(id, parentId);
-				// Same replay rule as `sessionEntryLeafId`: an entry written off the active
-				// branch (late usage, a routed bash result) restores the leaf it captured
-				// instead of becoming the leaf itself.
-				if (typeof record.activeLeafId === "string") {
-					leafId = record.activeLeafId;
-				} else if (record.activeLeafId === null) {
-					leafId = undefined;
-				} else {
-					leafId = id;
-					selfSelectedLeafId = id;
-				}
-				const parsedTimestamp = timestampOf(record.timestamp);
-				if (parsedTimestamp !== undefined) leafTimestamp = parsedTimestamp;
-				if (record.type === "model_usage") {
-					const usage = recordOf(record.usage);
-					const cost = recordOf(usage?.cost);
-					directCost += finiteNumber(cost?.total);
-					addCallAiu(directAiu, callAiu(record));
-					return;
-				}
-				if (record.type === "model_change" && typeof record.model === "string") {
-					modelChangeById.set(id, {
-						model: record.model,
-						role: typeof record.role === "string" ? record.role : undefined,
-						resolvedModelIsFallback: record.resolvedModelIsFallback === true,
-					});
-					return;
-				}
-				if (record.type !== "message") return;
-				const message = recordOf(record.message);
-				if (message?.role === "assistant") {
-					const assistant = assistantMetrics(message);
-					assistantById.set(id, assistant);
-					directCost += assistant.cost;
-					addCallAiu(directAiu, callAiu(message));
-				}
-			},
+			entry => visitor.visit(entry),
 			// Advisor transcripts are the one file that can grow pathologically large
 			// (issue #9553); cap their scan so one bad transcript can't stall the Hub
 			// on the render thread. Healthy advisor files sit far below this bound,
@@ -295,76 +381,7 @@ export async function readPersistedAgentHistory(
 		return {};
 	}
 
-	if (leafId !== undefined && !parents.has(leafId)) leafId = selfSelectedLeafId;
-	const metrics: AgentMetricsSummary = {
-		tokens: 0,
-		requests: 0,
-		tools: 0,
-		cost: 0,
-		durationMs: Math.max(
-			0,
-			(leafTimestamp ?? transcript.lastActivity ?? transcript.createdAt ?? 0) -
-				(transcript.createdAt ?? leafTimestamp ?? 0),
-		),
-		durationKind: "span",
-	};
-	// Attribution walks leaf → root and stops at the newest turn that actually
-	// produced output: that model did this run's work. A `model_change` newer
-	// than it was never served (a fallback the session died on), so crediting the
-	// run to it would report work the previous model did.
-	let resolvedModel: string | undefined;
-	let resolvedModelIsFallback: boolean | undefined;
-	let modelRole: string | undefined;
-	let contextTokens: number | undefined;
-	let servedModel: string | undefined;
-	let latestModelChange: { model: string; resolvedModelIsFallback: boolean } | undefined;
-	const visited = new Set<string>();
-	for (let id = leafId; id && !visited.has(id); id = parents.get(id)) {
-		visited.add(id);
-		const modelChange = modelChangeById.get(id);
-		if (modelChange) {
-			latestModelChange ??= modelChange;
-			modelRole ??= modelRoleOf(modelChange.role);
-			// The transition that installed the serving model: it carries the
-			// fallback flag the raw message lacks. Every writer records the selector
-			// through `formatModelStringWithRouting`, which appends an `@upstream`
-			// gateway route the message's bare `provider/model` never has.
-			if (
-				servedModel !== undefined &&
-				resolvedModel === undefined &&
-				(modelChange.model === servedModel || modelChange.model.startsWith(`${servedModel}@`))
-			) {
-				resolvedModel = modelChange.model;
-				resolvedModelIsFallback = modelChange.resolvedModelIsFallback;
-			}
-		}
-		const assistant = assistantById.get(id);
-		if (!assistant) continue;
-		if (servedModel === undefined && assistant.served && assistant.resolvedModel) {
-			servedModel = assistant.resolvedModel;
-		}
-		metrics.requests++;
-		metrics.tokens += assistant.tokens;
-		metrics.tools += assistant.tools;
-		metrics.cost += assistant.cost;
-		contextTokens ??= assistant.contextTokens;
-	}
-	// No transition described the serving model (pre-`model_change` transcript, or
-	// the spawn record was pruned) — the message's own model still beats a
-	// transition that never ran. Nothing served at all leaves only the last
-	// transition to report.
-	if (resolvedModel === undefined) {
-		resolvedModel = servedModel ?? latestModelChange?.model;
-		resolvedModelIsFallback = servedModel !== undefined ? false : latestModelChange?.resolvedModelIsFallback;
-	}
-	if (contextTokens !== undefined) metrics.contextTokens = contextTokens;
-	return {
-		directCost,
-		directAiu,
-		...(metrics.requests > 0 ? { metrics } : {}),
-		...(resolvedModel ? { resolvedModel, resolvedModelIsFallback } : {}),
-		...(modelRole ? { modelRole } : {}),
-	};
+	return visitor.finish();
 }
 
 /**
@@ -494,10 +511,10 @@ async function readPersistedAgentMetadata(
 	};
 }
 
-async function readPersistedVibeChildIds(
+async function readStoredVibeChildIds(
 	sessionFile: string,
 	shouldContinue: () => boolean,
-	storage?: SessionStorage,
+	storage: SessionStorage,
 ): Promise<Set<string>> {
 	const ids = new Set<string>();
 	try {
@@ -516,6 +533,177 @@ async function readPersistedVibeChildIds(
 	}
 }
 
+/** Bytes per positional read of a root transcript while indexing its Vibe children. */
+const VIBE_INDEX_READ_BYTES = 1024 * 1024;
+/** Bytes before an index's offset that must still be there for the indexed prefix to count as unchanged. */
+const VIBE_INDEX_BOUNDARY_BYTES = 64;
+/** Root transcripts whose Vibe children stay indexed; the least recently scanned are forgotten first. */
+const MAX_VIBE_CHILD_INDEXES = 32;
+const LF = new Uint8Array([0x0a]);
+/** Bytes parsed at once after a malformed record, doubled while the records after it keep parsing. */
+const VIBE_INDEX_RECOVERY_WINDOW = 64 * 1024;
+
+/**
+ * Vibe child ids recorded in the first `offset` bytes of one root transcript. Apart from the title
+ * slot on its first line, the session writer changes a file in place only by appending (and by
+ * truncating a failed append), and replaces it by rename; so while the file keeps its identity, is at
+ * least `offset` long and still ends that prefix with `boundary`, only the bytes past `offset` can hold
+ * new spawn records.
+ */
+interface VibeChildIndex {
+	dev: bigint;
+	ino: bigint;
+	/** Bytes indexed, always just past a whole record. */
+	offset: number;
+	/** The bytes just before `offset`. */
+	boundary: Buffer;
+	ids: ReadonlySet<string>;
+}
+
+/** One scan's Vibe child ids, and the index the next scan extends. */
+interface VibeChildScan {
+	index: VibeChildIndex | undefined;
+	/** The index's ids, plus any named by a final record not yet ended by a newline. */
+	ids: ReadonlySet<string>;
+}
+
+/** Each root transcript's index after its latest scan; a scan extends the one before it, so concurrent scans take turns. */
+const vibeChildIndexes = new Map<string, Promise<VibeChildIndex | undefined>>();
+
+/**
+ * Add the Vibe children named by the records in `bytes`, parsed and skipped as the session stream
+ * visitor does, and return how many bytes were consumed: a record still unfinished at the end stays
+ * unread.
+ */
+function collectVibeChildIds(bytes: Uint8Array, ids: Set<string>): number {
+	let consumed = 0;
+	// `parseChunk` costs time in its whole input even when it stops at the first bad line, so after a
+	// malformed record each parse gets a newline-cut window, not the rest of the buffer.
+	let window = Number.POSITIVE_INFINITY;
+	while (consumed < bytes.length) {
+		let input = bytes.subarray(consumed);
+		if (window < input.length) {
+			const cut = input.indexOf(0x0a, window - 1);
+			if (cut !== -1) input = input.subarray(0, cut + 1);
+		}
+		const partial = consumed + input.length < bytes.length;
+		const { values, error, read, done } = Bun.JSONL.parseChunk(input);
+		for (const id of persistedVibeChildIds(values)) ids.add(id);
+		if (error) {
+			// A malformed record is skipped through the next newline.
+			const newline = input.indexOf(0x0a, read);
+			if (newline === -1) break;
+			consumed += newline + 1;
+			window = VIBE_INDEX_RECOVERY_WINDOW;
+			continue;
+		}
+		if (read === 0) {
+			// A record longer than the window: widen it. Otherwise the record is unfinished.
+			if (!partial) break;
+			window *= 2;
+			continue;
+		}
+		consumed += done ? input.length : read;
+		if (partial) window *= 2;
+	}
+	return consumed;
+}
+
+/** The last {@link VIBE_INDEX_BOUNDARY_BYTES} of `before` followed by `bytes`, copied out of the read buffer. */
+function boundaryAfter(before: Buffer, bytes: Uint8Array): Buffer {
+	if (bytes.length >= VIBE_INDEX_BOUNDARY_BYTES) return Buffer.from(bytes.subarray(-VIBE_INDEX_BOUNDARY_BYTES));
+	return Buffer.concat([before, bytes]).subarray(-VIBE_INDEX_BOUNDARY_BYTES);
+}
+
+/**
+ * `previous` extended with the records appended to `sessionFile` since, or the whole file indexed
+ * afresh once it no longer starts with what `previous` indexed. A stopped scan leaves `previous` as
+ * it was.
+ */
+async function indexVibeChildIds(
+	sessionFile: string,
+	previous: VibeChildIndex | undefined,
+	shouldContinue: () => boolean,
+): Promise<VibeChildScan> {
+	let handle: fs.promises.FileHandle;
+	try {
+		handle = await fs.promises.open(sessionFile, "r");
+	} catch (error) {
+		if (isFilesystemError(error)) throw error;
+		return { index: undefined, ids: new Set() };
+	}
+	try {
+		const stat = await handle.stat({ bigint: true });
+		const size = Number(stat.size);
+		let base = previous;
+		if (base && (base.dev !== stat.dev || base.ino !== stat.ino || size < base.offset)) base = undefined;
+		if (base && base.boundary.length > 0) {
+			const boundary = Buffer.allocUnsafe(base.boundary.length);
+			const { bytesRead } = await handle.read(boundary, 0, boundary.length, base.offset - boundary.length);
+			if (bytesRead !== boundary.length || !boundary.equals(base.boundary)) base = undefined;
+		}
+		if (base?.offset === size) return { index: base, ids: base.ids };
+		const ids = new Set(base?.ids);
+		let offset = base?.offset ?? 0;
+		let boundary = base?.boundary ?? Buffer.alloc(0);
+		let position = offset;
+		// Bytes read past `offset` that are not a whole record yet.
+		const sink = new ConcatSink();
+		const chunk = Buffer.allocUnsafe(VIBE_INDEX_READ_BYTES);
+		while (position < size) {
+			if (!shouldContinue()) return { index: previous, ids: previous?.ids ?? new Set() };
+			const { bytesRead } = await handle.read(chunk, 0, Math.min(chunk.length, size - position), position);
+			if (bytesRead === 0) break;
+			position += bytesRead;
+			const bytes = chunk.subarray(0, bytesRead);
+			sink.append(bytes);
+			// Only newline-ended bytes are parsed, and only once a read ends a line: an unfinished record
+			// is not re-parsed on every read.
+			if (bytes.lastIndexOf(0x0a) === -1) continue;
+			const pending = sink.flush()!;
+			const consumed = collectVibeChildIds(pending.subarray(0, pending.lastIndexOf(0x0a) + 1), ids);
+			if (consumed === 0) continue;
+			boundary = boundaryAfter(boundary, pending.subarray(0, consumed));
+			offset += consumed;
+			sink.consume(consumed);
+		}
+		const index = { dev: stat.dev, ino: stat.ino, offset, boundary, ids };
+		const rest = sink.flush();
+		if (!rest) return { index, ids };
+		// The stream visitor also reads a final record that has no newline yet. It counts for this scan; the
+		// index stops before it, so the next scan reads it again once it is complete or gone.
+		const scanIds = new Set(ids);
+		collectVibeChildIds(Buffer.concat([rest, LF]), scanIds);
+		return { index, ids: scanIds };
+	} finally {
+		await handle.close();
+	}
+}
+
+/** Vibe child ids the root transcript's spawn records name, reading only what it appended since the last scan. */
+async function readPersistedVibeChildIds(
+	sessionFile: string,
+	shouldContinue: () => boolean,
+): Promise<ReadonlySet<string>> {
+	const key = path.resolve(sessionFile);
+	const previous = vibeChildIndexes.get(key);
+	const next = (async () => indexVibeChildIds(key, await previous, shouldContinue))();
+	// Re-inserted as the most recent. A failed read is rethrown to this scan and leaves the file to be indexed afresh.
+	vibeChildIndexes.delete(key);
+	vibeChildIndexes.set(
+		key,
+		next.then(
+			scan => scan.index,
+			() => undefined,
+		),
+	);
+	for (const oldest of vibeChildIndexes.keys()) {
+		if (vibeChildIndexes.size <= MAX_VIBE_CHILD_INDEXES) break;
+		vibeChildIndexes.delete(oldest);
+	}
+	return (await next).ids;
+}
+
 export async function scanPersistedSubagents(
 	registry: AgentRegistryApi,
 	sessionFile: string,
@@ -525,9 +713,12 @@ export async function scanPersistedSubagents(
 	const hydrateHistory = options.hydrateHistory ?? true;
 	const storage = customSessionStorage(options.storage);
 	if (!shouldContinue()) return;
-	// The main transcript can be large: read it once, and only for a transcript the registry does not hold yet.
-	let vibeOwnedIds: Promise<Set<string>> | undefined;
-	const vibeOwned = () => (vibeOwnedIds ??= readPersistedVibeChildIds(sessionFile, shouldContinue, storage));
+	// The main transcript can be large: index it at most once per scan, and only for a transcript the registry does not hold yet.
+	let vibeOwnedIds: Promise<ReadonlySet<string>> | undefined;
+	const vibeOwned = () =>
+		(vibeOwnedIds ??= storage
+			? readStoredVibeChildIds(sessionFile, shouldContinue, storage)
+			: readPersistedVibeChildIds(sessionFile, shouldContinue));
 	const root = sessionFile.slice(0, -6);
 	// The main session a restored agent's record names (`history.rootSessionId`): the one whose tree this restores.
 	let rootSessionId: Promise<string | undefined> | undefined;

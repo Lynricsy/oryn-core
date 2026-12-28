@@ -15,6 +15,7 @@
  * - set/get_force_tool: /force's AgentSession.setForcedToolChoice plus the
  *   session-side pending-force tracking (get/clear — no TUI equivalent).
  */
+import { logger } from "@oh-my-pi/pi-utils";
 import { reset as resetCapabilities } from "../../capability";
 import {
 	DEFAULT_PREWALK_TARGET,
@@ -110,10 +111,26 @@ export async function applyRpcShakeContext(session: AgentSession, mode: ShakeMod
  * available_commands_update frame without recomputing it. `hostFeatures` is
  * what the host can run, as for the startup list.
  */
+const DEFAULT_RPC_HOST_FEATURES: Readonly<Record<SlashCommandHostFeature, boolean>> = {
+	plan: true,
+	loop: true,
+	goal: true,
+};
+
+export interface RpcReloadPluginsOptions {
+	/**
+	 * Reconnect MCP servers asynchronously and register the reload with
+	 * `session.setPendingMCPDiscovery(...)` (matching `/move`), instead of
+	 * blocking the caller until every MCP server disconnects and reconnects.
+	 */
+	asyncMcpReload?: boolean;
+}
+
 export async function applyRpcReloadPlugins(
 	session: AgentSession,
-	hostFeatures: Readonly<Record<SlashCommandHostFeature, boolean>>,
+	hostFeatures: Readonly<Record<SlashCommandHostFeature, boolean>> = DEFAULT_RPC_HOST_FEATURES,
 	onCommandsRefreshed?: (commands: RpcAvailableSlashCommand[]) => void,
+	options?: RpcReloadPluginsOptions,
 ): Promise<RpcReloadPluginsResult> {
 	const cwd = session.sessionManager.getCwd();
 	const projectPath = await resolveActiveProjectRegistryPath(cwd);
@@ -121,7 +138,8 @@ export async function applyRpcReloadPlugins(
 	await refreshAgentDiscovery(cwd, session.effectiveExtensionRoots);
 	resetCapabilities();
 	await session.refreshSkills();
-	session.setSlashCommands(await loadSlashCommands({ cwd, extensionRoots: session.effectiveExtensionRoots }));
+	const loadedSlashCommands = await loadSlashCommands({ cwd, extensionRoots: session.effectiveExtensionRoots });
+	session.setSlashCommands(loadedSlashCommands);
 
 	// TUI MCPCommandController.reloadServers parity: full rediscovery with the
 	// same settings-derived filters as startup, serialized with every other
@@ -129,21 +147,34 @@ export async function applyRpcReloadPlugins(
 	// (mirrors the TUI controller's `if (!ctx.mcpManager) return`).
 	const manager = MCPManager.owned();
 	if (manager) {
-		await serializeMcpReload(async () => {
-			await manager.disconnectAll();
-			// Clear prompt commands before rediscovery so removed servers cannot
-			// leave stale entries; new prompts repopulate via the manager callback.
-			session.setMCPPromptCommands([]);
-			await manager.discoverAndConnect({
-				enableProjectConfig: cfgMcpEnableProjectConfig.get(session.settings),
-				filterExa: true,
-				filterBrowser: cfgBrowserEnabled.get(session.settings),
+		const reloadMcp = () =>
+			serializeMcpReload(async () => {
+				if (session.isDisposed) return;
+				manager.setCwd?.(session.sessionManager.getCwd());
+				await manager.disconnectAll();
+				// Clear prompt commands before rediscovery so removed servers cannot
+				// leave stale entries; new prompts repopulate via the manager callback.
+				session.setMCPPromptCommands([]);
+				await manager.discoverAndConnect({
+					enableProjectConfig: cfgMcpEnableProjectConfig.get(session.settings),
+					filterExa: true,
+					filterBrowser: cfgBrowserEnabled.get(session.settings),
+				});
+				await session.refreshMCPTools(manager.getTools());
 			});
-			await session.refreshMCPTools(manager.getTools());
-		});
+		if (options?.asyncMcpReload) {
+			const pending = reloadMcp().catch(error => {
+				logger.error("MCP reload after cwd change failed", {
+					error: error instanceof Error ? error.message : String(error),
+				});
+			});
+			session.setPendingMCPDiscovery(pending);
+		} else {
+			await reloadMcp();
+		}
 	}
 
-	const commands = await buildAvailableSlashCommands(session, hostFeatures, undefined, {
+	const commands = await buildAvailableSlashCommands(session, hostFeatures, async () => loadedSlashCommands, {
 		includeTuiOnlyBuiltins: true,
 	});
 	onCommandsRefreshed?.(commands);

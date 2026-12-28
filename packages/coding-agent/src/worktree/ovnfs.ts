@@ -107,18 +107,23 @@ async function removeRecorded(record: OvnfsRecord, options: { keepCommits?: bool
 /** Private Git checkout implementation; discovery also uses previously recorded executables. */
 export function ovnfsWorktree(command?: string): WorktreeBackend {
 	return {
-		async create({ repository, branch, sourceCwd, baseCommit, keptChanges, session }) {
+		async create({ repository, branch, sourceCwd, baseCommit, keptChanges, session, signal }) {
+			signal?.throwIfAborted();
 			if (!command) throw new Error("ovnfs is not available");
 			const source = repository.info().repoRoot;
 			const name = checkoutName(branch, repository.primaryRoot());
 			let reply: NewReply;
 			try {
-				reply = await newCheckout(command, {
-					dir: source,
-					name,
-					rev: keptChanges ? undefined : baseCommit,
-					session,
-				});
+				reply = await newCheckout(
+					command,
+					{
+						dir: source,
+						name,
+						rev: keptChanges ? undefined : baseCommit,
+						session,
+					},
+					signal,
+				);
 			} catch (err) {
 				if (err instanceof OvnfsError && err.code === "exists") {
 					throw new Error(
@@ -128,6 +133,7 @@ export function ovnfsWorktree(command?: string): WorktreeBackend {
 				throw err;
 			}
 			try {
+				signal?.throwIfAborted();
 				if (!reply.checkout.created) throw new Error("ovnfs did not return a checkout identity");
 				const root = await fs.realpath(reply.checkout.path);
 				await vcs.requireGit(root).checkoutNewBranch(branch);

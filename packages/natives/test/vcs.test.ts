@@ -378,3 +378,82 @@ describe("unresolved index commits", () => {
 		await expectNothingCommitted(root, head, "tracked.txt");
 	});
 });
+
+describe.skipIf(process.platform === "win32")("runPostCheckoutHook", () => {
+	test("keeps 2-arg call compatibility and runs post-checkout cleanly", async () => {
+		const root = await repository();
+		const head = await git(root, "rev-parse", "HEAD");
+		await hook(root, "post-checkout", 'printf "%s %s %s" "$1" "$2" "$3" > hook-args');
+
+		const result = await vcs.runPostCheckoutHook(root, head);
+
+		expect(result.exitCode).toBe(0);
+		expect(await Bun.file(path.join(root, "hook-args")).text()).toBe(`${"0".repeat(head.length)} ${head} 1`);
+	});
+
+	test("kills a hanging hook at timeoutMs and returns a diagnostic non-zero result", async () => {
+		const root = await repository();
+		const head = await git(root, "rev-parse", "HEAD");
+		await hook(root, "post-checkout", "echo starting >&2\nsleep 30");
+
+		const started = performance.now();
+		const result = await vcs.runPostCheckoutHook(root, head, { timeoutMs: 150 });
+		const elapsedMs = performance.now() - started;
+
+		expect(result.exitCode).toBe(124);
+		expect(elapsedMs).toBeLessThan(5_000);
+		const stderr = new TextDecoder().decode(result.stderr);
+		expect(stderr).toContain("timed out after 150ms");
+	});
+
+	test("escalates SIGTERM-ignoring hooks to SIGKILL after grace", async () => {
+		const root = await repository();
+		const head = await git(root, "rev-parse", "HEAD");
+		await hook(root, "post-checkout", "trap '' TERM\nsleep 30");
+
+		const started = performance.now();
+		const result = await vcs.runPostCheckoutHook(root, head, { timeoutMs: 100 });
+		const elapsedMs = performance.now() - started;
+
+		expect(result.exitCode).toBe(124);
+		expect(elapsedMs).toBeLessThan(8_000);
+		expect(new TextDecoder().decode(result.stderr)).toContain("timed out after 100ms");
+	});
+
+	test("aborts a running hook promptly when signal fires", async () => {
+		const root = await repository();
+		const head = await git(root, "rev-parse", "HEAD");
+		const marker = path.join(root, "hook-started");
+		await hook(root, "post-checkout", `touch "${marker}"\nsleep 30`);
+
+		const controller = new AbortController();
+		const pending = vcs.runPostCheckoutHook(root, head, { signal: controller.signal, timeoutMs: 30_000 });
+		const deadline = Date.now() + 5_000;
+		while (!(await Bun.file(marker).exists())) {
+			if (Date.now() > deadline) throw new Error("post-checkout hook never started");
+			await Bun.sleep(20);
+		}
+		const abortStarted = performance.now();
+		controller.abort();
+		const result = await pending;
+
+		expect(result.exitCode).toBe(130);
+		expect(performance.now() - abortStarted).toBeLessThan(3_000);
+		expect(new TextDecoder().decode(result.stderr)).toContain("aborted");
+	});
+
+	test("returns immediately without running the hook when signal is already aborted", async () => {
+		const root = await repository();
+		const head = await git(root, "rev-parse", "HEAD");
+		const marker = path.join(root, "should-not-run");
+		await hook(root, "post-checkout", `touch "${marker}"`);
+
+		const controller = new AbortController();
+		controller.abort();
+		const result = await vcs.runPostCheckoutHook(root, head, { signal: controller.signal });
+
+		expect(result.exitCode).toBe(130);
+		expect(new TextDecoder().decode(result.stderr)).toBe("aborted");
+		expect(await Bun.file(marker).exists()).toBe(false);
+	});
+});

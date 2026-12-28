@@ -183,7 +183,7 @@ export interface FolderTableView {
 	totalCost: number;
 	unpricedRequests: number;
 	conversationTokens: number;
-	/** Cache reads ÷ (uncached input + cache reads) across every folder. */
+	/** Cache reads ÷ (uncached input + cache reads + cache writes) across every folder. */
 	cacheRate: number;
 	/** Largest single-folder request count / cost, for meter scales. */
 	maxRequests: number;
@@ -296,6 +296,7 @@ export function buildFolderRows(folders: readonly FolderStats[]): FolderTableVie
 	let conversationTokens = 0;
 	let input = 0;
 	let cacheRead = 0;
+	let cacheWrite = 0;
 	let maxRequests = 0;
 	let maxCost = 0;
 	for (const f of folders) {
@@ -306,6 +307,7 @@ export function buildFolderRows(folders: readonly FolderStats[]): FolderTableVie
 		conversationTokens += f.totalInputTokens + f.totalCacheReadTokens + f.totalCacheWriteTokens + f.totalOutputTokens;
 		input += f.totalInputTokens;
 		cacheRead += f.totalCacheReadTokens;
+		cacheWrite += f.totalCacheWriteTokens;
 		if (f.totalRequests > maxRequests) maxRequests = f.totalRequests;
 		if (f.totalCost > maxCost) maxCost = f.totalCost;
 	}
@@ -331,7 +333,7 @@ export function buildFolderRows(folders: readonly FolderStats[]): FolderTableVie
 		totalCost,
 		unpricedRequests,
 		conversationTokens,
-		cacheRate: input + cacheRead > 0 ? cacheRead / (input + cacheRead) : 0,
+		cacheRate: input + cacheRead + cacheWrite > 0 ? cacheRead / (input + cacheRead + cacheWrite) : 0,
 		maxRequests,
 		maxCost,
 		temporaryCount,

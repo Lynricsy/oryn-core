@@ -25,7 +25,7 @@ import type { AgentSession } from "../../session/agent-session";
 import { cfgIsolationBackend, cfgWorktreeClone } from "../../task/settings";
 import { parseIsolationBackend } from "../../task/worktree";
 import { withRepoLock } from "../../utils/repo-lock";
-import type { RpcGitStatus, RpcWorktreeCreateResult } from "./rpc-types";
+import type { RpcGitStatus, RpcSessionInfoWorktree, RpcWorktreeCreateResult } from "./rpc-types";
 
 /** Typed RPC errors: `code` lands in the response envelope's `code` field. */
 export class RpcWorktreeError extends Error {
@@ -45,6 +45,27 @@ export class RpcWorktreeError extends Error {
 
 const NAME_PATTERN = /^[a-z0-9][a-z0-9-]{0,40}$/;
 const MAX_SUFFIX = 100;
+
+/**
+ * Synchronously resolve linked Git worktree metadata for `cwd`, or `null` when
+ * `cwd` is a primary checkout or outside a Git repository.
+ */
+export function resolveRpcSessionWorktree(cwd: string): RpcSessionInfoWorktree | null {
+	try {
+		const repository = vcs.git(cwd);
+		const linked = repository?.linkedWorktree();
+		if (!repository || !linked) return null;
+		const head = repository.headSync();
+		const branch = head.branch ?? head.refName ?? head.commit?.slice(0, 8) ?? "";
+		return {
+			path: linked.root,
+			branch,
+			baseCwd: linked.primaryRoot,
+		};
+	} catch {
+		return null;
+	}
+}
 
 /** Live git state for the footer segment (TUI gitSegment parity: branch + staged/unstaged/untracked). */
 export async function buildRpcGitStatus(session: AgentSession): Promise<RpcGitStatus> {

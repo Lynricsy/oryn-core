@@ -1,5 +1,6 @@
 import type { AgentMessage } from "@oh-my-pi/pi-agent-core";
 import { isRecord, stringifyJsonLine } from "@oh-my-pi/pi-utils";
+import { readColdTransiently } from "../../session/cold-store";
 import type { SessionEntry } from "../../session/session-entries";
 import { sameMessageContent, sessionMessagePersistenceKey } from "../../session/turn-persistence";
 
@@ -35,6 +36,10 @@ export interface RpcMessageSnapshot {
 export interface RpcMessagesPage {
 	messages: AgentMessage[];
 	nextCursor?: string;
+	/** Opaque cursor for the preceding page when paging backwards (`tail: true`). */
+	prevCursor?: string;
+	/** Zero-based index of `messages[0]` (or `totalMessages` when empty) within the snapshot when tail-paging. */
+	startOffset?: number;
 	totalMessages: number;
 	/** Authoritative session identity of this page snapshot. */
 	sessionId?: string;
@@ -46,17 +51,24 @@ export interface RpcMessagesPage {
 	anchorFound?: boolean;
 }
 
+type RpcCursorDirection = "forward" | "backward";
+
 interface RpcMessageCursorPayload extends RpcMessageSnapshot {
 	version: 1;
 	offset: number;
+	direction?: RpcCursorDirection;
 }
 
 export interface RpcMessagesPageOptions {
 	cursor?: string;
 	limit?: number;
+	/** Start from the end of the snapshot and return the last `limit` messages in chronological order. */
+	tail?: boolean;
 	afterEntryId?: string;
 	expectedSessionId?: string;
 	expectedBodyRevision?: number;
+	/** Parallel entry ids for `messages`; attached lazily to the selected page inside `readColdTransiently`. */
+	entryIds?: readonly string[];
 }
 
 /** Attach persisted tree node ids to committed conversation messages on the RPC wire. */
@@ -97,8 +109,13 @@ export function attachRpcTranscriptEntryIds(
 	return messages.map((message, index) => ({ ...message, entryId: entryIds[index] }));
 }
 
-function encodeCursor(snapshot: RpcMessageSnapshot, offset: number): string {
-	const payload: RpcMessageCursorPayload = { version: 1, ...snapshot, offset };
+function encodeCursor(snapshot: RpcMessageSnapshot, offset: number, direction?: RpcCursorDirection): string {
+	const payload: RpcMessageCursorPayload = {
+		version: 1,
+		...snapshot,
+		offset,
+		...(direction === "backward" ? { direction } : {}),
+	};
 	return Buffer.from(JSON.stringify(payload), "utf8").toString("base64url");
 }
 
@@ -114,7 +131,7 @@ function decodeCursor(cursor: string): RpcMessageCursorPayload {
 		throw new Error("Invalid RPC message cursor");
 	}
 	if (!isRecord(value)) throw new Error("Invalid RPC message cursor");
-	const { version, sessionId, leafId, messageCount, bodyRevision, offset } = value;
+	const { version, sessionId, leafId, messageCount, bodyRevision, offset, direction } = value;
 	if (
 		version !== 1 ||
 		typeof sessionId !== "string" ||
@@ -126,6 +143,7 @@ function decodeCursor(cursor: string): RpcMessageCursorPayload {
 		messageCount < 0 ||
 		(bodyRevision !== undefined &&
 			(typeof bodyRevision !== "number" || !Number.isSafeInteger(bodyRevision) || bodyRevision < 0)) ||
+		(direction !== undefined && direction !== "forward" && direction !== "backward") ||
 		typeof offset !== "number" ||
 		!Number.isSafeInteger(offset) ||
 		offset < 0 ||
@@ -139,6 +157,7 @@ function decodeCursor(cursor: string): RpcMessageCursorPayload {
 		messageCount,
 		...(bodyRevision !== undefined ? { bodyRevision } : {}),
 		offset,
+		...(direction ? { direction } : {}),
 	};
 }
 
@@ -159,10 +178,14 @@ export function pageRpcMessages(
 ): RpcMessagesPage {
 	if (snapshot.messageCount !== messages.length)
 		throw new Error("RPC message snapshot does not match current messages");
+	const entryIds = options.entryIds;
+	if (entryIds !== undefined && entryIds.length !== messages.length)
+		throw new Error("RPC transcript entry ids do not match messages");
 	const limit = options.limit ?? DEFAULT_RPC_MESSAGE_PAGE_LIMIT;
 	if (!Number.isSafeInteger(limit) || limit < 1 || limit > MAX_RPC_MESSAGE_PAGE_LIMIT)
 		throw new Error(`RPC message page limit must be between 1 and ${MAX_RPC_MESSAGE_PAGE_LIMIT}`);
 	let offset = 0;
+	let backward = false;
 	let incremental: boolean | undefined;
 	let anchorFound: boolean | undefined;
 	if (options.cursor !== undefined) {
@@ -170,6 +193,7 @@ export function pageRpcMessages(
 		if (!sameSnapshot(cursor, snapshot))
 			throw new RpcMessagesPageError(RPC_MESSAGES_PAGE_STALE_ERROR, "stale_cursor");
 		offset = cursor.offset;
+		backward = cursor.direction === "backward";
 	} else if (typeof options.afterEntryId === "string" && options.afterEntryId.length > 0) {
 		const sessionMatches =
 			options.expectedSessionId === undefined || options.expectedSessionId === snapshot.sessionId;
@@ -178,7 +202,8 @@ export function pageRpcMessages(
 		let anchorIndex = -1;
 		if (sessionMatches && revisionMatches) {
 			for (let i = messages.length - 1; i >= 0; i--) {
-				if ((messages[i] as { entryId?: unknown }).entryId === options.afterEntryId) {
+				const candidateId = entryIds !== undefined ? entryIds[i] : (messages[i] as { entryId?: unknown }).entryId;
+				if (candidateId === options.afterEntryId) {
 					anchorIndex = i;
 					break;
 				}
@@ -188,22 +213,70 @@ export function pageRpcMessages(
 			offset = anchorIndex + 1;
 			incremental = true;
 			anchorFound = true;
+		} else if (options.tail === true) {
+			offset = messages.length;
+			backward = true;
+			incremental = false;
+			anchorFound = false;
 		} else {
 			offset = 0;
 			incremental = false;
 			anchorFound = false;
 		}
+	} else if (options.tail === true) {
+		offset = messages.length;
+		backward = true;
 	}
 
-	const page: AgentMessage[] = [];
-	let pageBytes = 2;
-	while (offset + page.length < messages.length && page.length < limit) {
-		const message = messages[offset + page.length];
-		const messageBytes = Buffer.byteLength(stringifyJsonLine(message), "utf8") + (page.length === 0 ? 0 : 1);
-		if (page.length > 0 && pageBytes + messageBytes > MAX_RPC_MESSAGE_PAGE_BYTES) break;
-		page.push(message);
-		pageBytes += messageBytes;
+	const materialize = (index: number): AgentMessage => {
+		const raw = messages[index]!;
+		if (entryIds === undefined) return { ...raw };
+		const withEntryId = { ...raw, entryId: entryIds[index] };
+		return withEntryId;
+	};
+
+	if (backward) {
+		const endOffset = offset;
+		const reversed = readColdTransiently(() => {
+			const selected: AgentMessage[] = [];
+			let pageBytes = 2;
+			for (let index = endOffset - 1; index >= 0 && selected.length < limit; index--) {
+				const message = materialize(index);
+				const messageBytes =
+					Buffer.byteLength(stringifyJsonLine(message), "utf8") + (selected.length === 0 ? 0 : 1);
+				if (selected.length > 0 && pageBytes + messageBytes > MAX_RPC_MESSAGE_PAGE_BYTES) break;
+				selected.push(message);
+				pageBytes += messageBytes;
+			}
+			selected.reverse();
+			return selected;
+		});
+		const startOffset = endOffset - reversed.length;
+		return {
+			messages: reversed,
+			...(endOffset < messages.length ? { nextCursor: encodeCursor(snapshot, endOffset) } : {}),
+			...(startOffset > 0 ? { prevCursor: encodeCursor(snapshot, startOffset, "backward") } : {}),
+			startOffset,
+			totalMessages: messages.length,
+			sessionId: snapshot.sessionId,
+			...(snapshot.bodyRevision !== undefined ? { bodyRevision: snapshot.bodyRevision } : {}),
+			...(incremental !== undefined ? { incremental } : {}),
+			...(anchorFound !== undefined ? { anchorFound } : {}),
+		};
 	}
+
+	const page = readColdTransiently(() => {
+		const selected: AgentMessage[] = [];
+		let pageBytes = 2;
+		while (offset + selected.length < messages.length && selected.length < limit) {
+			const message = materialize(offset + selected.length);
+			const messageBytes = Buffer.byteLength(stringifyJsonLine(message), "utf8") + (selected.length === 0 ? 0 : 1);
+			if (selected.length > 0 && pageBytes + messageBytes > MAX_RPC_MESSAGE_PAGE_BYTES) break;
+			selected.push(message);
+			pageBytes += messageBytes;
+		}
+		return selected;
+	});
 
 	const nextOffset = offset + page.length;
 	return {

@@ -267,16 +267,40 @@ class ImageContent(TypedDict):
     providerFile: NotRequired[JsonObject]
 
 
+class AudioFormat(TypedDict):
+    type: str
+    sampleRate: NotRequired[float]
+
+
 class AudioContent(TypedDict):
     """Inline audio attachment carried in user or tool-result messages."""
     type: Literal["audio"]
     data: str
     """Base64-encoded audio bytes."""
     mimeType: str
-    format: NotRequired[str]
-    sampleRate: NotRequired[float]
+    format: NotRequired[AudioFormat]
     durationSeconds: NotRequired[float]
     sourcePath: NotRequired[str]
+
+
+class VideoReferenceMetadata(TypedDict):
+    durationSeconds: NotRequired[float]
+    width: NotRequired[float]
+    height: NotRequired[float]
+    sourceFps: NotRequired[float]
+    hasAudio: NotRequired[bool]
+    fileSize: NotRequired[float]
+
+
+class VideoReferenceContent(TypedDict):
+    """Video reference attachment carried in user or tool-result messages."""
+    type: Literal["video"]
+    videoId: str
+    sourcePath: str
+    mimeType: str
+    preview: NotRequired[ImageContent]
+    data: NotRequired[str]
+    metadata: NotRequired[VideoReferenceMetadata]
 
 
 class ToolCall(TypedDict):
@@ -464,6 +488,8 @@ class FileMentionItem(TypedDict):
     byteSize: NotRequired[int]
     skippedReason: NotRequired[Literal["tooLarge", "binary"]]
     image: NotRequired[ImageContent]
+    audio: NotRequired[AudioContent]
+    video: NotRequired[VideoReferenceContent]
 
 
 class FileMentionMessage(TypedDict):
@@ -605,6 +631,7 @@ class ModelInfo:
     prefer_websockets: bool | None = None
     context_promotion_target: str | None = None
     priority: int | None = None
+    supports_doses: bool | None = None
     thinking: ThinkingConfig | None = None
     compat: JsonObject | None = None
 
@@ -1255,6 +1282,8 @@ class SubagentMessages:
     """`fromByte` exceeded the file size and reading restarted at zero."""
     entries: tuple[JsonObject, ...]
     messages: tuple[AgentMessage, ...]
+    has_more: bool | None = None
+    """True when `maxBytes` bounded the read and more bytes remain in the file."""
 
 
 @dataclass(slots=True, frozen=True, kw_only=True)
@@ -2364,7 +2393,7 @@ class LogoutResult:
     sign_out_error: str | None = None
 
 
-UserContent: TypeAlias = TextContent | ImageContent | AudioContent
+UserContent: TypeAlias = TextContent | ImageContent | AudioContent | VideoReferenceContent
 
 
 AssistantContent: TypeAlias = TextContent | ThinkingContent | RedactedThinkingContent | FallbackContent | AnthropicServerToolContent | ImageContent | ToolCall
@@ -2431,8 +2460,20 @@ parse_image_content = cast("Decoder[ImageContent]", open_record("type", frozense
 """Decodes a `ImageContent` open record: checks the discriminator and keeps every key."""
 
 
+parse_audio_format = cast("Decoder[AudioFormat]", open_record(None, None))
+"""Decodes a `AudioFormat` open record: checks the discriminator and keeps every key."""
+
+
 parse_audio_content = cast("Decoder[AudioContent]", open_record("type", frozenset({"audio"})))
 """Decodes a `AudioContent` open record: checks the discriminator and keeps every key."""
+
+
+parse_video_reference_metadata = cast("Decoder[VideoReferenceMetadata]", open_record(None, None))
+"""Decodes a `VideoReferenceMetadata` open record: checks the discriminator and keeps every key."""
+
+
+parse_video_reference_content = cast("Decoder[VideoReferenceContent]", open_record("type", frozenset({"video"})))
+"""Decodes a `VideoReferenceContent` open record: checks the discriminator and keeps every key."""
 
 
 parse_tool_call = cast("Decoder[ToolCall]", open_record("type", frozenset({"toolCall"})))
@@ -2563,7 +2604,7 @@ parse_select_option_detail = cast("Decoder[SelectOptionDetail]", open_record(Non
 """Decodes a `SelectOptionDetail` open record: checks the discriminator and keeps every key."""
 
 
-parse_user_content = cast("Decoder[UserContent]", open_record("type", frozenset({"text", "image", "audio"})))
+parse_user_content = cast("Decoder[UserContent]", open_record("type", frozenset({"text", "image", "audio", "video"})))
 """Decodes a `UserContent` open record: checks the discriminator and keeps every key."""
 
 
@@ -2623,6 +2664,7 @@ def parse_model_info(value: object, path: str = "ModelInfo") -> ModelInfo:
         prefer_websockets=optional(payload, "preferWebsockets", decode_bool, path),
         context_promotion_target=optional(payload, "contextPromotionTarget", decode_str, path),
         priority=optional(payload, "priority", decode_int, path),
+        supports_doses=optional(payload, "supportsDoses", decode_bool, path),
         thinking=optional(payload, "thinking", parse_thinking_config, path),
         compat=optional(payload, "compat", decode_json_object, path),
     )
@@ -3275,6 +3317,7 @@ def parse_subagent_messages(value: object, path: str = "SubagentMessages") -> Su
         reset=required(payload, "reset", decode_bool, path),
         entries=required(payload, "entries", array(decode_json_object), path),
         messages=required(payload, "messages", array(parse_agent_message), path),
+        has_more=optional(payload, "hasMore", decode_bool, path),
     )
 
 
@@ -4912,7 +4955,7 @@ class WireClient:
         params: dict[str, object] = {}
         return required(expect_object(self._command("get_subagents", params), "get_subagents"), "subagents", array(parse_subagent_snapshot), "get_subagents")
 
-    def get_subagent_messages(self, *, subagent_id: str | None = None, session_file: str | None = None, from_byte: int | None = None) -> SubagentMessages:
+    def get_subagent_messages(self, *, subagent_id: str | None = None, session_file: str | None = None, from_byte: int | None = None, include_entries: bool | None = None, max_bytes: int | None = None) -> SubagentMessages:
         """Read a subagent transcript by id or registered session file (`subagentId` wins)."""
         params: dict[str, object] = {}
         if subagent_id is not None:
@@ -4921,6 +4964,10 @@ class WireClient:
             params["sessionFile"] = session_file
         if from_byte is not None:
             params["fromByte"] = from_byte
+        if include_entries is not None:
+            params["includeEntries"] = include_entries
+        if max_bytes is not None:
+            params["maxBytes"] = max_bytes
         return parse_subagent_messages(self._command("get_subagent_messages", params), "get_subagent_messages")
 
     def cancel_subagent(self, subagent_id: str) -> bool:
@@ -5682,6 +5729,7 @@ __all__ = [
     "AssistantToolCallStartEvent",
     "Attribution",
     "AudioContent",
+    "AudioFormat",
     "AutoCompactionAction",
     "AutoCompactionEndEvent",
     "AutoCompactionReason",
@@ -5916,6 +5964,8 @@ __all__ = [
     "UsageLimitWrapUp",
     "UserContent",
     "UserMessage",
+    "VideoReferenceContent",
+    "VideoReferenceMetadata",
     "WidgetPlacement",
     "parse_abort_and_deliver_queue_result",
     "parse_abort_and_restore_queue_result",
@@ -5950,6 +6000,7 @@ __all__ = [
     "parse_assistant_tool_call_end_event",
     "parse_assistant_tool_call_start_event",
     "parse_audio_content",
+    "parse_audio_format",
     "parse_auto_compaction_end_event",
     "parse_auto_compaction_start_event",
     "parse_auto_retry_end_event",
@@ -6152,4 +6203,6 @@ __all__ = [
     "parse_usage_limit_wrap_up",
     "parse_user_content",
     "parse_user_message",
+    "parse_video_reference_content",
+    "parse_video_reference_metadata",
 ]

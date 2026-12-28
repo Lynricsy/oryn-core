@@ -9,6 +9,7 @@ import { setWorktreesDir } from "@oh-my-pi/pi-utils";
 import { clearWorktrees, listWorktrees } from "../../src/cli/worktree-cli";
 import { Settings } from "../../src/config/settings";
 import * as client from "../../src/ovnfs/client";
+import { callOvnfs } from "../../src/ovnfs/checkouts";
 import * as daemon from "../../src/ovnfs/daemon";
 import { SessionManager } from "../../src/session/session-manager";
 import { sessionDirForCwd } from "../../src/session/session-paths";
@@ -104,17 +105,26 @@ const plan = (worktrees: SessionWorktree[], policy: WorktreeExitPolicy, confirm?
 	);
 
 /** Runs the post-checkout hook for `wt`, counting rescans; `rescan` runs inside each. */
-async function runHook(wt: SessionWorktree, rescan: () => Promise<void> = async () => {}, disposed = () => false) {
+async function runHook(
+	wt: SessionWorktree,
+	rescan: () => Promise<void> = async () => {},
+	disposed = () => false,
+	signal?: AbortSignal,
+) {
 	let rescans = 0;
-	const warnings = await runSessionWorktreeHook(wt, {
-		get isDisposed() {
-			return disposed();
+	const warnings = await runSessionWorktreeHook(
+		wt,
+		{
+			get isDisposed() {
+				return disposed();
+			},
+			refreshSkillsAndCommands: async () => {
+				rescans++;
+				await rescan();
+			},
 		},
-		refreshSkillsAndCommands: async () => {
-			rescans++;
-			await rescan();
-		},
-	});
+		signal,
+	);
 	return { warnings, rescans };
 }
 
@@ -434,6 +444,59 @@ describe("session worktree helpers (real git and ovnfs checkouts)", () => {
 		vi.spyOn(piUtils, "$which").mockReturnValue(null);
 		expect(await runHook(wt)).toEqual({ warnings: [], rescans: 0 });
 		expect(await exists(path.join(wt.path, ".hook-ran"))).toBe(false);
+	});
+
+	it.skipIf(process.platform === "win32")(
+		"aborts a hanging post-checkout hook via signal, keeps the worktree, and returns a non-fatal warning",
+		async () => {
+			await installHook(repo, "touch .hook-started\nsleep 30");
+			const wt = await create();
+			const controller = new AbortController();
+			const running = runHook(wt, undefined, undefined, controller.signal);
+			const deadline = Date.now() + 5_000;
+			while (!(await exists(path.join(wt.path, ".hook-started")))) {
+				if (Date.now() > deadline) throw new Error("hook never started");
+				await Bun.sleep(20);
+			}
+			controller.abort();
+			const { warnings, rescans } = await running;
+			expect(warnings).toEqual(["Worktree created, but post-checkout hook exited with 130: aborted"]);
+			expect(rescans).toBe(1);
+			expect(worktreePaths(repo)).toContain(wt.path);
+		},
+	);
+
+	it("aborts createSessionWorktree before creating a branch or worktree when signal is already aborted", async () => {
+		const controller = new AbortController();
+		controller.abort(new Error("user cancelled"));
+		await expect(
+			createSessionWorktree(repo, settings.git, "wt/aborted", { signal: controller.signal }),
+		).rejects.toThrow("user cancelled");
+		expect(branchSha(repo, "wt/aborted")).toBeNull();
+		expect(worktreePaths(repo)).toEqual([repo]);
+	});
+
+	it("bounds callOvnfs with caller signal and timeout", async () => {
+		vi.spyOn(client, "callSocket").mockImplementation(
+			async <T>(_socket: string, _op: string, _args: object, signal?: AbortSignal): Promise<T> => {
+				const pending = Promise.withResolvers<T>();
+				if (signal?.aborted) {
+					pending.reject(signal.reason);
+				} else {
+					signal?.addEventListener("abort", () => pending.reject(signal.reason), { once: true });
+				}
+				return pending.promise;
+			},
+		);
+
+		const controller = new AbortController();
+		const abortedCall = callOvnfs("ovnfs", "new", {}, controller.signal, 30_000);
+		controller.abort(new Error("caller aborted"));
+		await expect(abortedCall).rejects.toThrow("caller aborted");
+
+		const started = performance.now();
+		await expect(callOvnfs("ovnfs", "new", {}, undefined, 50)).rejects.toThrow();
+		expect(performance.now() - started).toBeLessThan(2_000);
 	});
 
 	it("lists mixed worktrees, clears through their owners, and resumes a removed ovnfs session", async () => {

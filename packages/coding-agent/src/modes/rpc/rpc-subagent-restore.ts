@@ -11,14 +11,16 @@
  * session's, gives its label (its title), model and usage, and does the same
  * for the agents it spawned.
  */
-import * as fs from "node:fs/promises";
 import * as path from "node:path";
-import { isEnoent } from "@oh-my-pi/pi-utils";
+import { isEisdir, isEnoent, isEnotdir } from "@oh-my-pi/pi-utils";
 import type { AgentProgress } from "../../task/task-details";
+import { Semaphore } from "../../task/parallel";
 import type { AgentHistorySummary } from "../../registry/agent-registry";
-import { readPersistedAgentHistory } from "../../registry/persisted-scan";
-import { readSessionTitle } from "../../session/session-loader";
+import { createPersistedAgentHistoryVisitor } from "../../registry/persisted-scan";
+import { visitEntriesFromFileStream } from "../../session/session-loader";
 import type { RpcSubagentSnapshot } from "./rpc-types";
+
+const SUBAGENT_RESTORE_CONCURRENCY = 8;
 
 type AgentStatus = AgentProgress["status"];
 type JsonRecord = Record<string, unknown>;
@@ -189,12 +191,58 @@ async function readRelevantEntries(sessionFile: string): Promise<unknown[]> {
 	return entries;
 }
 
-async function exists(file: string): Promise<boolean> {
-	try {
-		await fs.access(file);
+function isRelevantSpawnEntry(raw: unknown): boolean {
+	const entry = recordOf(raw);
+	if (!entry) return false;
+	const message = recordOf(entry.message);
+	if (entry.type === "message" && message?.role === "assistant" && Array.isArray(message.content)) {
+		return message.content.some(part => {
+			const record = recordOf(part);
+			return record?.type === "toolCall" && record.name === "task";
+		});
+	}
+	if (entry.type === "message" && message?.role === "toolResult" && message.toolName === "task") {
 		return true;
-	} catch {
-		return false;
+	}
+	const details = recordOf(entry.type === "message" ? message?.details : entry.details);
+	return Array.isArray(details?.jobs);
+}
+
+interface ChildTranscriptScan {
+	exists: boolean;
+	title?: string;
+	history: AgentHistorySummary;
+	relevantEntries: unknown[];
+}
+
+/**
+ * Single-pass inspection of a subagent's `.jsonl`: extracts its title slot,
+ * usage/model history, and any nested `task`/job entries without re-reading
+ * or `fs.access`-probing the file three separate times.
+ */
+async function scanSubagentTranscript(id: string, sessionFile: string): Promise<ChildTranscriptScan> {
+	const visitor = createPersistedAgentHistoryVisitor({ id, sessionFile });
+	const relevantEntries: unknown[] = [];
+	try {
+		const titleSlot = await visitEntriesFromFileStream(
+			sessionFile,
+			entry => {
+				visitor.visit(entry);
+				if (isRelevantSpawnEntry(entry)) relevantEntries.push(entry);
+			},
+			{ throwIfMissing: true },
+		);
+		return {
+			exists: true,
+			title: titleSlot?.title || undefined,
+			history: visitor.finish(),
+			relevantEntries,
+		};
+	} catch (error) {
+		if (isEnoent(error) || isEnotdir(error) || isEisdir(error)) {
+			return { exists: false, history: {}, relevantEntries: [] };
+		}
+		throw error;
 	}
 }
 
@@ -226,29 +274,53 @@ function withHistory(progress: AgentProgress | undefined, history: AgentHistoryS
 /**
  * Every finished subagent of the session at `sessionFile`, nested ones too,
  * parents before their children, at most `limit`. Agents whose transcript is
- * gone keep their row without one.
+ * gone keep their row without one. When `initialEntries` is provided (from an
+ * already-loaded `SessionManager`), the root `.jsonl` is not re-read from disk.
  */
-export async function readPersistedSubagents(sessionFile: string, limit: number): Promise<RpcSubagentSnapshot[]> {
+export async function readPersistedSubagents(
+	sessionFile: string,
+	limit: number,
+	initialEntries?: readonly unknown[],
+): Promise<RpcSubagentSnapshot[]> {
 	const rows: RpcSubagentSnapshot[] = [];
 	const seen = new Set<string>();
-	const queue: Array<{ file: string; parentSubagentId?: string }> = [{ file: sessionFile }];
+	const semaphore = new Semaphore(SUBAGENT_RESTORE_CONCURRENCY);
+	const queue: Array<{ file: string; parentSubagentId?: string; preloadedEntries?: readonly unknown[] }> = [
+		{
+			file: sessionFile,
+			preloadedEntries: initialEntries && initialEntries.length > 0 ? initialEntries : undefined,
+		},
+	];
 	while (queue.length > 0 && rows.length < limit) {
-		const { file, parentSubagentId } = queue.shift()!;
+		const { file, parentSubagentId, preloadedEntries } = queue.shift()!;
 		const artifactsDir = file.slice(0, -".jsonl".length);
-		const entries = await readRelevantEntries(file);
+		const entries = preloadedEntries ?? (await readRelevantEntries(file));
+		const candidates: RpcSubagentSnapshot[] = [];
 		for (const row of subagentsFromEntries(entries, artifactsDir, parentSubagentId)) {
-			if (seen.has(row.id) || rows.length >= limit) continue;
+			if (seen.has(row.id) || rows.length + candidates.length >= limit) continue;
 			seen.add(row.id);
-			const transcript = row.sessionFile && (await exists(row.sessionFile)) ? row.sessionFile : undefined;
-			const [history, title] = transcript
-				? await Promise.all([
-						readPersistedAgentHistory({ id: row.id, sessionFile: transcript }, () => true),
-						readSessionTitle(transcript),
-					])
-				: [{}, undefined];
+			candidates.push(row);
+		}
+		const scans = await Promise.all(
+			candidates.map(async row => {
+				if (!row.sessionFile) {
+					return { exists: false, history: {}, relevantEntries: [] } satisfies ChildTranscriptScan;
+				}
+				await semaphore.acquire();
+				try {
+					return await scanSubagentTranscript(row.id, row.sessionFile);
+				} finally {
+					semaphore.release();
+				}
+			}),
+		);
+		for (let index = 0; index < candidates.length; index++) {
+			const row = candidates[index]!;
+			const scan = scans[index]!;
+			const transcript = scan.exists ? row.sessionFile : undefined;
 			// A background agent's label lands after its spawn was saved; its transcript title keeps it.
-			const description = row.description ?? title;
-			const progress = withHistory(row.progress, history);
+			const description = row.description ?? scan.title;
+			const progress = withHistory(row.progress, scan.history);
 			rows.push({
 				...row,
 				description,
@@ -256,7 +328,13 @@ export async function readPersistedSubagents(sessionFile: string, limit: number)
 				progress:
 					progress && description ? { ...progress, description: progress.description ?? description } : progress,
 			});
-			if (transcript) queue.push({ file: transcript, parentSubagentId: row.id });
+			if (transcript) {
+				queue.push({
+					file: transcript,
+					parentSubagentId: row.id,
+					preloadedEntries: scan.relevantEntries,
+				});
+			}
 		}
 	}
 	return rows;

@@ -19,7 +19,14 @@
  */
 import type { AgentMessage } from "@oh-my-pi/pi-agent-core";
 import type { CompactionResult } from "@oh-my-pi/pi-agent-core/compaction";
-import type { AssistantMessageEvent, ImageContent, Model, Usage } from "@oh-my-pi/pi-ai";
+import type {
+	AssistantMessageEvent,
+	AudioContent,
+	ImageContent,
+	Model,
+	Usage,
+	VideoReferenceContent,
+} from "@oh-my-pi/pi-ai";
 import type { AdvisorRuntimeStatus } from "@oh-my-pi/pi-coding-agent/advisor/config";
 import type { BashResult } from "@oh-my-pi/pi-coding-agent/exec/bash-executor";
 import type { GoalModeState } from "@oh-my-pi/pi-coding-agent/goals/state";
@@ -329,6 +336,12 @@ export type State = Assert<
 		// OMP uses the occupancy source internally; open RPC usage records do not declare it.
 		usage: Outbound<Omit<Usage, "contextTokensSource">, Wire.Usage>;
 		image: Outbound<ImageContent, Wire.ImageContent>;
+		audio: Outbound<AudioContent, Wire.AudioContent>;
+		audioInbound: Inbound<Wire.AudioContent, AudioContent>;
+		audioFormat: Outbound<NonNullable<AudioContent["format"]>, Wire.AudioFormat>;
+		audioFormatInbound: Inbound<Wire.AudioFormat, NonNullable<AudioContent["format"]>>;
+		video: Outbound<VideoReferenceContent, Wire.VideoReferenceContent>;
+		videoMetadata: Outbound<NonNullable<VideoReferenceContent["metadata"]>, Wire.VideoReferenceMetadata>;
 	}>
 >;
 
@@ -338,4 +351,7 @@ export type MessageRoles = Assert<Same<Wire.AgentMessage["role"], AgentMessage["
 export type AssistantEventTypes = Assert<Same<Wire.AssistantMessageEvent["type"], AssistantMessageEvent["type"]>>;
 export type AssistantContentTypes = Assert<
 	Same<Wire.AssistantContent["type"], Extract<AgentMessage, { role: "assistant" }>["content"][number]["type"]>
+>;
+export type UserContentTypes = Assert<
+	Same<Wire.UserContent["type"], Exclude<Extract<AgentMessage, { role: "user" }>["content"], string>[number]["type"]>
 >;

@@ -21,6 +21,8 @@ import {
 	parseGoalSubcommand,
 } from "../../slash-commands/helpers/goal";
 import type { AgentSession, AgentSessionEvent } from "../../session/agent-session";
+import { resolveBranchMode } from "../../session/session-context";
+import type { SessionEntry } from "../../session/session-entries";
 import type { GoalCommandResult } from "../../slash-commands/types";
 import type { RpcSetGoalCommand } from "./rpc-modes";
 
@@ -756,7 +758,18 @@ export class RpcGoalController {
 		await this.#exitTask;
 		await this.#exit();
 		this.#session.setGoalModeState(undefined);
-		const context = this.#session.sessionManager.buildSessionContext();
+		const manager = this.#session.sessionManager as {
+			getBranchView?: () => readonly SessionEntry[];
+			getBranch?: () => SessionEntry[];
+			buildSessionContext: () => { mode: string; modeData?: Record<string, unknown> };
+		};
+		const branch =
+			typeof manager.getBranchView === "function"
+				? manager.getBranchView()
+				: typeof manager.getBranch === "function"
+					? manager.getBranch()
+					: undefined;
+		const context = branch ? resolveBranchMode(branch) : manager.buildSessionContext();
 		const runtime = this.#session.goalRuntime;
 		if (context.mode !== "goal" && context.mode !== "goal_paused") {
 			runtime.clearAccounting();

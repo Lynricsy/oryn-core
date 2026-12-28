@@ -762,4 +762,46 @@ describe("Gemini Interactions errors", () => {
 		expect(captured.bodies).toHaveLength(2);
 		expect(waits).toHaveLength(1);
 	});
+
+	it("accumulates multi-chunk arguments_delta via appendStreamingArguments and parses exact final arguments on stop", async () => {
+		const payload = JSON.stringify({ path: "src/auth.py", content: "x".repeat(4096), count: 42 });
+		const chunks: string[] = [];
+		for (let i = 0; i < payload.length; i += 64) {
+			chunks.push(payload.slice(i, i + 64));
+		}
+		const body = [
+			created,
+			frame("step.start", {
+				index: 0,
+				step: { id: "call_streamed_args", type: "function_call", name: "read_file", arguments: {} },
+			}),
+			...chunks.map(chunk =>
+				frame("step.delta", { index: 0, delta: { arguments: chunk, type: "arguments_delta" } }),
+			),
+			frame("step.stop", { index: 0 }),
+			completed("requires_action", {
+				total_tokens: 100,
+				total_input_tokens: 50,
+				total_cached_tokens: 0,
+				total_output_tokens: 50,
+				total_thought_tokens: 0,
+			}),
+			done,
+		].join("");
+		const { fetch } = scripted([() => sse(body)]);
+		const stream = streamGoogleInteractions(hydrogen, userTurn, { apiKey: "k", fetch, ...noWait });
+		const events = await drain(stream);
+		const finalMessage = await stream.result();
+
+		const endEvent = events.find(event => event.type === "toolcall_end");
+		expect(endEvent).toBeDefined();
+		expect(finalMessage.stopReason).toBe("toolUse");
+		const toolCall = finalMessage.content.find(block => block.type === "toolCall");
+		expect(toolCall).toMatchObject({
+			type: "toolCall",
+			id: "call_streamed_args",
+			name: "read_file",
+			arguments: { path: "src/auth.py", content: "x".repeat(4096), count: 42 },
+		});
+	});
 });

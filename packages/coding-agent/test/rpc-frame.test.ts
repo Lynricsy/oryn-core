@@ -1,4 +1,5 @@
 import { describe, expect, it } from "bun:test";
+import type { AgentMessage } from "@oh-my-pi/pi-agent-core";
 import { stringifyJsonLine } from "@oh-my-pi/pi-utils/json";
 import {
 	encodeRpcFrame,
@@ -7,6 +8,8 @@ import {
 	RpcFrameDecoder,
 	RpcFrameEncoder,
 } from "../src/modes/rpc/rpc-frame";
+import { attachRpcMessageEntryIds } from "../src/modes/rpc/rpc-messages";
+import type { SessionEntry } from "../src/session/session-entries";
 
 const OVERFLOW_ERROR = "RPC response exceeded the transport limit";
 const decode = (frame: string) => JSON.parse(frame) as Record<string, unknown>;
@@ -117,6 +120,48 @@ describe("RPC frame encoding", () => {
 		});
 		// The run ended and dropped its snapshots, so a replay is shrunk instead of compacted.
 		expectUncompacted(encoder.encode({ type: "agent_end", messages: active }), active.length);
+	});
+
+	it("compacts oversized agent_end when agent_end attaches persisted entryIds absent from message_end", () => {
+		const rawMessages = oversizedHistory("persisted") as unknown as AgentMessage[];
+		const branch: SessionEntry[] = rawMessages.map((message, index) => ({
+			type: "message",
+			id: `entry-${index}`,
+			parentId: index === 0 ? null : `entry-${index - 1}`,
+			timestamp: "2026-01-01T00:00:00.000Z",
+			message,
+		})) as SessionEntry[];
+		const stampedMessages = attachRpcMessageEntryIds(rawMessages, branch);
+		expect((stampedMessages[0] as { entryId?: string }).entryId).toBe("entry-0");
+
+		const trailing = { ...text("final-unstreamed"), entryId: "entry-final" };
+		for (const version of [1, 2] as const) {
+			// Also cover message_end clones carrying `completedAt` while agent_end messages only carry `entryId`.
+			const streamedWithCompletedAt = rawMessages.map((message, index) => ({
+				...message,
+				completedAt: 1_700_000_000_000 + index,
+			}));
+			const encoder = streamingEncoder(version, streamedWithCompletedAt);
+			const encoded = encoder.encode({
+				type: "agent_end",
+				messages: [...stampedMessages, trailing],
+			});
+			// Fits in a single physical line without v2 chunking or v1 shrinking because the 20 streamed messages collapsed!
+			expect(encoded.trimEnd().split("\n")).toHaveLength(1);
+			expect(decodeBounded(encoded)).toEqual({
+				type: "agent_end",
+				messages: [trailing],
+				messageCount: stampedMessages.length + 1,
+			});
+		}
+
+		const resettable = streamingEncoder(2, rawMessages);
+		resettable.reset();
+		const uncompactedLines = resettable
+			.encode({ type: "agent_end", messages: stampedMessages })
+			.trimEnd()
+			.split("\n");
+		expect(uncompactedLines.length).toBeGreaterThan(1);
 	});
 
 	it("does not let later mutation rewrite the message_end snapshot", () => {

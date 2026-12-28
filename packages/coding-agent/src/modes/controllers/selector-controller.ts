@@ -1155,6 +1155,7 @@ export class SelectorController {
 			agentTargets: targets?.length,
 			currentContextTokens,
 			currentSelector,
+			preferred: viewed.preferredModel,
 			taskModeKeys: targets ? undefined : this.ctx.keybindings.keysFor("app.model.selectTemporary"),
 			taskSelector,
 			quickRoles: quickRoleCycle?.models,
@@ -1874,7 +1875,7 @@ export class SelectorController {
 				this.ctx.showWorking("maintenance", {
 					label: "Summarizing branch…",
 					startedAt: Date.now(),
-					interruptKey: this.ctx.maintenanceInterruptKey(),
+					interruptKey: this.ctx.viewInterruptKey(),
 				});
 			}
 			let result = await this.ctx.session.navigateTree(entryId, {

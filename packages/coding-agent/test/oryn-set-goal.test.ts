@@ -93,7 +93,7 @@ class GoalRpc {
 	}
 
 	async tools(): Promise<string[]> {
-		const state = await this.data<RpcSessionState>({ type: "get_state" });
+		const state = await this.data<RpcSessionState>({ type: "get_state", includeDump: true });
 		return state.dumpTools?.map(tool => tool.name) ?? [];
 	}
 

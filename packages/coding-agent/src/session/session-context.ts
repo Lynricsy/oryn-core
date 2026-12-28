@@ -207,6 +207,23 @@ export interface SessionContext {
 	nextCacheMissExplained?: boolean;
 }
 
+/** Resolve the active branch's mode and modeData without rebuilding messages or compactions. */
+export function resolveBranchMode(branch: readonly SessionEntry[]): {
+	mode: string;
+	modeData?: Record<string, unknown>;
+} {
+	for (let index = branch.length - 1; index >= 0; index--) {
+		const entry = branch[index]!;
+		if (entry.type === "mode_change") {
+			return {
+				mode: entry.mode === "plan_paused" ? "none" : entry.mode,
+				modeData: entry.data,
+			};
+		}
+	}
+	return { mode: "none" };
+}
+
 /** Lists session model strings to try when restoring, in fallback order. */
 export function getRestorableSessionModels(
 	models: Readonly<Record<string, string>>,

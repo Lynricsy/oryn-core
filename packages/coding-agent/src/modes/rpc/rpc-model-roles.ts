@@ -11,12 +11,13 @@ import {
 	unsavedModelPresetWarning,
 } from "../../config/model-presets";
 import { cfgModelPreset, cfgModelRoleStorage, hasSessionModelPresetEdits } from "../../config/model-settings";
-import { getKnownRoleIds, getRoleInfo, roleCandidatePool } from "../../config/model-roles";
+import { getKnownRoleIds, getRoleInfo, type RoleInfo, roleCandidatePool } from "../../config/model-roles";
 import type { Settings } from "../../config/settings";
 import type {
 	RpcActiveModelPreset,
 	RpcModelPresetEntry,
 	RpcModelPresetsResult,
+	RpcModelRoleCandidate,
 	RpcModelRoleMetadataResult,
 	RpcModelRoleSelection,
 	RpcModelRolesResult,
@@ -78,26 +79,67 @@ export function buildRpcModelPresets(settings: Settings): RpcModelPresetsResult 
 }
 
 /** Do not use the session's chat-only catalog for role assignment. */
-export function buildRpcModelRoles(settings: Settings, registry: ModelBrowserRegistry): RpcModelRolesResult {
+export function buildRpcModelRoles(
+	settings: Settings,
+	registry: ModelBrowserRegistry,
+	options?: { deduplicatePools?: boolean },
+): RpcModelRolesResult {
+	const deduplicatePools = options?.deduplicatePools === true;
 	const current = sessionModelPresetInEffect(settings);
+	// Query the catalog once and pre-project candidate descriptors once per model so 16+ roles do not
+	// repeat `getAvailable("all")`, `modelKind`, and `roleThinkingLevels` across the entire catalog.
+	const allModels = registry.getAvailable("all");
+	const projectedByModel = new Map<Model, RpcModelRoleCandidate>();
+	const projectCandidate = (candidate: Model): RpcModelRoleCandidate => {
+		let projected = projectedByModel.get(candidate);
+		if (!projected) {
+			projected = {
+				provider: candidate.provider,
+				id: candidate.id,
+				name: candidate.name,
+				kind: modelKind(candidate),
+				thinkingLevels: roleThinkingLevels(candidate),
+			};
+			projectedByModel.set(candidate, projected);
+		}
+		return projected;
+	};
+	const poolByAccepts = new Map<
+		RoleInfo["accepts"],
+		{ poolId: string; pool: Model[]; candidates: RpcModelRoleCandidate[] }
+	>();
+	const candidatePools: Record<string, RpcModelRoleCandidate[]> = {};
+	let nextPoolIndex = 0;
+
 	return {
-		roles: buildRpcModelRoleMetadata(settings).roles.map(role => {
-			const pool = roleCandidatePool(role.id, settings, registry);
-			const model = settings.getModelRole(role.id);
+		roles: getKnownRoleIds(settings).map(id => {
+			const { name, tag, color, hidden, section, accepts } = getRoleInfo(id, settings);
+			let resolved = poolByAccepts.get(accepts);
+			if (!resolved) {
+				const poolId = `pool_${nextPoolIndex++}`;
+				const pool = allModels.filter(accepts);
+				const candidates = pool.map(projectCandidate);
+				resolved = { poolId, pool, candidates };
+				poolByAccepts.set(accepts, resolved);
+				if (deduplicatePools) candidatePools[poolId] = candidates;
+			}
+			const model = settings.getModelRole(id);
 			return {
-				...role,
+				id,
+				name,
+				tag,
+				color,
+				hidden,
+				section,
 				model,
-				selected: model ? selectedCandidate(model, pool) : undefined,
-				source: settings.getModelRoleProvenance(role.id),
-				candidates: pool.map(candidate => ({
-					provider: candidate.provider,
-					id: candidate.id,
-					name: candidate.name,
-					kind: modelKind(candidate),
-					thinkingLevels: roleThinkingLevels(candidate),
-				})),
+				selected: model ? selectedCandidate(model, resolved.pool) : undefined,
+				source: settings.getModelRoleProvenance(id),
+				...(deduplicatePools
+					? { candidatePool: resolved.poolId, candidates: [] }
+					: { candidates: resolved.candidates }),
 			};
 		}),
+		...(deduplicatePools ? { candidatePools } : {}),
 		activeModelPreset: buildRpcActiveModelPreset(settings),
 		defaultModelPreset: cfgModelPreset.get(settings) ?? null,
 		modelRoleStorage: cfgModelRoleStorage.get(settings),

@@ -3,7 +3,7 @@
  * Keeps rpc-mode.ts switch cases thin; all projection logic lives here.
  */
 
-import { resolveUsedFraction, type UsageReport } from "@oh-my-pi/pi-ai";
+import { type Model, resolveUsedFraction, type UsageReport } from "@oh-my-pi/pi-ai";
 import { dedupeUsageReports } from "@oh-my-pi/pi-ai/auth/usage-report";
 import { listProvidersWithEnvKey } from "@oh-my-pi/pi-ai/env-api-key";
 import { getOAuthProviders, isLoginListed } from "@oh-my-pi/pi-ai/oauth";
@@ -207,7 +207,10 @@ export function buildRpcSettingsSchema(settings: Settings): RpcSettingsSchemaRes
 // ============================================================================
 
 /** Enumerate configured providers with auth state and model counts. */
-export function buildRpcProvidersResult(session: AgentSession): { providers: RpcProviderInfo[] } {
+export function buildRpcProvidersResult(
+	session: AgentSession,
+	precomputedModels?: readonly Model[],
+): { providers: RpcProviderInfo[] } {
 	const authStorage = session.modelRegistry.authStorage;
 	const loginProviders = getOAuthProviders().filter(provider => isLoginListed(provider, authStorage.credentials));
 	const loginIds = new Set(loginProviders.map(provider => provider.id));
@@ -218,7 +221,7 @@ export function buildRpcProvidersResult(session: AgentSession): { providers: Rpc
 	const loginOrderById = new Map(loginProviders.map((provider, index) => [provider.id, index]));
 
 	// Count models per provider from the available catalog.
-	const models = session.getAvailableModels();
+	const models = precomputedModels ?? session.getAvailableModels();
 	const modelCountByProvider = new Map<string, number>();
 	for (const model of models) {
 		modelCountByProvider.set(model.provider, (modelCountByProvider.get(model.provider) ?? 0) + 1);

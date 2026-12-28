@@ -4,6 +4,7 @@ import {
 	getProjectDir,
 	getProjectPromptsDir,
 	getPromptsDir,
+	isProjectTrusted,
 	logger,
 	parseFrontmatter,
 	prompt,
@@ -197,8 +198,9 @@ export async function loadPromptTemplates(options: LoadPromptTemplatesOptions = 
 	templates.push(...(await loadTemplatesFromDir(globalPromptsDir, "user")));
 
 	// 2. Load project templates from cwd/.omp/prompts/
-	const projectPromptsDir = getProjectPromptsDir(resolvedCwd);
-	templates.push(...(await loadTemplatesFromDir(projectPromptsDir, "project")));
+	if (isProjectTrusted()) {
+		templates.push(...(await loadTemplatesFromDir(getProjectPromptsDir(resolvedCwd), "project")));
+	}
 
 	const orynRoot = orynProjectConfigRoot();
 	if (!orynRoot) return templates;

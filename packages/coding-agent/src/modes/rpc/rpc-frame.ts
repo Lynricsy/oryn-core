@@ -67,6 +67,28 @@ function serializeFrame(frame: object): string {
 			return escapeJsonLineBreakers(skeleton.split(SHARED_MESSAGE_PLACEHOLDER_JSON).join(messageJson));
 		}
 	}
+	if (isRecord(frame) && frame.type === "subagent_event" && isRecord(frame.payload)) {
+		const payload = frame.payload;
+		const update = payload.event;
+		if (isRecord(update) && update.type === "message_update" && isRecord(update.message)) {
+			const event = update.assistantMessageEvent;
+			if (isRecord(event) && event.partial === update.message && isStructureHeavy(update.message.content)) {
+				const messageJson = JSON.stringify(update.message);
+				const skeleton = JSON.stringify({
+					...frame,
+					payload: {
+						...payload,
+						event: {
+							...update,
+							message: SHARED_MESSAGE_PLACEHOLDER,
+							assistantMessageEvent: { ...event, partial: SHARED_MESSAGE_PLACEHOLDER },
+						},
+					},
+				});
+				return escapeJsonLineBreakers(skeleton.split(SHARED_MESSAGE_PLACEHOLDER_JSON).join(messageJson));
+			}
+		}
+	}
 	return stringifyJsonLine(frame);
 }
 
@@ -132,16 +154,127 @@ function shrinkValue(value: unknown, pass: ShrinkPass): unknown {
 	return value;
 }
 
+interface StreamedMessageDigest {
+	/** SHA-256 of the delivered message JSON with any top-level `entryId` removed. */
+	withoutEntryId: string;
+	/** SHA-256 of the delivered message JSON verbatim when `message_end` carried its own `entryId`. */
+	withEntryId?: string;
+	/** SHA-256 with top-level `entryId` and `completedAt` removed (when `message_end` clone stamped `completedAt`). */
+	withoutCompletedAt?: string;
+	/** True when protocol v1 had to shrink the `message_end` frame, so it cannot replace a terminal message. */
+	shrunk?: boolean;
+}
+
+function hashJson(json: string): string {
+	return Bun.SHA256.hash(json, "base64url");
+}
+
+function withoutEntryId(value: unknown): unknown {
+	if (!isRecord(value) || !Object.hasOwn(value, "entryId")) return value;
+	const { entryId: _entryId, ...rest } = value;
+	return rest;
+}
+
+function withoutEntryIdAndCompletedAt(value: unknown): unknown {
+	if (!isRecord(value)) return value;
+	if (!Object.hasOwn(value, "entryId") && !Object.hasOwn(value, "completedAt")) return value;
+	const { entryId: _entryId, completedAt: _completedAt, ...rest } = value;
+	return rest;
+}
+
 function jsonSnapshot(value: unknown): unknown {
 	const json = JSON.stringify(value);
 	return json === undefined ? undefined : JSON.parse(json);
 }
 
-function encodedMessageSnapshot(encoded: string): { message: unknown } | undefined {
-	const frame = JSON.parse(encoded);
-	return isRecord(frame) && frame.type === "message_end" && Object.hasOwn(frame, "message")
-		? { message: frame.message }
+function streamedSnapshotMatches(streamed: unknown, candidate: unknown): boolean {
+	let normalizedCandidate =
+		isRecord(streamed) && !Object.hasOwn(streamed, "entryId") ? withoutEntryId(candidate) : candidate;
+	let normalizedStreamed = streamed;
+	if (
+		isRecord(streamed) &&
+		Object.hasOwn(streamed, "completedAt") &&
+		streamed.completedAt !== undefined &&
+		isRecord(candidate) &&
+		(!Object.hasOwn(candidate, "completedAt") || candidate.completedAt === undefined)
+	) {
+		normalizedStreamed = withoutEntryIdAndCompletedAt(streamed);
+		normalizedCandidate = withoutEntryIdAndCompletedAt(candidate);
+	}
+	return Bun.deepEquals(normalizedStreamed, jsonSnapshot(normalizedCandidate), true);
+}
+
+function streamedDigestMatches(digest: StreamedMessageDigest, candidate: unknown): boolean {
+	if (digest.shrunk) return false;
+	if (digest.withEntryId !== undefined) {
+		const json = stringifyJsonLine(candidate);
+		if (json !== undefined && hashJson(json) === digest.withEntryId) return true;
+	} else {
+		const json = stringifyJsonLine(withoutEntryId(candidate));
+		if (json !== undefined && hashJson(json) === digest.withoutEntryId) return true;
+	}
+	if (
+		digest.withoutCompletedAt !== undefined &&
+		isRecord(candidate) &&
+		(!Object.hasOwn(candidate, "completedAt") || candidate.completedAt === undefined)
+	) {
+		const json = stringifyJsonLine(withoutEntryIdAndCompletedAt(candidate));
+		return json !== undefined && hashJson(json) === digest.withoutCompletedAt;
+	}
+	return false;
+}
+
+function serializeMessageEndFrame(frame: Record<string, unknown>): {
+	json: string;
+	digest: StreamedMessageDigest | undefined;
+} {
+	if (!Object.hasOwn(frame, "message")) {
+		return { json: serializeFrame(frame), digest: undefined };
+	}
+	const message = frame.message;
+	const messageJson = stringifyJsonLine(message);
+	if (messageJson === undefined) {
+		return { json: serializeFrame(frame), digest: undefined };
+	}
+	const keys = Object.keys(frame);
+	let json: string;
+	if (keys.length === 2 && keys[0] === "type" && keys[1] === "message") {
+		json = `{"type":"message_end","message":${messageJson}}`;
+	} else if (
+		keys.length === 3 &&
+		keys[0] === "type" &&
+		keys[1] === "message" &&
+		keys[2] === "messageId" &&
+		typeof frame.messageId === "string"
+	) {
+		json = `{"type":"message_end","message":${messageJson},"messageId":${stringifyJsonLine(frame.messageId)}}`;
+	} else {
+		const skeleton = JSON.stringify({ ...frame, message: SHARED_MESSAGE_PLACEHOLDER });
+		json = escapeJsonLineBreakers(skeleton.split(SHARED_MESSAGE_PLACEHOLDER_JSON).join(messageJson));
+	}
+	const hasCompletedAt =
+		isRecord(message) && Object.hasOwn(message, "completedAt") && message.completedAt !== undefined;
+	const withoutCompletedAt = hasCompletedAt
+		? hashJson(stringifyJsonLine(withoutEntryIdAndCompletedAt(message)) ?? messageJson)
 		: undefined;
+	if (isRecord(message) && Object.hasOwn(message, "entryId") && message.entryId !== undefined) {
+		const strippedJson = stringifyJsonLine(withoutEntryId(message)) ?? messageJson;
+		return {
+			json,
+			digest: {
+				withoutEntryId: hashJson(strippedJson),
+				withEntryId: hashJson(messageJson),
+				...(withoutCompletedAt !== undefined ? { withoutCompletedAt } : {}),
+			},
+		};
+	}
+	return {
+		json,
+		digest: {
+			withoutEntryId: hashJson(messageJson),
+			...(withoutCompletedAt !== undefined ? { withoutCompletedAt } : {}),
+		},
+	};
 }
 
 /**
@@ -252,18 +385,22 @@ function compactTerminalFrame(
 	frame: object,
 	streamedMessageCount: number,
 	streamedMessages?: readonly unknown[],
+	streamedDigests?: readonly StreamedMessageDigest[],
 ): object {
 	if (!isRecord(frame) || frame.type !== "agent_end" || !Array.isArray(frame.messages)) return frame;
 	let streamed = Number.isSafeInteger(streamedMessageCount)
 		? Math.min(Math.max(0, streamedMessageCount), frame.messages.length)
 		: 0;
-	if (streamedMessages) {
+	if (streamedDigests) {
+		streamed = 0;
+		const limit = Math.min(streamedDigests.length, frame.messages.length);
+		while (streamed < limit && streamedDigestMatches(streamedDigests[streamed]!, frame.messages[streamed])) {
+			streamed++;
+		}
+	} else if (streamedMessages) {
 		streamed = 0;
 		const limit = Math.min(streamedMessages.length, frame.messages.length);
-		while (
-			streamed < limit &&
-			Bun.deepEquals(streamedMessages[streamed], jsonSnapshot(frame.messages[streamed]), true)
-		) {
+		while (streamed < limit && streamedSnapshotMatches(streamedMessages[streamed], frame.messages[streamed])) {
 			streamed++;
 		}
 	}
@@ -304,13 +441,14 @@ function encodeRpcFrameFromJson(
 	json: string,
 	streamedMessageCount: number,
 	streamedMessages?: readonly unknown[],
+	streamedDigests?: readonly StreamedMessageDigest[],
 ): string {
 	if (serializedFrameBytes(json) <= MAX_RPC_FRAME_BYTES) return `${json}\n`;
 	if (isRecord(frame) && frame.type === "response") {
 		return `${stringifyJsonLine(overflowFrame(frame))}\n`;
 	}
 
-	const compacted = compactTerminalFrame(frame, streamedMessageCount, streamedMessages);
+	const compacted = compactTerminalFrame(frame, streamedMessageCount, streamedMessages, streamedDigests);
 	json = stringifyJsonLine(compacted);
 	if (serializedFrameBytes(json) <= MAX_RPC_FRAME_BYTES) return `${json}\n`;
 
@@ -329,13 +467,18 @@ export function encodeRpcFrame(frame: object, streamedMessageCount = 0, streamed
 
 /** Stateful encoder that tracks which messages a client has already received. */
 export class RpcFrameEncoder {
-	#streamedMessages: unknown[] = [];
+	#streamedDigests: StreamedMessageDigest[] = [];
 	#protocolVersion: RpcProtocolVersion = 1;
 	#chunkCounter = 0;
 
 	setProtocolVersion(version: number): void {
 		if (version !== 1 && version !== 2) throw new Error(`Unsupported RPC protocol version: ${version}`);
 		this.#protocolVersion = version;
+	}
+
+	/** Drop tracked streamed message digests across session switches or filtered run starts. */
+	reset(): void {
+		this.#streamedDigests = [];
 	}
 
 	/**
@@ -353,34 +496,44 @@ export class RpcFrameEncoder {
 	 * returned iterable MUST be fully consumed exactly once.
 	 */
 	encodeFrames(frame: object): Iterable<string> {
-		if (isRecord(frame) && frame.type === "agent_start") this.#streamedMessages = [];
-		const json = serializeFrame(frame);
+		// Copy `message_end` properties once so getter-backed `message` properties are read once.
+		const target = isRecord(frame) && frame.type === "message_end" ? { ...frame } : frame;
+		if (isRecord(target) && target.type === "agent_start") this.#streamedDigests = [];
+		let json: string;
+		let messageEndDigest: StreamedMessageDigest | undefined;
+		if (isRecord(target) && target.type === "message_end") {
+			({ json, digest: messageEndDigest } = serializeMessageEndFrame(target));
+		} else {
+			json = serializeFrame(target);
+		}
+		const exceedsSingleFrame = serializedFrameBytes(json) > MAX_RPC_FRAME_BYTES;
 		let frames: Iterable<string>;
-		let singleFrame: string | undefined;
-		if (this.#protocolVersion === 2 && serializedFrameBytes(json) > MAX_RPC_FRAME_BYTES) {
-			const compacted = compactTerminalFrame(frame, this.#streamedMessages.length, this.#streamedMessages);
+		if (this.#protocolVersion === 2 && exceedsSingleFrame) {
+			const compacted = compactTerminalFrame(target, this.#streamedDigests.length, undefined, this.#streamedDigests);
 			// Reuse the original serialization when compaction was a no-op.
-			const compactedJson = compacted === frame ? json : stringifyJsonLine(compacted);
+			const compactedJson = compacted === target ? json : stringifyJsonLine(compacted);
 			if (serializedFrameBytes(compactedJson) > MAX_RPC_FRAME_BYTES) {
 				frames = encodeChunkedRpcFrames(compacted, compactedJson, `rpc-${++this.#chunkCounter}`);
 			} else {
-				singleFrame = `${compactedJson}\n`;
-				frames = [singleFrame];
+				frames = [`${compactedJson}\n`];
 			}
 		} else {
-			singleFrame = encodeRpcFrameFromJson(frame, json, this.#streamedMessages.length, this.#streamedMessages);
-			frames = [singleFrame];
+			frames = [
+				encodeRpcFrameFromJson(target, json, this.#streamedDigests.length, undefined, this.#streamedDigests),
+			];
 		}
-		if (!isRecord(frame)) return frames;
-		if (frame.type === "message_end") {
-			const snapshot =
-				this.#protocolVersion === 2 && Object.hasOwn(frame, "message")
-					? (encodedMessageSnapshot(json) ?? { message: jsonSnapshot(frame.message) })
-					: singleFrame !== undefined
-						? encodedMessageSnapshot(singleFrame)
-						: undefined;
-			if (snapshot) this.#streamedMessages.push(snapshot.message);
-		} else if (frame.type === "agent_end" && frame.willContinue !== true) this.#streamedMessages = [];
+		if (!isRecord(target)) return frames;
+		if (target.type === "message_end") {
+			if (messageEndDigest) {
+				const shrunk =
+					this.#protocolVersion === 1
+						? exceedsSingleFrame
+						: Buffer.byteLength(json, "utf8") > MAX_RPC_REASSEMBLED_BYTES;
+				this.#streamedDigests.push(shrunk ? { ...messageEndDigest, shrunk: true } : messageEndDigest);
+			}
+		} else if (target.type === "agent_end" && target.willContinue !== true) {
+			this.#streamedDigests = [];
+		}
 		return frames;
 	}
 

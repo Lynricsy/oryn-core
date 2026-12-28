@@ -1160,3 +1160,139 @@ describe("buildRpcGuiThemes", () => {
 		expect(await buildRpcGuiThemes(stubSession())).toEqual({ themes: [] });
 	});
 });
+
+describe("concurrent plugin registry and setting mutations", () => {
+	it("atomicWriteJson handles parallel registry writes without ENOENT or leftover temp files", async () => {
+		spyMarketplacePaths();
+		const registryPath = marketplaceModule.getInstalledPluginsRegistryPath();
+		await Promise.all(
+			Array.from({ length: 16 }, (_, index) =>
+				marketplaceModule.writeInstalledPluginsRegistry(registryPath, {
+					version: 2,
+					plugins: {
+						[`plugin-${index}@catalog`]: [
+							{
+								scope: "user",
+								installPath: path.join(tmpRoot, `p-${index}`),
+								version: `1.0.${index}`,
+								installedAt: "2026-01-01T00:00:00.000Z",
+								lastUpdated: "2026-01-01T00:00:00.000Z",
+								enabled: true,
+							},
+						],
+					},
+				}),
+			),
+		);
+		const finalRegistry = await marketplaceModule.readInstalledPluginsRegistry(registryPath);
+		expect(finalRegistry.version).toBe(2);
+		expect(Object.keys(finalRegistry.plugins)).toHaveLength(1);
+		const leftovers = fs.readdirSync(path.dirname(registryPath)).filter(name => name.endsWith(".tmp"));
+		expect(leftovers).toEqual([]);
+	});
+
+	it("serializes parallel set_plugin_setting, set_plugin_features, and set_plugin_enabled RPC commands without lost updates", async () => {
+		const agentDir = path.join(tmpRoot, ".omp", "agent");
+		const pluginsDir = path.join(tmpRoot, ".omp", "plugins");
+		const nodeModules = path.join(pluginsDir, "node_modules");
+		const pluginDir = path.join(nodeModules, "concurrent-plugin");
+		fs.mkdirSync(agentDir, { recursive: true });
+		fs.mkdirSync(pluginDir, { recursive: true });
+		fs.writeFileSync(
+			path.join(pluginsDir, "package.json"),
+			JSON.stringify({ dependencies: { "concurrent-plugin": "1.0.0" } }),
+		);
+		fs.writeFileSync(
+			path.join(pluginDir, "package.json"),
+			JSON.stringify({
+				name: "concurrent-plugin",
+				version: "1.0.0",
+				omp: {
+					features: { alpha: { default: true }, beta: { default: false } },
+					settings: {
+						threshold: { type: "number", min: 0, max: 10 },
+						label: { type: "string" },
+					},
+				},
+			}),
+		);
+		fs.writeFileSync(
+			path.join(pluginsDir, "omp-plugins.lock.json"),
+			JSON.stringify({
+				plugins: { "concurrent-plugin": { version: "1.0.0", enabled: true, enabledFeatures: ["alpha"] } },
+				settings: { "concurrent-plugin": { threshold: 1, label: "initial" } },
+			}),
+		);
+		fs.writeFileSync(
+			path.join(agentDir, "settings.json"),
+			JSON.stringify({ enabledModels: ["__plugin_concurrency_test__"] }),
+		);
+
+		const childEnv: Record<string, string | undefined> = {
+			...Bun.env,
+			HOME: tmpRoot,
+			USERPROFILE: tmpRoot,
+			PI_CODING_AGENT_DIR: agentDir,
+			PI_NO_PTY: "1",
+			PI_NO_TITLE: "1",
+			NO_COLOR: "1",
+		};
+		delete childEnv.XDG_DATA_HOME;
+		delete childEnv.XDG_CONFIG_HOME;
+		delete childEnv.XDG_STATE_HOME;
+		delete childEnv.XDG_CACHE_HOME;
+
+		const cliPath = path.join(import.meta.dir, "..", "src", "cli.ts");
+		const child = Bun.spawn(["bun", cliPath, "--mode", "rpc"], {
+			cwd: tmpRoot,
+			env: childEnv,
+			stdin: "pipe",
+			stdout: "pipe",
+			stderr: "pipe",
+		});
+
+		try {
+			const commands = [
+				{ id: "p1", type: "set_plugin_setting", pluginId: "concurrent-plugin", key: "threshold", value: 8 },
+				{ id: "p2", type: "set_plugin_setting", pluginId: "concurrent-plugin", key: "label", value: "updated" },
+				{ id: "p3", type: "set_plugin_features", pluginId: "concurrent-plugin", features: ["beta"] },
+				{ id: "p4", type: "set_plugin_enabled", pluginId: "concurrent-plugin", enabled: false },
+			];
+			child.stdin.write(`${commands.map(cmd => JSON.stringify(cmd)).join("\n")}\n`);
+			await child.stdin.flush();
+
+			const seen = new Map<string, { success?: boolean; data?: unknown }>();
+			const decoder = new TextDecoder();
+			for await (const line of piUtils.readLines(child.stdout, AbortSignal.timeout(25_000))) {
+				const frame = JSON.parse(decoder.decode(line)) as {
+					type?: string;
+					id?: string;
+					success?: boolean;
+					data?: unknown;
+				};
+				if (frame.type === "response" && frame.id) {
+					seen.set(frame.id, frame);
+					if (seen.size === commands.length) break;
+				}
+			}
+
+			for (const cmd of commands) {
+				expect(seen.get(cmd.id)?.success).toBe(true);
+			}
+			const lock = JSON.parse(fs.readFileSync(path.join(pluginsDir, "omp-plugins.lock.json"), "utf-8"));
+			expect(lock.settings["concurrent-plugin"]).toEqual({ threshold: 8, label: "updated" });
+			expect(lock.plugins["concurrent-plugin"]).toMatchObject({
+				enabled: false,
+				enabledFeatures: ["beta"],
+			});
+		} finally {
+			try {
+				child.stdin.end();
+				child.kill("SIGTERM");
+			} catch {
+				// Already exited.
+			}
+			await child.exited;
+		}
+	}, 45_000);
+});

@@ -2,6 +2,7 @@
  * Session-event forwarding for RPC mode: stamps message lifecycle frames with a
  * `messageId` and applies the host's `set_event_filter` selection.
  */
+import type { AgentMessage } from "@oh-my-pi/pi-agent-core";
 import type { AssistantMessage, AssistantMessageEvent } from "@oh-my-pi/pi-ai";
 import type { AgentSessionEvent } from "../../session/agent-session";
 import { toWireEvent, type WireSessionEvent } from "../../session/loop-end-wire";
@@ -75,6 +76,26 @@ function toDelta(event: AssistantMessageEvent): RpcDeltaAssistantMessageEvent {
 	}
 }
 
+/** Projects a streaming `message_update` event to its O(1) delta form without duplicating accumulated snapshots. */
+export function projectMessageUpdateDelta<
+	T extends {
+		type: "message_update";
+		message: { role: AgentMessage["role"] };
+		assistantMessageEvent: AssistantMessageEvent;
+	},
+>(
+	frame: T,
+): Omit<T, "message" | "assistantMessageEvent"> & {
+	message: Pick<AgentMessage, "role">;
+	assistantMessageEvent: RpcDeltaAssistantMessageEvent;
+} {
+	return {
+		...frame,
+		message: { role: frame.message.role },
+		assistantMessageEvent: toDelta(frame.assistantMessageEvent),
+	};
+}
+
 /**
  * Writes session events to the RPC output. Message ids are assigned whether or
  * not the frame passes the filter, so changing the filter mid-message never
@@ -87,9 +108,11 @@ export class RpcSessionEventForwarder {
 	/** Ids of started, unfinished messages. External records (advisor cards, IRC) nest inside a streaming reply. */
 	#openMessageIds: string[] = [];
 	readonly #output: (frame: RpcProjectedSessionEventFrame) => void;
+	readonly #onRunStart?: () => void;
 
-	constructor(output: (frame: RpcProjectedSessionEventFrame) => void) {
+	constructor(output: (frame: RpcProjectedSessionEventFrame) => void, options?: { onRunStart?: () => void }) {
 		this.#output = output;
+		this.#onRunStart = options?.onRunStart;
 	}
 
 	/** Forward only the listed event types; `null` forwards everything. Returns the active selection. */
@@ -100,14 +123,11 @@ export class RpcSessionEventForwarder {
 	}
 
 	forward(event: AgentSessionEvent): void {
+		if (event.type === "agent_start") this.#onRunStart?.();
 		const frame = this.#stamp(toWireEvent(event));
 		if (this.#filter && !this.#filter.has(frame.type)) return;
 		if (frame.type === "message_update" && this.#messageUpdates === "delta") {
-			this.#output({
-				...frame,
-				message: { role: frame.message.role },
-				assistantMessageEvent: toDelta(frame.assistantMessageEvent),
-			});
+			this.#output(projectMessageUpdateDelta(frame));
 			return;
 		}
 		this.#output(frame);

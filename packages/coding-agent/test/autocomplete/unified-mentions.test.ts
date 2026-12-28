@@ -28,6 +28,7 @@ import {
 } from "../../src/autocomplete/mentions";
 import { type MentionMesh, PeerMentions } from "../../src/autocomplete/mentions/sources/agents";
 import { GithubMentionPart } from "../../src/autocomplete/mentions/sources/forge";
+import { GitRefsMentionPart } from "../../src/autocomplete/mentions/sources/vcs";
 import type { SlashCommand } from "../../src/autocomplete/autocomplete";
 import { createPromptActionAutocompleteProvider } from "../../src/autocomplete/prompt-actions";
 import * as ghCommon from "../../src/tools/gh-common";
@@ -428,6 +429,44 @@ describe("GithubMentionPart (the GitHub half of Git)", () => {
 		expect(inserts(part.querySync(ask("@git:#99")))).toEqual(["pr://99", "issue://99"]);
 		expect(inserts(part.querySync(ask("@git:pr:")))).toEqual([]);
 		expect(inserts(part.querySync(ask("@git:issue:")))).toEqual(["issue://12"]);
+	});
+});
+
+describe("GitRefsMentionPart (SWR behavior for non-VCS vs explicit VCS mentions)", () => {
+	afterEach(() => vi.restoreAllMocks());
+
+	it("triggers background SWR without awaiting statusPorcelain for general @file queries, and awaits for @git:", async () => {
+		const statusGate = Promise.withResolvers<string>();
+		let statusCalls = 0;
+		const fakeRepo = {
+			headSync: () => ({ kind: "branch", branch: "main", commit: "abc1234" }),
+			listBranches: async () => ["main", "feat/fast"],
+			logOnelines: async () => ["abc1234 initial commit"],
+			listTags: async () => ["v1.0.0"],
+			statusPorcelain: () => {
+				statusCalls++;
+				return statusGate.promise;
+			},
+			defaultBranch: async () => "main",
+		};
+		vi.spyOn(vcs, "git").mockReturnValue(fakeRepo as never);
+		const part = new GitRefsMentionPart(() => "/repo");
+
+		// General @query (syntaxLock !== "vcs") returns immediately without waiting on statusPorcelain.
+		const general = await part.queryAsync(ask("@main"), signal(), () => {});
+		expect(general).toBeNull();
+		expect(statusCalls).toBe(1);
+		expect(part.querySync(ask("@main")).loading).toBe(false);
+
+		// Explicit @git: query awaits the in-flight refresh so results are fresh.
+		expect(part.querySync(ask("@git:")).loading).toBe(true);
+		const explicitPromise = part.queryAsync(ask("@git:"), signal(), () => {});
+		statusGate.resolve(" M src/index.ts\n");
+		const explicit = await explicitPromise;
+		expect(explicit).not.toBeNull();
+		expect(explicit?.loading).toBe(false);
+		expect(inserts(explicit!)).toContain("git://branch/feat/fast");
+		expect(statusCalls).toBe(1);
 	});
 });
 

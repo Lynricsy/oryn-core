@@ -58,6 +58,31 @@ describe("get_model_roles", () => {
 		// A fallback chain names no single candidate.
 		expect(role(settings, "slow").selected).toBeUndefined();
 	});
+
+	test("queries getAvailable('all') only once across all roles", () => {
+		let availableCalls = 0;
+		const countingRegistry: ModelBrowserRegistry = {
+			getError: () => undefined,
+			getAvailable: scope => {
+				if (scope === "all") availableCalls++;
+				return models;
+			},
+			getAll: () => models,
+		};
+		const result = buildRpcModelRoles(Settings.isolated(), countingRegistry);
+		expect(result.roles.length).toBeGreaterThanOrEqual(16);
+		expect(availableCalls).toBe(1);
+
+		const deduped = buildRpcModelRoles(Settings.isolated(), countingRegistry, { deduplicatePools: true });
+		expect(Object.keys(deduped.candidatePools ?? {}).length).toBeGreaterThan(0);
+		expect(Object.keys(deduped.candidatePools ?? {}).length).toBeLessThan(deduped.roles.length);
+		for (const entry of deduped.roles) {
+			expect(entry.candidates).toEqual([]);
+			expect(entry.candidatePool).toBeDefined();
+			expect(deduped.candidatePools?.[entry.candidatePool!]).toBeDefined();
+		}
+		expect(JSON.stringify(deduped).length).toBeLessThan(JSON.stringify(result).length);
+	});
 });
 
 describe("set_model_role", () => {

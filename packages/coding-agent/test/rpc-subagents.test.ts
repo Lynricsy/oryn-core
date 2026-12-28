@@ -402,6 +402,54 @@ describe("RPC subagent registry", () => {
 		expect(a.frames).toEqual([]);
 		expect(b.frames).toHaveLength(1);
 	});
+
+	test("projects subagent message_update events to O(1) deltas when messageUpdates is set to delta", () => {
+		const frames: unknown[] = [];
+		const bus = new EventBus();
+		const registry = new RpcSubagentRegistry(bus, frame => frames.push(frame));
+		registry.setSubscriptionLevel("events");
+		registry.setMessageUpdates("delta");
+
+		const partial = {
+			role: "assistant",
+			content: [{ type: "text", text: "Hello subagent" }],
+			api: "openai-completions",
+			provider: "acme",
+			model: "m1",
+			usage: {
+				input: 1,
+				output: 2,
+				cacheRead: 0,
+				cacheWrite: 0,
+				totalTokens: 3,
+				cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
+			},
+			stopReason: "stop",
+			timestamp: 1,
+		};
+		bus.emit("task:subagent:event", {
+			id: "SubagentA",
+			event: {
+				type: "message_update",
+				message: partial,
+				assistantMessageEvent: { type: "text_delta", contentIndex: 0, delta: " subagent", partial },
+			},
+		});
+
+		expect(frames).toEqual([
+			{
+				type: "subagent_event",
+				payload: {
+					id: "SubagentA",
+					event: {
+						type: "message_update",
+						message: { role: "assistant" },
+						assistantMessageEvent: { type: "text_delta", contentIndex: 0, delta: " subagent" },
+					},
+				},
+			},
+		]);
+	});
 });
 
 describe("readRpcSubagentTranscript", () => {
@@ -446,6 +494,99 @@ describe("readRpcSubagentTranscript", () => {
 			entries: [],
 			messages: [],
 		});
+	});
+
+	test("omits raw entries when includeEntries is false while preserving messages and byte cursor", async () => {
+		const dir = tempDir();
+		const sessionFile = path.join(dir, "session-no-entries.jsonl");
+		const timestamp = "2026-06-09T00:00:00.000Z";
+		const lines = [
+			{ type: "session", id: "s1", timestamp, cwd: dir },
+			{
+				type: "message",
+				id: "m1",
+				parentId: null,
+				timestamp,
+				message: { role: "user", content: [{ type: "text", text: "alpha" }] },
+			},
+			{
+				type: "message",
+				id: "m2",
+				parentId: "m1",
+				timestamp,
+				message: { role: "user", content: [{ type: "text", text: "beta" }] },
+			},
+		]
+			.map(entry => `${JSON.stringify(entry)}\n`)
+			.join("");
+		await Bun.write(sessionFile, lines);
+
+		const result = await readRpcSubagentTranscript(sessionFile, 0, { includeEntries: false });
+		expect(result.entries).toEqual([]);
+		expect(result.messages).toHaveLength(2);
+		expect(result.nextByte).toBe(Buffer.byteLength(lines, "utf8"));
+		expect(result.hasMore).toBeUndefined();
+	});
+
+	test("paginates multi-byte JSONL across maxBytes chunks and always advances oversized lines", async () => {
+		const dir = tempDir();
+		const sessionFile = path.join(dir, "session-paged.jsonl");
+		const timestamp = "2026-06-09T00:00:00.000Z";
+		const records = [
+			{ type: "session", id: "s1", timestamp, cwd: dir },
+			{
+				type: "message",
+				id: "m1",
+				parentId: null,
+				timestamp,
+				message: { role: "user", content: [{ type: "text", text: "你好世界 🚀 first" }] },
+			},
+			{
+				type: "message",
+				id: "m2",
+				parentId: "m1",
+				timestamp,
+				// Oversized single line exceeding maxBytes to verify forward scan never stalls.
+				message: { role: "user", content: [{ type: "text", text: `巨型消息:${"中".repeat(200)}` }] },
+			},
+			{
+				type: "message",
+				id: "m3",
+				parentId: "m2",
+				timestamp,
+				message: { role: "user", content: [{ type: "text", text: "final line ✅" }] },
+			},
+		];
+		const raw = records.map(entry => `${JSON.stringify(entry)}\n`).join("");
+		const totalSize = Buffer.byteLength(raw, "utf8");
+		// Append an incomplete trailing fragment to ensure bounded pagination terminates cleanly.
+		await Bun.write(sessionFile, `${raw}{"type":"message","partial":`);
+
+		const collectedTexts: string[] = [];
+		let fromByte = 0;
+		let chunks = 0;
+		while (true) {
+			const page = await readRpcSubagentTranscript(sessionFile, fromByte, {
+				includeEntries: false,
+				maxBytes: 180,
+			});
+			chunks++;
+			expect(page.entries).toEqual([]);
+			expect(page.reset).toBe(false);
+			for (const msg of page.messages) {
+				if (msg.role === "user" && Array.isArray(msg.content) && msg.content[0]?.type === "text") {
+					collectedTexts.push(msg.content[0].text);
+				}
+			}
+			expect(page.nextByte).toBeGreaterThanOrEqual(fromByte);
+			fromByte = page.nextByte;
+			if (!page.hasMore) break;
+			if (chunks > 20) throw new Error("Pagination did not terminate");
+		}
+
+		expect(chunks).toBeGreaterThan(2);
+		expect(fromByte).toBe(totalSize);
+		expect(collectedTexts).toEqual(["你好世界 🚀 first", `巨型消息:${"中".repeat(200)}`, "final line ✅"]);
 	});
 });
 

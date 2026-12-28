@@ -166,7 +166,18 @@ export const rpcCommands: readonly RpcCommandSpec[] = [
 		result: "OpenSessionResult",
 	},
 
-	{ name: "get_state", doc: "Snapshot the session state.", result: "SessionState" },
+	{
+		name: "get_state",
+		doc: "Snapshot the session state.",
+		params: {
+			"includeDump?": doc(
+				"boolean",
+				"Include `systemPrompt` and `dumpTools` for `/dump`-style inspection; omitted by default.",
+			),
+		},
+		result: "SessionState",
+		clientOmit: ["includeDump"],
+	},
 	{
 		name: "set_fast_mode",
 		doc: "Set Fast or, when the model supports it, Ultrafast serving for the session.",
@@ -276,7 +287,13 @@ export const rpcCommands: readonly RpcCommandSpec[] = [
 	{
 		name: "get_subagent_messages",
 		doc: "Read a subagent transcript by id or registered session file (`subagentId` wins).",
-		params: { "subagentId?": "string", "sessionFile?": "string", "fromByte?": "number.integer" },
+		params: {
+			"subagentId?": "string",
+			"sessionFile?": "string",
+			"fromByte?": "number.integer",
+			"includeEntries?": "boolean",
+			"maxBytes?": "number.integer",
+		},
 		result: "SubagentMessages",
 	},
 	{
@@ -626,8 +643,16 @@ export const rpcCommands: readonly RpcCommandSpec[] = [
 	{
 		name: "get_messages_page",
 		doc: "One stable page of messages.",
-		params: { "cursor?": "string", "limit?": "number.integer" },
+		params: {
+			"cursor?": "string",
+			"limit?": "number.integer",
+			"tail?": doc(
+				"boolean",
+				"Start from the end of the snapshot and return the last page of messages in chronological order.",
+			),
+		},
 		result: "MessagesPage",
+		clientOmit: ["tail"],
 	},
 
 	{

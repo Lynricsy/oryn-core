@@ -1,7 +1,8 @@
-import { expect, test } from "bun:test";
+import { expect, spyOn, test } from "bun:test";
 import * as fs from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
+import * as vcs from "@oh-my-pi/pi-natives/vcs";
 import { $ } from "bun";
 import { getRpcGitChanges, getRpcGitDiff } from "../src/modes/rpc/rpc-git-diff";
 
@@ -20,6 +21,7 @@ test("repository diff reports final contents, renames, binary, deletion and untr
 		await $`git add a.txt`.cwd(root).quiet();
 		await Bun.write(path.join(root, "a.txt"), "original\n");
 		expect((await getRpcGitChanges(root)).files.map(file => file.path)).not.toContain("a.txt");
+		await expect(getRpcGitDiff(root, "a.txt")).rejects.toThrow("no longer");
 		await Bun.write(path.join(root, "a.txt"), "final\n");
 		await fs.rm(path.join(root, "delete.txt"));
 		await $`git mv rename.txt renamed.txt`.cwd(root).quiet();
@@ -73,5 +75,61 @@ test("repository diff reads files in a checkout opened through a symlinked path"
 		expect(diff.diff).toContain("+final");
 	} finally {
 		await fs.rm(temporary, { recursive: true, force: true });
+	}
+});
+
+test("skips repo.changedFiles for unambiguous single-sided changes and avoids double literal pathspecs on ambiguous entries", async () => {
+	const temporary = await fs.mkdtemp(path.join(os.tmpdir(), "omp-git-diff-fast-"));
+	const root = await fs.realpath(temporary);
+	try {
+		await $`git init -b main`.cwd(root).quiet();
+		await Bun.write(path.join(root, "a.txt"), "one\n");
+		await Bun.write(path.join(root, "b.txt"), "two\n");
+		await $`git add .`.cwd(root).quiet();
+		await $`git -c user.name=Test -c user.email=test@example.test commit -m initial`.cwd(root).quiet();
+
+		// Unambiguous unstaged edit (` M`) + untracked file (`??`): changedFiles must not be called.
+		await Bun.write(path.join(root, "a.txt"), "one-edited\n");
+		await Bun.write(path.join(root, "untracked.txt"), "hi\n");
+		const repo = vcs.git(root);
+		if (!repo) throw new Error("Expected git repo");
+		const gitSpy = spyOn(vcs, "git").mockReturnValue(repo);
+		const changedSpy = spyOn(repo, "changedFiles");
+		try {
+			const changes = await getRpcGitChanges(root);
+			expect(changes.files.map(file => file.path).sort()).toEqual(["a.txt", "untracked.txt"]);
+			expect(changedSpy).toHaveBeenCalledTimes(0);
+
+			const diff = await getRpcGitDiff(root, "a.txt");
+			expect(diff.diff).toContain("+one-edited");
+			expect(changedSpy).toHaveBeenCalledTimes(0);
+
+			// Ambiguous entry (`MM` on b.txt that cancels back to HEAD): changedFiles runs with `{ base }` only (no `files` pathspec).
+			await Bun.write(path.join(root, "b.txt"), "two-staged\n");
+			await $`git add b.txt`.cwd(root).quiet();
+			await Bun.write(path.join(root, "b.txt"), "two\n");
+			const afterAmbiguous = await getRpcGitChanges(root);
+			expect(afterAmbiguous.files.map(file => file.path).sort()).toEqual(["a.txt", "untracked.txt"]);
+			expect(afterAmbiguous.base).toBeString();
+			expect(changedSpy).toHaveBeenCalledTimes(1);
+			expect(changedSpy.mock.calls[0]?.[0]).toEqual({ base: afterAmbiguous.base ?? undefined });
+
+			// getRpcGitDiff on cancelled-out ambiguous entry also queries changedFiles({ base }) without `files`.
+			await expect(getRpcGitDiff(root, "b.txt")).rejects.toThrow("no longer");
+			expect(changedSpy).toHaveBeenCalledTimes(2);
+			expect(changedSpy.mock.calls[1]?.[0]).toEqual({ base: afterAmbiguous.base ?? undefined });
+
+			// Ambiguous entry (`MM`) with real net change is reported and diffed cleanly.
+			await Bun.write(path.join(root, "b.txt"), "two-final\n");
+			const withNetChange = await getRpcGitChanges(root);
+			expect(withNetChange.files.map(file => file.path).sort()).toEqual(["a.txt", "b.txt", "untracked.txt"]);
+			const netDiff = await getRpcGitDiff(root, "b.txt");
+			expect(netDiff.diff).toContain("+two-final");
+		} finally {
+			changedSpy.mockRestore();
+			gitSpy.mockRestore();
+		}
+	} finally {
+		await fs.rm(root, { recursive: true, force: true });
 	}
 });
