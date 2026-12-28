@@ -422,6 +422,35 @@ describe("RPC 19.8.1 helpers", () => {
 		expect(openrouterIdx).toBeGreaterThan(stencilIdx);
 	});
 
+	test("buildRpcProvidersResult reuses precomputedModels without calling getAvailableModels", () => {
+		let calls = 0;
+		const session = {
+			sessionId: "sess-providers-precomputed",
+			settings: Settings.isolated(),
+			getAvailableModels: () => {
+				calls++;
+				return [];
+			},
+			modelRegistry: {
+				getProviderBaseUrl: () => undefined,
+				authStorage: {
+					credentials: { list: () => [] },
+					keys: { source: () => undefined },
+					oauth: { identity: () => undefined },
+				},
+			},
+		};
+		const { providers } = buildRpcProvidersResult(
+			session as never,
+			[
+				{ provider: "openrouter", id: "m1" },
+				{ provider: "openrouter", id: "m2" },
+			] as never,
+		);
+		expect(calls).toBe(0);
+		expect(providers.find(p => p.id === "openrouter")?.modelCount).toBe(2);
+	});
+
 	test("sanitizeRpcAudios validates audio attachments and strips untrusted sourcePath", () => {
 		expect(sanitizeRpcAudios(undefined)).toBeUndefined();
 		expect(sanitizeRpcAudios([])).toBeUndefined();

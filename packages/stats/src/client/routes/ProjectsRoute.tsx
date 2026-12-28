@@ -107,7 +107,7 @@ export function ProjectsRoute({ active, range }: ProjectsRouteProps) {
 							/>
 							<Stat
 								label="Cache rate"
-								title="Cache reads ÷ (uncached input + cache reads), across every folder"
+								title="Cache reads ÷ (uncached input + cache reads + cache writes), across every folder"
 								value={formatPercent(view.cacheRate)}
 							/>
 						</StatGrid>
@@ -272,7 +272,7 @@ function folderColumns(maxRequests: number, maxCost: number): Column<FolderRowVi
 		{
 			key: "cacheRate",
 			header: "Cache rate",
-			title: "Cache reads ÷ (uncached input + cache reads)",
+			title: "Cache reads ÷ (uncached input + cache reads + cache writes)",
 			align: "right",
 			sort: row => row.cacheRate,
 			render: row => <span className="num">{formatPercent(row.cacheRate)}</span>,

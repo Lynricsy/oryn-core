@@ -521,6 +521,7 @@ export const BUILTIN_SESSION_SLASH_COMMANDS: ReadonlyArray<SlashCommandSpec> = [
 			} catch (err) {
 				return usage(`Failed to start a new session: ${errorMessage(err)}`, runtime);
 			}
+			await runtime.notifyTitleChanged?.();
 			try {
 				// `drop` only logs a failed delete; retry here to report it (ENOENT is success).
 				await sessionManager.dropSession(sessionFile);

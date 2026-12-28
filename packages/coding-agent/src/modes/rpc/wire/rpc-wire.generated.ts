@@ -55,16 +55,40 @@ export interface ImageContent {
 	providerFile?: Record<string, unknown>;
 }
 
+export interface AudioFormat {
+	type: string;
+	sampleRate?: number;
+}
+
 /** Inline audio attachment carried in user or tool-result messages. */
 export interface AudioContent {
 	type: "audio";
 	/** Base64-encoded audio bytes. */
 	data: string;
 	mimeType: string;
-	format?: string;
-	sampleRate?: number;
+	format?: AudioFormat;
 	durationSeconds?: number;
 	sourcePath?: string;
+}
+
+export interface VideoReferenceMetadata {
+	durationSeconds?: number;
+	width?: number;
+	height?: number;
+	sourceFps?: number;
+	hasAudio?: boolean;
+	fileSize?: number;
+}
+
+/** Video reference attachment carried in user or tool-result messages. */
+export interface VideoReferenceContent {
+	type: "video";
+	videoId: string;
+	sourcePath: string;
+	mimeType: string;
+	preview?: ImageContent;
+	data?: string;
+	metadata?: VideoReferenceMetadata;
 }
 
 export interface ToolCall {
@@ -91,7 +115,7 @@ export interface AnthropicServerToolContent {
 	block: Record<string, unknown>;
 }
 
-export type UserContent = TextContent | ImageContent | AudioContent;
+export type UserContent = TextContent | ImageContent | AudioContent | VideoReferenceContent;
 
 /** Message content: plain text or content blocks. */
 export type MessageContent = string | UserContent[];
@@ -266,6 +290,8 @@ export interface FileMentionItem {
 	byteSize?: number;
 	skippedReason?: "tooLarge" | "binary";
 	image?: ImageContent;
+	audio?: AudioContent;
+	video?: VideoReferenceContent;
 }
 
 export interface FileMentionMessage {
@@ -413,6 +439,7 @@ export interface ModelInfo {
 	preferWebsockets?: boolean;
 	contextPromotionTarget?: string;
 	priority?: number;
+	supportsDoses?: boolean;
 	thinking?: ThinkingConfig;
 	compat?: Record<string, unknown>;
 }
@@ -1046,6 +1073,8 @@ export interface SubagentMessages {
 	reset: boolean;
 	entries: Record<string, unknown>[];
 	messages: AgentMessage[];
+	/** True when `maxBytes` bounded the read and more bytes remain in the file. */
+	hasMore?: boolean;
 }
 
 /** Side-question turn lifecycle; `interrupted` marks a turn whose process died while it ran. */
@@ -2196,6 +2225,11 @@ export interface OpenSessionParams {
 	thinkingLevel?: ThinkingLevel;
 }
 
+export interface GetStateParams {
+	/** Include `systemPrompt` and `dumpTools` for `/dump`-style inspection; omitted by default. */
+	includeDump?: boolean;
+}
+
 export interface SetFastModeParams {
 	enabled: boolean;
 	ultrafast?: boolean;
@@ -2299,6 +2333,8 @@ export interface GetSubagentMessagesParams {
 	subagentId?: string;
 	sessionFile?: string;
 	fromByte?: number;
+	includeEntries?: boolean;
+	maxBytes?: number;
 }
 
 export interface CancelSubagentParams {
@@ -2631,6 +2667,8 @@ export interface GetMessagesResult {
 export interface GetMessagesPageParams {
 	cursor?: string;
 	limit?: number;
+	/** Start from the end of the snapshot and return the last page of messages in chronological order. */
+	tail?: boolean;
 }
 
 export interface GetLoginProvidersResult {
@@ -2742,7 +2780,7 @@ export interface RpcWireCommands {
 	new_session: { params: NewSessionParams; result: CancellationResult };
 	clear_context: { params: undefined; result: ClearContextResult };
 	open_session: { params: OpenSessionParams; result: OpenSessionResult };
-	get_state: { params: undefined; result: SessionState };
+	get_state: { params: GetStateParams; result: SessionState };
 	set_fast_mode: { params: SetFastModeParams; result: FastModeResult };
 	set_ultrafast_mode: { params: SetUltrafastModeParams; result: FastModeResult };
 	set_slow_mode: { params: SetSlowModeParams; result: SetSlowModeResult };

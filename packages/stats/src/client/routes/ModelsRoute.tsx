@@ -381,7 +381,7 @@ function buildModelColumns(view: ModelsView, expandedKey: string | null, bucketW
 		{
 			key: "cache",
 			header: "Cache rate",
-			title: "Cache reads ÷ (uncached input + cache reads)",
+			title: "Cache reads ÷ (uncached input + cache reads + cache writes)",
 			align: "right",
 			sort: row => row.cacheRate,
 			render: row => <span className="num">{formatPercent(row.cacheRate)}</span>,

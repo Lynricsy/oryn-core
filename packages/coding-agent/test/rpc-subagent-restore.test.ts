@@ -181,6 +181,27 @@ describe("readPersistedSubagents", () => {
 			["Helper", "Lead", "call-child"],
 		]);
 	});
+
+	test("reuses in-memory parent entries without reading the root session file from disk", async () => {
+		const dir = tempDir();
+		// Root file is deliberately NOT written to disk — proves `initialEntries` avoids re-reading it.
+		const unpersistedRoot = path.join(dir, "in-memory-root.jsonl");
+		writeSession(path.join(dir, "in-memory-root", "FastChild.jsonl"), [
+			{ type: "model_change", id: "m1", parentId: null, timestamp: at(2), model: "mock/fast" },
+		]);
+
+		const rows = await readPersistedSubagents(unpersistedRoot, 256, [
+			taskCall("call-mem", 1),
+			taskResult("call-mem", 3, { results: [{ ...spawned("FastChild", 0), exitCode: 0 }] }),
+		]);
+
+		expect(rows).toHaveLength(1);
+		expect(rows[0]).toMatchObject({
+			id: "FastChild",
+			status: "completed",
+			sessionFile: path.join(dir, "in-memory-root", "FastChild.jsonl"),
+		});
+	});
 });
 
 describe("RpcSubagentRegistry saved agents", () => {

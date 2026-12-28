@@ -227,4 +227,44 @@ describe("rpc-pr", () => {
 		} as never);
 		expect(await checkoutRpcPr(stubSession(), { number: 42 })).toEqual({ path: "/wt/42-deadbeef", branch: "pr-42" });
 	});
+
+	it("deduplicates concurrent gh repo view calls and caches per remote signature", async () => {
+		let remoteUrl = "https://github.com/acme/widgets.git";
+		const repository = {
+			...mockGithubRepo(),
+			remoteList: vi.fn(async () => ["origin"]),
+			remoteUrl: vi.fn(async () => remoteUrl),
+		};
+		vi.spyOn(vcs, "git").mockReturnValue(repository as never);
+		let repoViewCalls = 0;
+		vi.spyOn(github, "json").mockImplementation(async (_cwd, args) => {
+			if (args[0] === "repo" && args[1] === "view") {
+				repoViewCalls++;
+				await Bun.sleep(15);
+				return {
+					nameWithOwner: remoteUrl.includes("fork") ? "fork/widgets" : "acme/widgets",
+					defaultBranchRef: { name: "main" },
+				};
+			}
+			throw new Error(`unexpected gh call: ${args.join(" ")}`);
+		});
+
+		const [first, second] = await Promise.all([buildRpcPrRepo(stubSession()), buildRpcPrRepo(stubSession())]);
+		expect(first).toEqual({ available: true, repo: "acme/widgets", defaultBranch: "main" });
+		expect(second).toEqual(first);
+		expect(repoViewCalls).toBe(1);
+
+		// Subsequent call with unchanged remote hits TTL cache.
+		expect(await buildRpcPrRepo(stubSession())).toEqual(first);
+		expect(repoViewCalls).toBe(1);
+
+		// Changing git remote URL invalidates the cache key immediately.
+		remoteUrl = "https://github.com/fork/widgets.git";
+		expect(await buildRpcPrRepo(stubSession())).toEqual({
+			available: true,
+			repo: "fork/widgets",
+			defaultBranch: "main",
+		});
+		expect(repoViewCalls).toBe(2);
+	});
 });

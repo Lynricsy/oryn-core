@@ -524,6 +524,7 @@ import { computeSessionContextBreakdownWithSavings } from "./context-usage-runti
 import { COST_GATE_NOTICE_SOURCE, type CostCapRefusal, CostGate, type CostGateApi } from "./cost-gate";
 import { recordCredentialPin, seedCredentialPins } from "./credential-pin";
 import { isDateCwdReminderControl } from "./date-cwd-reminder";
+import type { SentImages } from "./sent-images";
 import { EvalRunner, type EvalRunnerHost, type PythonExecuteOptions } from "./eval-runner";
 import {
 	collectPendingToolCalls,
@@ -621,7 +622,7 @@ import {
 	toRestoredQueuedMessage,
 } from "./queued-messages";
 import { checkCodexBalance, logResetSpend, readResetMarker, resetLockPath, withResetFence } from "./reset-fence";
-import type { ServingModel } from "./retry-fallback-chains";
+import type { PreferredModel, ServingModel } from "./retry-fallback-chains";
 import {
 	type AdvisorCatchupOptions,
 	type AdvisorStats,
@@ -1815,6 +1816,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	/** `message_end` commits queued and not yet written; a run does not end while any remain. */
 	#messageEndPersistenceInFlight = 0;
 	#pendingMessageEndPersistence = new Map<string, Promise<void>>();
+	#sentImages: SentImages | undefined;
 	/** {@link #branchMessagesByKey}'s index of `branch` up to `scanned`, valid for one body revision. */
 	#branchMessageIndex:
 		| {
@@ -3898,6 +3900,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			agentKind: () => this.#agentKind,
 			getJudge: (purpose, settingsOverride) => this.#extensionRunner?.getJudge(purpose, settingsOverride),
 		};
+		this.#sentImages = config.sentImages;
 		const sharedTransformProviderContext = config.transformProviderContext;
 		this.#advisors = new SessionAdvisors(advisorsHost, {
 			enabled: cfgAdvisorEnabled.get(this.settings),
@@ -5917,8 +5920,15 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	#queueMessageEndPersistence(message: AgentMessage, promptGeneration: number): Promise<void> {
 		const key = sessionMessagePersistenceKey(message);
 		this.#messageEndPersistenceInFlight++;
+		// Before the reply, so a move onto it keeps what its request left out. A reply without content records nothing:
+		// its request may never have gone out, and a retry evicts the same images again.
+		const recordEvictions =
+			message.role === "assistant" && message.content.length > 0 ? this.#sentImages?.takePending() : undefined;
 		const pending = this.#messageEndPersistenceTail
-			.then(() => this.#persistMessageEnd(message, promptGeneration))
+			.then(() => {
+				if (this.#promptGeneration === promptGeneration) recordEvictions?.();
+				return this.#persistMessageEnd(message, promptGeneration);
+			})
 			.finally(() => {
 				this.#messageEndPersistenceInFlight--;
 				if (key !== undefined && this.#pendingMessageEndPersistence.get(key) === pending) {
@@ -6473,7 +6483,21 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		// providers never report `duration` (gitlab-duo) or stamp `timestamp` at
 		// request start. Persisted with the message and read on rebuild.
 		if (event.type === "message_end" && event.message.role === "assistant") {
-			event.message.completedAt = Date.now();
+			const completedAt = Date.now();
+			event.message.completedAt = completedAt;
+			const stateMessages = this.agent.state.messages;
+			for (let i = stateMessages.length - 1; i >= 0; i--) {
+				const candidate = stateMessages[i];
+				if (
+					candidate &&
+					candidate.role === "assistant" &&
+					candidate.timestamp === event.message.timestamp &&
+					candidate.completedAt === undefined
+				) {
+					candidate.completedAt = completedAt;
+					break;
+				}
+			}
 			this.requests.finish(event.message);
 			// The reply (or its error) settled: the branch's observation of it decides warmth from here.
 			this.#replyPendingFor = undefined;
@@ -9674,6 +9698,10 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		return this.#recovery.retryFallbackPrimary();
 	}
 
+	/** The model a usage fallback stands in for while the session runs that fallback. */
+	get preferredModel(): PreferredModel | undefined {
+		return this.#recovery.preferredModel;
+	}
 	/** Install the interactive decision surface for reserve-triggered model changes; it waits for the user mid-turn. */
 	setUsageFallbackConfirmer(confirmer: UsageFallbackConfirmer | undefined): void {
 		this.#usageFallbackConfirmer = confirmer
@@ -12781,6 +12809,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 						? getEditStore(this.#evalToolSession)
 						: (this.editStore ??= new EditStore()),
 					keepMediaFile: (absolutePath, kind) => persistSessionMediaFile(absolutePath, kind, this.sessionManager),
+					onMediaSkipped: message => this.emitNotice("warning", message, "media"),
 					signal: setupAbort.signal,
 				});
 				// Attached-file images follow images.noAutoResize for the WebP pass too; other payloads keep the cap.
@@ -16266,6 +16295,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				// conversation's advisor spend is retired with it. Clearing at the commit
 				// point keeps the status line honest even if a later step below throws.
 				this.#advisors.clearCost();
+				this.#recovery.clearActiveUsageFallback();
 				sessionTransitioned = true;
 			} finally {
 				await this.#finishBashTransition(bashTransition, sessionTransitioned);
@@ -17286,6 +17316,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		if (!checkpointState) {
 			return;
 		}
+		const keepEvictions = this.#sentImages?.holdEvictions();
 		this.#bash.withBranchTransition(() => {
 			try {
 				this.sessionManager.branchWithSummary(checkpointState.checkpointEntryId, report, {
@@ -17312,6 +17343,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			details,
 			"agent",
 		);
+		// After the report, which model context pairs with the summary right before it.
+		keepEvictions?.();
 		// Rewind cuts the exploration branch, but sibling calls in this tool batch
 		// have already run. Reparent their calls and results together so the next
 		// provider turn (and a resumed session) can see their completed work.
@@ -18979,6 +19012,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				await this.#memory.resetContextForNewTranscript();
 			}
 			// The switch has committed: a rolled-back one must not write the target's journal.
+			if (switchingToDifferentSession) this.#recovery.clearActiveRetryFallback();
 			this.#persistRebuiltEvalStateContext(this.agent.state.messages);
 			if (switchingToDifferentSession || didReloadConversationChange) {
 				this.#clearSessionScopedToolState({ sameSession: !switchingToDifferentSession });

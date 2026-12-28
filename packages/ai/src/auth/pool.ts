@@ -125,6 +125,8 @@ export class CredentialPool implements CredentialsApi {
 	#generation = 1;
 	#generationListeners: Set<(generation: number) => void> = new Set();
 	#closed = false;
+	/** Serializes async credential mutations and reloads so interleaved writes never clobber cache state. */
+	#mutationChain: Promise<unknown> = Promise.resolve();
 	/** The reload a {@link CredentialPool.poll} started for an external commit, joined by concurrent polls. */
 	#externalReload: Promise<boolean> | undefined;
 
@@ -156,15 +158,23 @@ export class CredentialPool implements CredentialsApi {
 		this.#options.onReset(provider);
 	}
 
+	#serialize<T>(work: () => Promise<T>): Promise<T> {
+		const result = this.#mutationChain.then(work, work);
+		this.#mutationChain = result.catch(() => {});
+		return result;
+	}
+
 	/** Persist a login-entered API key. */
 	async storeLoginApiKey(provider: string, key: string): Promise<void> {
-		const credential: ApiKeyCredential = { type: "api_key", key, source: "login" };
-		const stored = await this.#store.upsertAuthCredential(provider, credential);
-		this.replace(
-			provider,
-			stored.map(entry => ({ id: entry.id, credential: entry.credential })),
-		);
-		this.reset(provider);
+		return this.#serialize(async () => {
+			const credential: ApiKeyCredential = { type: "api_key", key, source: "login" };
+			const stored = await this.#store.upsertAuthCredential(provider, credential);
+			this.replace(
+				provider,
+				stored.map(entry => ({ id: entry.id, credential: entry.credential })),
+			);
+			this.reset(provider);
+		});
 	}
 
 	/**
@@ -312,6 +322,10 @@ export class CredentialPool implements CredentialsApi {
 	 * Reload credentials from storage.
 	 */
 	async reload(): Promise<void> {
+		return this.#serialize(() => this.#reloadUnlocked());
+	}
+
+	async #reloadUnlocked(): Promise<void> {
 		let records: StoredAuthCredential[];
 		try {
 			records = this.#store.listAuthCredentials();
@@ -632,18 +646,20 @@ export class CredentialPool implements CredentialsApi {
 	 * Set credential for a provider.
 	 */
 	async set(provider: string, credential: AuthCredentialEntry): Promise<void> {
-		const normalized = Array.isArray(credential) ? credential : [credential];
-		const deduped = this.dedupe(provider, normalized);
-		this.#options.policies.validateFor(provider, deduped);
-		const stored = await this.#store.replaceAuthCredentials(provider, deduped);
-		this.replace(
-			provider,
-			stored.map(record => ({
-				id: record.id,
-				credential: record.credential,
-			})),
-		);
-		this.reset(provider);
+		return this.#serialize(async () => {
+			const normalized = Array.isArray(credential) ? credential : [credential];
+			const deduped = this.dedupe(provider, normalized);
+			this.#options.policies.validateFor(provider, deduped);
+			const stored = await this.#store.replaceAuthCredentials(provider, deduped);
+			this.replace(
+				provider,
+				stored.map(record => ({
+					id: record.id,
+					credential: record.credential,
+				})),
+			);
+			this.reset(provider);
+		});
 	}
 
 	/**
@@ -675,23 +691,25 @@ export class CredentialPool implements CredentialsApi {
 
 	/** Store an interactively logged-in OAuth credential; resolves with the row id now holding it. */
 	async upsertOAuth(provider: string, credential: OAuthCredential): Promise<number | undefined> {
-		const prospectiveCredentials = this.dedupe(provider, [
-			...this.#store.listAuthCredentials(provider).map(entry => entry.credential),
-			credential,
-		]);
-		this.#options.policies.validateFor(provider, prospectiveCredentials);
-		const stored = await this.#store.upsertAuthCredential(provider, credential);
-		this.#options.policies.validateFor(
-			provider,
-			stored.map(entry => entry.credential),
-		);
-		this.replace(
-			provider,
-			stored.map(entry => ({ id: entry.id, credential: entry.credential })),
-		);
-		this.reset(provider);
-		return stored.find(entry => entry.credential.type === "oauth" && entry.credential.access === credential.access)
-			?.id;
+		return this.#serialize(async () => {
+			const prospectiveCredentials = this.dedupe(provider, [
+				...this.#store.listAuthCredentials(provider).map(entry => entry.credential),
+				credential,
+			]);
+			this.#options.policies.validateFor(provider, prospectiveCredentials);
+			const stored = await this.#store.upsertAuthCredential(provider, credential);
+			this.#options.policies.validateFor(
+				provider,
+				stored.map(entry => entry.credential),
+			);
+			this.replace(
+				provider,
+				stored.map(entry => ({ id: entry.id, credential: entry.credential })),
+			);
+			this.reset(provider);
+			return stored.find(entry => entry.credential.type === "oauth" && entry.credential.access === credential.access)
+				?.id;
+		});
 	}
 
 	setSource(provider: string, source: CredentialSource): void {
@@ -706,24 +724,26 @@ export class CredentialPool implements CredentialsApi {
 	 * Remove credential for a provider.
 	 */
 	async remove(provider: string): Promise<void> {
-		await this.#store.deleteAuthCredentials(provider, "deleted by user");
-		this.replace(provider, []);
-		this.reset(provider);
+		return this.#serialize(async () => {
+			await this.#store.deleteAuthCredentials(provider, "deleted by user");
+			this.replace(provider, []);
+			this.reset(provider);
+		});
 	}
 
 	/**
 	 * Remove one stored credential for a provider.
 	 */
 	async removeById(provider: string, credentialId: number): Promise<boolean> {
-		const entries = this.entries(provider);
-		const index = entries.findIndex(entry => entry.id === credentialId);
-		if (index === -1) return false;
-		const remainingEntries = entries.filter((_entry, entryIndex) => entryIndex !== index);
-		const deleted = await this.#store.deleteAuthCredential(credentialId, "deleted by user");
-		if (!deleted) return false;
-		this.replace(provider, remainingEntries);
-		this.reset(provider);
-		return true;
+		return this.#serialize(async () => {
+			if (!this.entries(provider).some(entry => entry.id === credentialId)) return false;
+			const deleted = await this.#store.deleteAuthCredential(credentialId, "deleted by user");
+			if (!deleted) return false;
+			const remainingEntries = this.entries(provider).filter(entry => entry.id !== credentialId);
+			this.replace(provider, remainingEntries);
+			this.reset(provider);
+			return true;
+		});
 	}
 
 	/**
@@ -824,8 +844,10 @@ export class CredentialPool implements CredentialsApi {
 	 * disk-cached snapshot cannot misattribute fresh reports.
 	 */
 	async revalidate(): Promise<void> {
-		if (this.#store.refreshSnapshot) await this.#store.refreshSnapshot();
-		await this.reload();
+		return this.#serialize(async () => {
+			if (this.#store.refreshSnapshot) await this.#store.refreshSnapshot();
+			await this.#reloadUnlocked();
+		});
 	}
 
 	/**
@@ -834,18 +856,20 @@ export class CredentialPool implements CredentialsApi {
 	 * `POST /v1/credential/:id/disable`. Returns `false` when no such row exists.
 	 */
 	async disable(id: number, disabledCause: string): Promise<boolean> {
-		this.#syncPause();
-		for (const [provider, entries] of this.#data) {
-			const index = entries.findIndex(entry => entry.id === id);
-			if (index === -1) continue;
-			if (!(await this.#store.deleteAuthCredential(id, disabledCause))) return false;
-			const next = entries.filter((_value, idx) => idx !== index);
-			this.replace(provider, next);
-			this.reset(provider);
-			this.emitDisabled(credentialDisabledEvent(provider, entries[index]!, disabledCause));
-			return true;
-		}
-		return false;
+		return this.#serialize(async () => {
+			this.#syncPause();
+			for (const [provider, entries] of this.#data) {
+				const target = entries.find(entry => entry.id === id);
+				if (!target) continue;
+				if (!(await this.#store.deleteAuthCredential(id, disabledCause))) return false;
+				const next = this.entries(provider).filter(entry => entry.id !== id);
+				this.replace(provider, next);
+				this.reset(provider);
+				this.emitDisabled(credentialDisabledEvent(provider, target, disabledCause));
+				return true;
+			}
+			return false;
+		});
 	}
 
 	/**
@@ -884,21 +908,23 @@ export class CredentialPool implements CredentialsApi {
 	 * the existing row instead of inserting a duplicate.
 	 */
 	async upsert(provider: string, credential: AuthCredential): Promise<AuthCredentialSnapshotEntry[]> {
-		const stored = await this.#store.upsertAuthCredential(provider, credential);
-		this.replace(
-			provider,
-			stored.map(entry => ({ id: entry.id, credential: entry.credential })),
-		);
-		this.reset(provider);
-		return stored.map(entry => {
-			const persisted = entry.credential;
-			const redacted = redactCredentialForWire(persisted);
-			return {
-				id: entry.id,
-				provider: entry.provider,
-				credential: redacted,
-				identityKey: resolveCredentialIdentityKey(provider, persisted),
-			};
+		return this.#serialize(async () => {
+			const stored = await this.#store.upsertAuthCredential(provider, credential);
+			this.replace(
+				provider,
+				stored.map(entry => ({ id: entry.id, credential: entry.credential })),
+			);
+			this.reset(provider);
+			return stored.map(entry => {
+				const persisted = entry.credential;
+				const redacted = redactCredentialForWire(persisted);
+				return {
+					id: entry.id,
+					provider: entry.provider,
+					credential: redacted,
+					identityKey: resolveCredentialIdentityKey(provider, persisted),
+				};
+			});
 		});
 	}
 

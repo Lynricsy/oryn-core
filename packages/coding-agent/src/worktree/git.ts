@@ -10,29 +10,41 @@ import { resolveAvailableWorktreePath } from "./paths";
 
 /** Linked Git worktree implementation. */
 export const gitWorktree: WorktreeBackend = {
-	async create({ repository, settings, branch, sourceCwd, baseCommit, keptChanges }) {
+	async create({ repository, settings, branch, sourceCwd, baseCommit, keptChanges, signal }) {
+		signal?.throwIfAborted();
 		const primaryRoot = repository.primaryRoot();
 		const slug = branch.replaceAll(/[^A-Za-z0-9._-]+/g, "-");
 		const basePath = getWorktreeDir(`${slug}-${hashPath(primaryRoot)}`);
 		const worktreePath = await resolveAvailableWorktreePath(basePath, await repository.worktrees());
+		signal?.throwIfAborted();
 		await fs.mkdir(path.dirname(worktreePath), { recursive: true });
 
 		await repository.createBranch(branch, baseCommit, false);
-		const result = await repository.worktreeAdd(worktreePath, branch, {
-			detach: false,
-			clone: cfgWorktreeClone.get(settings),
-			backend: parseIsolationBackend(cfgIsolationBackend.get(settings)),
-			keepChanges: keptChanges,
-		});
-		return {
-			path: await fs.realpath(worktreePath),
-			branch,
-			clonedWith: result.clonedWith ?? undefined,
-			cloneError: result.cloneError ?? undefined,
-			sourceCwd,
-			baseCommit,
-			keptChanges,
-		};
+		try {
+			const result = await repository.worktreeAdd(
+				worktreePath,
+				branch,
+				{
+					detach: false,
+					clone: cfgWorktreeClone.get(settings),
+					backend: parseIsolationBackend(cfgIsolationBackend.get(settings)),
+					keepChanges: keptChanges,
+				},
+				signal,
+			);
+			return {
+				path: await fs.realpath(worktreePath),
+				branch,
+				clonedWith: result.clonedWith ?? undefined,
+				cloneError: result.cloneError ?? undefined,
+				sourceCwd,
+				baseCommit,
+				keptChanges,
+			};
+		} catch (error) {
+			await repository.deleteBranch(branch, true).catch(() => false);
+			throw error;
+		}
 	},
 	async inspect(wt) {
 		const present = await Bun.file(path.join(wt.path, ".git")).exists();

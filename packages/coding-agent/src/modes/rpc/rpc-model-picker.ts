@@ -23,6 +23,7 @@ import {
 import { thinkingSlider } from "../view-model/overlays/model-picker";
 import type { ConfiguredThinkingLevel } from "../../utils/render-utils";
 import { cfgCycleOrder } from "../../config/model-settings";
+import type { PreferredModel } from "../../session/retry-fallback-chains";
 import type { AgentSession } from "../../session/agent-session";
 import { createModelBrowserSource } from "../model-browser-source";
 
@@ -64,6 +65,8 @@ export interface RpcModelPickerResult {
 	recent: number;
 	/** Matching rows before the limit. */
 	total: number;
+	/** Preferred model the session left during a usage/rate-limit fallback, when standing in. */
+	preferredModel?: PreferredModel | null;
 }
 
 /** The picker for one RPC session; keeps the catalog scope and its search ranker between keystrokes. */
@@ -84,7 +87,8 @@ export class RpcModelPicker {
 	 * @throws Error when the catalog failed to load and no model is listed.
 	 */
 	query(query: string, limit: number): RpcModelPickerResult {
-		return query.startsWith("@") ? this.#quickRoles(query, limit) : this.#models(query, limit);
+		const result = query.startsWith("@") ? this.#quickRoles(query, limit) : this.#models(query, limit);
+		return { ...result, preferredModel: this.#session.preferredModel ?? null };
 	}
 
 	#models(query: string, limit: number): RpcModelPickerResult {

@@ -152,7 +152,7 @@ describe("RPC goal command", () => {
 		expect(created.goal).toMatchObject({ objective: "ship it", status: "active", tokenBudget: 5000 });
 		expect(created.state).toMatchObject({ enabled: true, mode: "active" });
 
-		const state = await rpc.getState();
+		const state = await rpc.getState({ includeDump: true });
 		expect(state.goal?.goal.objective).toBe("ship it");
 		expect(toolsOf(state)).toContain("goal");
 		// Continuation is off: no model turn happened.
@@ -170,7 +170,7 @@ describe("RPC goal command", () => {
 				command: "goal",
 				message,
 			});
-			const state = await rpc.getState();
+			const state = await rpc.getState({ includeDump: true });
 			expect(state.goal).toBeNull();
 			expect(state.messageCount).toBe(0);
 			if (tools) expect(toolsOf(state)).toEqual(tools);
@@ -194,20 +194,20 @@ describe("RPC goal command", () => {
 		expect(await rejectionOf(rpc.goal("create", { objective: "x", tokenBudget: 0 }))).toMatchObject(refused);
 		expect(await rejectionOf(rpc.goal("resume"))).toMatchObject(refused);
 
-		const toolsBefore = toolsOf(await rpc.getState());
+		const toolsBefore = toolsOf(await rpc.getState({ includeDump: true }));
 		expect(toolsBefore).not.toContain("goal");
 		await rpc.goal("create", { objective: "first" });
 		expect(await rejectionOf(rpc.goal("create", { objective: "second" }))).toMatchObject(refused);
 
 		expect((await rpc.goal("pause")).goal?.status).toBe("paused");
-		expect(toolsOf(await rpc.getState())).toEqual(toolsBefore);
+		expect(toolsOf(await rpc.getState({ includeDump: true }))).toEqual(toolsBefore);
 		expect(await rejectionOf(rpc.goal("create", { objective: "second" }))).toMatchObject(refused);
 
 		expect((await rpc.goal("resume")).goal).toMatchObject({ objective: "first", status: "active" });
-		expect(toolsOf(await rpc.getState())).toContain("goal");
+		expect(toolsOf(await rpc.getState({ includeDump: true }))).toContain("goal");
 
 		expect((await rpc.goal("drop")).goal).toBeNull();
-		expect(toolsOf(await rpc.getState())).toEqual(toolsBefore);
+		expect(toolsOf(await rpc.getState({ includeDump: true }))).toEqual(toolsBefore);
 		expect((await rpc.goal("create", { objective: "again" })).goal?.status).toBe("active");
 	}, 30_000);
 
@@ -223,7 +223,7 @@ describe("RPC goal command", () => {
 			unsubscribe();
 		}
 		expect(updates).toContain("complete");
-		const state = await rpc.getState();
+		const state = await rpc.getState({ includeDump: true });
 		expect(state.goal).toBeNull();
 		expect(state.isSettled).toBe(true);
 		expect(toolsOf(state)).not.toContain("goal");
@@ -369,10 +369,10 @@ describe("RPC goal command", () => {
 
 	test("a new session leaves the previous session's goal, goal tool and continuation behind", async () => {
 		const rpc = await start({ continuation: true, script: "idle" });
-		const toolsBefore = toolsOf(await rpc.getState());
+		const toolsBefore = toolsOf(await rpc.getState({ includeDump: true }));
 		await untilSettled(rpc, "First session", () => rpc.goal("create", { objective: "belongs to the first session" }));
 		expect((await rpc.newSession()).cancelled).toBe(false);
-		const state = await rpc.getState();
+		const state = await rpc.getState({ includeDump: true });
 		expect(state.goal).toBeNull();
 		expect(toolsOf(state)).toEqual(toolsBefore);
 		// A turn in the new session must not pick up the old objective's continuation.
@@ -386,12 +386,12 @@ describe("RPC goal command", () => {
 		const rpc = await start({ continuation: false });
 		await rpc.goal("create", { objective: "survives in-session navigation" });
 		await rpc.promptAndWait("/goaltest-navigate-here");
-		const kept = await rpc.getState();
+		const kept = await rpc.getState({ includeDump: true });
 		expect(kept.goal?.goal).toMatchObject({ objective: "survives in-session navigation", status: "active" });
 		expect(toolsOf(kept)).toContain("goal");
 
 		await rpc.promptAndWait("/goaltest-new-session");
-		const fresh = await rpc.getState();
+		const fresh = await rpc.getState({ includeDump: true });
 		expect(fresh.goal).toBeNull();
 		expect(toolsOf(fresh)).not.toContain("goal");
 	}, 30_000);
@@ -404,7 +404,7 @@ describe("RPC goal command", () => {
 		await rpc.promptAndWait("third");
 		await branchAt(rpc, "third");
 
-		const state = await rpc.getState();
+		const state = await rpc.getState({ includeDump: true });
 		expect(state.goal).toMatchObject({ enabled: true, goal: { objective: "survives a branch", status: "active" } });
 		expect(toolsOf(state)).toContain("goal");
 		// The branch journaled no pause.
@@ -537,9 +537,9 @@ describe("RPC goal command", () => {
 
 	test("/goal <objective> runs the objective as the first turn; subcommands manage the goal", async () => {
 		const rpc = await start({ continuation: false, script: "idle" });
-		const toolsBefore = toolsOf(await rpc.getState());
+		const toolsBefore = toolsOf(await rpc.getState({ includeDump: true }));
 		await untilSettled(rpc, "/goal first turn", () => rpc.prompt("/goal ship it"));
-		let state = await rpc.getState();
+		let state = await rpc.getState({ includeDump: true });
 		expect(state.goal?.goal).toMatchObject({ objective: "ship it", status: "active" });
 		expect(toolsOf(state)).toContain("goal");
 		expect(await userTexts(rpc)).toEqual(["ship it"]);
@@ -562,7 +562,7 @@ describe("RPC goal command", () => {
 
 		// A paused goal gives back its tool and refuses a new objective until resumed.
 		await rpc.prompt("/goal pause");
-		state = await rpc.getState();
+		state = await rpc.getState({ includeDump: true });
 		expect(state.goal?.goal.status).toBe("paused");
 		expect(toolsOf(state)).toEqual(toolsBefore);
 		await rpc.prompt("/goal other");
@@ -572,7 +572,7 @@ describe("RPC goal command", () => {
 		await rpc.prompt("/goal resume");
 		expect((await rpc.getState()).goal?.goal.status).toBe("active");
 		await rpc.prompt("/goal drop");
-		state = await rpc.getState();
+		state = await rpc.getState({ includeDump: true });
 		expect(state.goal).toBeNull();
 		expect(toolsOf(state)).toEqual(toolsBefore);
 	}, 30_000);
@@ -588,7 +588,7 @@ describe("RPC goal command", () => {
 	test("/guided-goal sends the interview kickoff and exposes the goal tool without creating a goal", async () => {
 		const rpc = await start({ continuation: false, script: "idle" });
 		await untilSettled(rpc, "/guided-goal kickoff", () => rpc.prompt("/guided-goal tighten tests"));
-		const state = await rpc.getState();
+		const state = await rpc.getState({ includeDump: true });
 		expect(state.goal).toBeNull();
 		expect(toolsOf(state)).toContain("goal");
 		const [kickoff] = await userTexts(rpc);
@@ -597,17 +597,17 @@ describe("RPC goal command", () => {
 
 		// The tool belongs to the interview's session.
 		await rpc.newSession();
-		expect(toolsOf(await rpc.getState())).not.toContain("goal");
+		expect(toolsOf(await rpc.getState({ includeDump: true }))).not.toContain("goal");
 	}, 30_000);
 
 	test("a goal set by hand after /guided-goal gives back the interview's tool when dropped", async () => {
 		const rpc = await start({ continuation: false, script: "idle" });
-		const toolsBefore = toolsOf(await rpc.getState());
+		const toolsBefore = toolsOf(await rpc.getState({ includeDump: true }));
 		await untilSettled(rpc, "/guided-goal kickoff", () => rpc.prompt("/guided-goal tighten tests"));
 		await untilSettled(rpc, "/goal first turn", () => rpc.prompt("/goal tighten tests"));
-		expect(toolsOf(await rpc.getState())).toContain("goal");
+		expect(toolsOf(await rpc.getState({ includeDump: true }))).toContain("goal");
 		await rpc.prompt("/goal drop");
-		const state = await rpc.getState();
+		const state = await rpc.getState({ includeDump: true });
 		expect(state.goal).toBeNull();
 		expect(toolsOf(state)).toEqual(toolsBefore);
 	}, 30_000);
@@ -621,7 +621,7 @@ describe("RPC goal command", () => {
 		// Refused before any goal change: no goal, no goal tool.
 		await rpc.prompt("/goal ship it");
 		await rpc.prompt("/guided-goal ship it");
-		let state = await rpc.getState();
+		let state = await rpc.getState({ includeDump: true });
 		expect(state.goal).toBeNull();
 		expect(toolsOf(state)).not.toContain("goal");
 
@@ -649,7 +649,7 @@ describe("RPC goal command", () => {
 		const rpc = await start({ continuation: false, plan: true });
 		await rpc.prompt("/goal ship it");
 		await rpc.prompt("/guided-goal ship it");
-		const state = await rpc.getState();
+		const state = await rpc.getState({ includeDump: true });
 		expect(state.goal).toBeNull();
 		expect(state.messageCount).toBe(0);
 		expect(toolsOf(state)).not.toContain("goal");

@@ -102,6 +102,7 @@ import type { InteractiveMode } from "./modes/interactive-mode";
 import { offerForeignConfigMigration, pendingForeignConfigMigration } from "./modes/foreign-config-migration";
 import { formatSessionContinuationNotice } from "./modes/persistence-failure";
 import { claimRpcInput } from "./modes/rpc/rpc-input";
+import type { runRpcMode as RunRpcModeFn } from "./modes/rpc/rpc-mode";
 import type { NoticeEvent } from "./modes/rpc/wire/rpc-wire.generated";
 import { CURRENT_SETUP_VERSION } from "./config/setup-version";
 import { hasPendingDefaultChanges } from "./modes/default-changes";
@@ -2241,6 +2242,26 @@ export async function runRootCommand(
 
 		let startupTelemetry: CreateAgentSessionOptions["telemetry"];
 		let startupTopLevelExtensions: CreateAgentSessionOptions["topLevelExtensions"];
+		// Keep SDK and RPC-mode evaluation off argv error paths, defer SDK to `session/new` in ACP,
+		// and overlap module loading with startup I/O in interactive and RPC launches.
+		let startupSessionCreator: Promise<typeof createAgentSession> | undefined;
+		const loadStartupSessionCreator = () =>
+			(startupSessionCreator ??= logger.time(
+				"loadStartupSdk",
+				async () => (await import("./sdk")).createAgentSession,
+			));
+		let startupRpcModeRunner: Promise<typeof RunRpcModeFn> | undefined;
+		const loadStartupRpcModeRunner = () =>
+			(startupRpcModeRunner ??= logger.time(
+				"loadStartupRpcMode",
+				async () => (await import("./modes/rpc/rpc-mode")).runRpcMode,
+			));
+		if ((isInteractive || isRpcMode(mode)) && !deps.createAgentSession) {
+			void loadStartupSessionCreator().catch(() => {});
+		}
+		if (isRpcMode(mode)) {
+			void loadStartupRpcModeRunner().catch(() => {});
+		}
 		// SQLite runs on OFD locks; without them reading a live store in-process can corrupt it (#15586).
 		if (process.platform === "linux" && !ensureSqliteLockShim()) {
 			startupWarning(
@@ -2278,7 +2299,7 @@ export async function runRootCommand(
 				// An rpc-ui host shows session titles, as the TUI does, and has no way to name a session itself.
 				autoTitle: isInteractive || mode === "rpc-ui",
 				showsTitle: isProtocolMode,
-				deferHintCompression: isInteractive,
+				deferHintCompression: isInteractive || isRpcMode(mode),
 				settings: settingsInstance,
 				telemetry: startupTelemetry,
 				topLevelExtensions: startupTopLevelExtensions,
@@ -2326,19 +2347,12 @@ export async function runRootCommand(
 			if (apiKeyProvider) authStorage.keys.setRuntime(apiKeyProvider, parsedArgs.apiKey);
 		}
 
-		// Keep SDK evaluation off argv error paths and defer it to `session/new` in ACP.
-		let startupSessionCreator: Promise<typeof createAgentSession> | undefined;
-		const loadStartupSessionCreator = () =>
-			(startupSessionCreator ??= logger.time(
-				"loadStartupSdk",
-				async () => (await import("./sdk")).createAgentSession,
-			));
 		const createSession = async (options: CreateAgentSessionOptions): Promise<CreateAgentSessionResult> => {
 			const createAgentSessionImpl = deps.createAgentSession ?? (await loadStartupSessionCreator());
 			const result = await logger.time("createAgentSession", createAgentSessionImpl, options);
-			// Background discovery would contend with createAgentSession's parallel arms; interactive startup
-			// defers it further, behind the first frame.
-			if (!isInteractive) modelRegistry.refreshInBackground();
+			// Background discovery would contend with createAgentSession's parallel arms; interactive and RPC
+			// startups defer it further, behind the first frame / `ready` emission.
+			if (!isInteractive && !isRpcMode(mode)) modelRegistry.refreshInBackground();
 			return result;
 		};
 
@@ -2384,10 +2398,10 @@ export async function runRootCommand(
 
 		const eventBus = new EventBus();
 		const subagentEventBus = new EventBus();
-		// Interactive launches bind startup-safe extensions after the composer accepts input, unless argv may
+		// Interactive and rpc-ui launches bind startup-safe extensions after the host is ready, unless argv may
 		// carry extension flags, `--tools` must validate extension tools, or a restored transcript needs renderers.
 		const deferStartupSafeExtensions =
-			isInteractive &&
+			(isInteractive || mode === "rpc-ui") &&
 			parsedArgs.unrecognizedFlags.length === 0 &&
 			!parsedArgs.tools?.length &&
 			!(parsedArgs.continue || parsedArgs.resume || parsedArgs.fork || parsedArgs.restore || foreignSource);
@@ -2505,7 +2519,7 @@ export async function runRootCommand(
 			preloadedExtensions: extensionsResult,
 			deferredExtensionPaths: extensionsResult.deferredPaths,
 			deferRetryFallbackValidation: true,
-			deferInteractiveStartupWork: isInteractive,
+			deferInteractiveStartupWork: isInteractive || mode === "rpc-ui",
 			deferStartupModelCacheHydration:
 				isInteractive &&
 				deps.createAgentSession === undefined &&
@@ -2548,11 +2562,11 @@ export async function runRootCommand(
 			hydrateDeferredModelCaches,
 			startDeferredInteractiveWork,
 		} = createdSession;
-		// Long-lived hosts join the agent mesh; an RPC client (e.g. a web UI) stands in for the user.
-		if (isInteractive || isRpcMode(mode)) {
+		// Long-lived interactive hosts join the agent mesh upfront; RPC hosts own their mesh lifecycle post-ready in runRpcMode.
+		if (isInteractive) {
 			session.addDisposer(bindAgentMesh(sessionOptions.cwd ?? getProjectDir(), settingsInstance, session));
 		}
-		if (!isInteractive) session.validateRetryFallbackChains();
+		if (!isInteractive && !isRpcMode(mode)) session.validateRetryFallbackChains();
 
 		const sessionToolNames = session.getAllToolNames();
 		try {
@@ -2724,7 +2738,7 @@ export async function runRootCommand(
 		}
 
 		if (isRpcMode(mode)) {
-			const { runRpcMode } = await import("./modes/rpc/rpc-mode");
+			const runRpcMode = await loadStartupRpcModeRunner();
 			const advisorConfigWarnings = session.getAdvisorConfigWarnings();
 			if (advisorConfigWarnings.length > 0) {
 				session.configWarnings.push(`WATCHDOG.yml: ${sanitizeDisplayWarnings(advisorConfigWarnings).join("; ")}`);
@@ -2740,6 +2754,29 @@ export async function runRootCommand(
 				subagentEventBus,
 				mcpManager,
 				input: rpcInput,
+				onReady: () => {
+					startDeferredInteractiveWork?.();
+					const startCatalogDependentWork = () => {
+						session.startHintCompression();
+						session.validateRetryFallbackChains();
+						if (configuredScope.length > 0) {
+							rebuildScopedModelsInBackground(session, parsedArgs, modelRegistry, settingsInstance);
+						}
+						void startBackgroundModelDiscovery?.();
+					};
+					if (hydrateDeferredModelCaches) {
+						modelRegistry.refreshInBackgroundAfterStartup(async () => {
+							try {
+								await hydrateDeferredModelCaches();
+							} finally {
+								if (!session.isDisposed) startCatalogDependentWork();
+							}
+						});
+					} else {
+						modelRegistry.refreshInBackground();
+						startCatalogDependentWork();
+					}
+				},
 			});
 		} else if (isInteractive) {
 			const versionCheckPromise = checkForNewVersion(VERSION).catch(() => undefined);

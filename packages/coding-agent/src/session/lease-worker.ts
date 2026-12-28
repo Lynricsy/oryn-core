@@ -17,6 +17,7 @@ let daemon: DaemonClient | undefined;
 let listener: DaemonTunnel | undefined;
 let lost = false;
 let nextProbeAt = 0;
+let requestQueue: Promise<void> = Promise.resolve();
 
 // A dead control channel ends *all* claims from this connection; the daemon keeps
 // them for this process a while. The host tests the shared flag before each managed
@@ -80,10 +81,9 @@ async function call(request: LeaseRequest): Promise<boolean | boolean[] | null |
 	throw new Error(`Invalid daemon session lease ${request.method} reply`);
 }
 
-async function request(message: LeaseRequest): Promise<void> {
-	let reply: LeaseReply;
+async function evaluateRequest(message: LeaseRequest): Promise<LeaseReply> {
 	try {
-		reply = { result: await call(message) };
+		return { result: await call(message) };
 	} catch (error) {
 		if (error instanceof DaemonRestartingError) {
 			// The daemon refused this request on its way out (re-exec or shutdown) and granted nothing:
@@ -94,17 +94,30 @@ async function request(message: LeaseRequest): Promise<void> {
 				daemon = undefined;
 				nextProbeAt = performance.now() + PROBE_RETRY_MS;
 			}
-			reply = { result: null };
-		} else {
-			reply = { error: error instanceof Error ? error.message : String(error) };
-			// A refused claim/probe grants nothing; a transport failure can leave
-			// an unanswered claim live until the connection is closed.
-			if (!(error instanceof DaemonRejectedError) || message.method === "release") disconnect(error);
+			return { result: null };
 		}
+		const reply: LeaseReply = { error: error instanceof Error ? error.message : String(error) };
+		// A refused claim/probe grants nothing; a transport failure can leave
+		// an unanswered claim live until the connection is closed.
+		if (!(error instanceof DaemonRejectedError) || message.method === "release") disconnect(error);
+		return reply;
 	}
+}
+
+function enqueueWork(task: () => Promise<void>): void {
+	requestQueue = requestQueue.then(task, task);
+}
+
+async function request(message: LeaseRequest): Promise<void> {
+	const reply = await evaluateRequest(message);
 	replies.postMessage(reply);
 	Atomics.add(state, 0, 1);
 	Atomics.notify(state, 0);
+}
+
+async function asyncRequest(requestId: number, message: LeaseRequest): Promise<void> {
+	const reply = await evaluateRequest(message);
+	host.postMessage({ type: "async_reply", requestId, reply } satisfies LeaseWorkerEvent);
 }
 
 function receive(data: unknown): void {
@@ -118,7 +131,10 @@ function receive(data: unknown): void {
 			else delete process.env[DAEMON_TCP_ENV];
 			return;
 		case "request":
-			void request(message);
+			enqueueWork(() => request(message));
+			return;
+		case "async_request":
+			enqueueWork(() => asyncRequest(message.requestId, message));
 			return;
 		case "ack":
 			if (!lost) {

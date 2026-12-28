@@ -145,7 +145,7 @@ export function OverviewRoute({ active, range, onRequestClick }: OverviewRoutePr
 							/>
 							<Stat
 								label="Cache rate"
-								title="Cache reads ÷ (uncached input + cache reads)"
+								title="Cache reads ÷ (uncached input + cache reads + cache writes)"
 								value={formatPercent(overall.cacheRate)}
 								hint={`${formatPercent(overall.cacheSavings)} saved`}
 							/>

@@ -1,6 +1,7 @@
 import * as fs from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
+import type { Model } from "@oh-my-pi/pi-ai";
 import type { AutocompleteItem } from "../autocomplete/autocomplete";
 import { getMCPConfigPath, getProjectDir, logger, sanitizeText } from "@oh-my-pi/pi-utils";
 import { formatModelRoleAlias, getKnownRoleIds } from "../config/model-roles";
@@ -80,23 +81,26 @@ export function buildEffortArgumentCompletions(
 	};
 }
 
+/** Pure `/dose` argument completion shared by TUI and RPC composers: model presets + `off`. */
+export function buildDoseCompletions(model: Model | undefined, argumentPrefix: string): AutocompleteItem[] | null {
+	const start = Math.max(argumentPrefix.lastIndexOf(" "), argumentPrefix.lastIndexOf(",")) + 1;
+	const typed = argumentPrefix.slice(start).toLowerCase();
+	const matches: AutocompleteItem[] = [];
+	const offer = (name: string, description: string) => {
+		if (!name.startsWith(typed)) return;
+		matches.push({ value: `${argumentPrefix.slice(0, start)}${name} `, label: name, description });
+	};
+	const presets = dosePresets(model);
+	for (const name in presets) offer(name, presets[name]!);
+	if (start === 0) offer("off", "Stop dosing neurons");
+	return matches.length > 0 ? matches : null;
+}
+
 /** getArgumentCompletions for `/dose`: the current model's presets, completing the last word typed, and `off`. */
 export function buildDoseArgumentCompletions(
 	runtime: TuiSlashCommandRuntime,
 ): (argumentPrefix: string) => AutocompleteItem[] | null {
-	return argumentPrefix => {
-		const start = Math.max(argumentPrefix.lastIndexOf(" "), argumentPrefix.lastIndexOf(",")) + 1;
-		const typed = argumentPrefix.slice(start).toLowerCase();
-		const matches: AutocompleteItem[] = [];
-		const offer = (name: string, description: string) => {
-			if (!name.startsWith(typed)) return;
-			matches.push({ value: `${argumentPrefix.slice(0, start)}${name} `, label: name, description });
-		};
-		const presets = dosePresets(runtime.ctx.viewSession.model);
-		for (const name in presets) offer(name, presets[name]!);
-		if (start === 0) offer("off", "Stop dosing neurons");
-		return matches.length > 0 ? matches : null;
-	};
+	return argumentPrefix => buildDoseCompletions(runtime.ctx.viewSession.model, argumentPrefix);
 }
 
 /** getInlineHint for `/effort <level>` from the same live list as the dropdown. */

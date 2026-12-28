@@ -211,11 +211,12 @@ function isFilesystemError(error: unknown): boolean {
 	return typeof code === "string" && code !== "ENOENT";
 }
 
-export async function readPersistedAgentHistory(
-	transcript: PersistedTranscript,
-	shouldContinue: () => boolean,
-	storage?: SessionStorage,
-): Promise<AgentHistorySummary> {
+export interface PersistedAgentHistoryVisitor {
+	visit(entry: unknown): void;
+	finish(): AgentHistorySummary;
+}
+
+export function createPersistedAgentHistoryVisitor(transcript: PersistedTranscript): PersistedAgentHistoryVisitor {
 	const parents = new Map<string, string | undefined>();
 	const assistantById = new Map<string, AssistantMetrics>();
 	const modelChangeById = new Map<string, { model: string; role?: string; resolvedModelIsFallback: boolean }>();
@@ -225,54 +226,139 @@ export async function readPersistedAgentHistory(
 	let leafTimestamp: number | undefined;
 	let directCost = 0;
 	const directAiu: AiuTotals = { nano: 0, unknownCalls: 0 };
+
+	return {
+		visit(entry: unknown): void {
+			const record = recordOf(entry);
+			if (!record) return;
+			const id = typeof record.id === "string" ? record.id : undefined;
+			if (!id) return;
+			const parentId = typeof record.parentId === "string" ? record.parentId : undefined;
+			parents.set(id, parentId);
+			// Same replay rule as `sessionEntryLeafId`: an entry written off the active
+			// branch (late usage, a routed bash result) restores the leaf it captured
+			// instead of becoming the leaf itself.
+			if (typeof record.activeLeafId === "string") {
+				leafId = record.activeLeafId;
+			} else if (record.activeLeafId === null) {
+				leafId = undefined;
+			} else {
+				leafId = id;
+				selfSelectedLeafId = id;
+			}
+			const parsedTimestamp = timestampOf(record.timestamp);
+			if (parsedTimestamp !== undefined) leafTimestamp = parsedTimestamp;
+			if (record.type === "model_usage") {
+				const usage = recordOf(record.usage);
+				const cost = recordOf(usage?.cost);
+				directCost += finiteNumber(cost?.total);
+				addCallAiu(directAiu, callAiu(record));
+				return;
+			}
+			if (record.type === "model_change" && typeof record.model === "string") {
+				modelChangeById.set(id, {
+					model: record.model,
+					role: typeof record.role === "string" ? record.role : undefined,
+					resolvedModelIsFallback: record.resolvedModelIsFallback === true,
+				});
+				return;
+			}
+			if (record.type !== "message") return;
+			const message = recordOf(record.message);
+			if (message?.role === "assistant") {
+				const assistant = assistantMetrics(message);
+				assistantById.set(id, assistant);
+				directCost += assistant.cost;
+				addCallAiu(directAiu, callAiu(message));
+			}
+		},
+		finish(): AgentHistorySummary {
+			let resolvedLeafId = leafId;
+			if (resolvedLeafId !== undefined && !parents.has(resolvedLeafId)) resolvedLeafId = selfSelectedLeafId;
+			const metrics: AgentMetricsSummary = {
+				tokens: 0,
+				requests: 0,
+				tools: 0,
+				cost: 0,
+				durationMs: Math.max(
+					0,
+					(leafTimestamp ?? transcript.lastActivity ?? transcript.createdAt ?? 0) -
+						(transcript.createdAt ?? leafTimestamp ?? 0),
+				),
+				durationKind: "span",
+			};
+			// Attribution walks leaf → root and stops at the newest turn that actually
+			// produced output: that model did this run's work. A `model_change` newer
+			// than it was never served (a fallback the session died on), so crediting the
+			// run to it would report work the previous model did.
+			let resolvedModel: string | undefined;
+			let resolvedModelIsFallback: boolean | undefined;
+			let modelRole: string | undefined;
+			let contextTokens: number | undefined;
+			let servedModel: string | undefined;
+			let latestModelChange: { model: string; resolvedModelIsFallback: boolean } | undefined;
+			const visited = new Set<string>();
+			for (let id = resolvedLeafId; id && !visited.has(id); id = parents.get(id)) {
+				visited.add(id);
+				const modelChange = modelChangeById.get(id);
+				if (modelChange) {
+					latestModelChange ??= modelChange;
+					modelRole ??= modelRoleOf(modelChange.role);
+					// The transition that installed the serving model: it carries the
+					// fallback flag the raw message lacks. Every writer records the selector
+					// through `formatModelStringWithRouting`, which appends an `@upstream`
+					// gateway route the message's bare `provider/model` never has.
+					if (
+						servedModel !== undefined &&
+						resolvedModel === undefined &&
+						(modelChange.model === servedModel || modelChange.model.startsWith(`${servedModel}@`))
+					) {
+						resolvedModel = modelChange.model;
+						resolvedModelIsFallback = modelChange.resolvedModelIsFallback;
+					}
+				}
+				const assistant = assistantById.get(id);
+				if (!assistant) continue;
+				if (servedModel === undefined && assistant.served && assistant.resolvedModel) {
+					servedModel = assistant.resolvedModel;
+				}
+				metrics.requests++;
+				metrics.tokens += assistant.tokens;
+				metrics.tools += assistant.tools;
+				metrics.cost += assistant.cost;
+				contextTokens ??= assistant.contextTokens;
+			}
+			// No transition described the serving model (pre-`model_change` transcript, or
+			// the spawn record was pruned) — the message's own model still beats a
+			// transition that never ran. Nothing served at all leaves only the last
+			// transition to report.
+			if (resolvedModel === undefined) {
+				resolvedModel = servedModel ?? latestModelChange?.model;
+				resolvedModelIsFallback = servedModel !== undefined ? false : latestModelChange?.resolvedModelIsFallback;
+			}
+			if (contextTokens !== undefined) metrics.contextTokens = contextTokens;
+			return {
+				directCost,
+				directAiu,
+				...(metrics.requests > 0 ? { metrics } : {}),
+				...(resolvedModel ? { resolvedModel, resolvedModelIsFallback } : {}),
+				...(modelRole ? { modelRole } : {}),
+			};
+		},
+	};
+}
+
+export async function readPersistedAgentHistory(
+	transcript: PersistedTranscript,
+	shouldContinue: () => boolean,
+	storage?: SessionStorage,
+): Promise<AgentHistorySummary> {
+	const visitor = createPersistedAgentHistoryVisitor(transcript);
 	// Direct cost and credits mirror lifetime SessionManager usage; legacy metrics below stay leaf-scoped.
 	try {
 		await visitPersistedRecords(
 			transcript.sessionFile,
-			entry => {
-				const record = recordOf(entry);
-				if (!record) return;
-				const id = typeof record.id === "string" ? record.id : undefined;
-				if (!id) return;
-				const parentId = typeof record.parentId === "string" ? record.parentId : undefined;
-				parents.set(id, parentId);
-				// Same replay rule as `sessionEntryLeafId`: an entry written off the active
-				// branch (late usage, a routed bash result) restores the leaf it captured
-				// instead of becoming the leaf itself.
-				if (typeof record.activeLeafId === "string") {
-					leafId = record.activeLeafId;
-				} else if (record.activeLeafId === null) {
-					leafId = undefined;
-				} else {
-					leafId = id;
-					selfSelectedLeafId = id;
-				}
-				const parsedTimestamp = timestampOf(record.timestamp);
-				if (parsedTimestamp !== undefined) leafTimestamp = parsedTimestamp;
-				if (record.type === "model_usage") {
-					const usage = recordOf(record.usage);
-					const cost = recordOf(usage?.cost);
-					directCost += finiteNumber(cost?.total);
-					addCallAiu(directAiu, callAiu(record));
-					return;
-				}
-				if (record.type === "model_change" && typeof record.model === "string") {
-					modelChangeById.set(id, {
-						model: record.model,
-						role: typeof record.role === "string" ? record.role : undefined,
-						resolvedModelIsFallback: record.resolvedModelIsFallback === true,
-					});
-					return;
-				}
-				if (record.type !== "message") return;
-				const message = recordOf(record.message);
-				if (message?.role === "assistant") {
-					const assistant = assistantMetrics(message);
-					assistantById.set(id, assistant);
-					directCost += assistant.cost;
-					addCallAiu(directAiu, callAiu(message));
-				}
-			},
+			entry => visitor.visit(entry),
 			// Advisor transcripts are the one file that can grow pathologically large
 			// (issue #9553); cap their scan so one bad transcript can't stall the Hub
 			// on the render thread. Healthy advisor files sit far below this bound,
@@ -295,76 +381,7 @@ export async function readPersistedAgentHistory(
 		return {};
 	}
 
-	if (leafId !== undefined && !parents.has(leafId)) leafId = selfSelectedLeafId;
-	const metrics: AgentMetricsSummary = {
-		tokens: 0,
-		requests: 0,
-		tools: 0,
-		cost: 0,
-		durationMs: Math.max(
-			0,
-			(leafTimestamp ?? transcript.lastActivity ?? transcript.createdAt ?? 0) -
-				(transcript.createdAt ?? leafTimestamp ?? 0),
-		),
-		durationKind: "span",
-	};
-	// Attribution walks leaf → root and stops at the newest turn that actually
-	// produced output: that model did this run's work. A `model_change` newer
-	// than it was never served (a fallback the session died on), so crediting the
-	// run to it would report work the previous model did.
-	let resolvedModel: string | undefined;
-	let resolvedModelIsFallback: boolean | undefined;
-	let modelRole: string | undefined;
-	let contextTokens: number | undefined;
-	let servedModel: string | undefined;
-	let latestModelChange: { model: string; resolvedModelIsFallback: boolean } | undefined;
-	const visited = new Set<string>();
-	for (let id = leafId; id && !visited.has(id); id = parents.get(id)) {
-		visited.add(id);
-		const modelChange = modelChangeById.get(id);
-		if (modelChange) {
-			latestModelChange ??= modelChange;
-			modelRole ??= modelRoleOf(modelChange.role);
-			// The transition that installed the serving model: it carries the
-			// fallback flag the raw message lacks. Every writer records the selector
-			// through `formatModelStringWithRouting`, which appends an `@upstream`
-			// gateway route the message's bare `provider/model` never has.
-			if (
-				servedModel !== undefined &&
-				resolvedModel === undefined &&
-				(modelChange.model === servedModel || modelChange.model.startsWith(`${servedModel}@`))
-			) {
-				resolvedModel = modelChange.model;
-				resolvedModelIsFallback = modelChange.resolvedModelIsFallback;
-			}
-		}
-		const assistant = assistantById.get(id);
-		if (!assistant) continue;
-		if (servedModel === undefined && assistant.served && assistant.resolvedModel) {
-			servedModel = assistant.resolvedModel;
-		}
-		metrics.requests++;
-		metrics.tokens += assistant.tokens;
-		metrics.tools += assistant.tools;
-		metrics.cost += assistant.cost;
-		contextTokens ??= assistant.contextTokens;
-	}
-	// No transition described the serving model (pre-`model_change` transcript, or
-	// the spawn record was pruned) — the message's own model still beats a
-	// transition that never ran. Nothing served at all leaves only the last
-	// transition to report.
-	if (resolvedModel === undefined) {
-		resolvedModel = servedModel ?? latestModelChange?.model;
-		resolvedModelIsFallback = servedModel !== undefined ? false : latestModelChange?.resolvedModelIsFallback;
-	}
-	if (contextTokens !== undefined) metrics.contextTokens = contextTokens;
-	return {
-		directCost,
-		directAiu,
-		...(metrics.requests > 0 ? { metrics } : {}),
-		...(resolvedModel ? { resolvedModel, resolvedModelIsFallback } : {}),
-		...(modelRole ? { modelRole } : {}),
-	};
+	return visitor.finish();
 }
 
 /**

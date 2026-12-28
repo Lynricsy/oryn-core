@@ -81,6 +81,49 @@ interface GhPrListRow {
 const PR_LIST_FIELDS =
 	"number,title,url,isDraft,author,headRefName,baseRefName,additions,deletions,updatedAt,reviewDecision,statusCheckRollup";
 
+const GH_REPO_VIEW_TTL_MS = 120_000;
+
+interface CachedGithubRepoEntry {
+	expiresAt: number;
+	value?: { repo: string; defaultBranch: string | null };
+	inFlight?: Promise<{ repo: string; defaultBranch: string | null }>;
+}
+
+let githubRepoCaches = new WeakMap<object, Map<string, CachedGithubRepoEntry>>();
+
+export function clearRpcPrRepoCache(): void {
+	githubRepoCaches = new WeakMap<object, Map<string, CachedGithubRepoEntry>>();
+}
+
+function repoCacheForRunner(): Map<string, CachedGithubRepoEntry> {
+	const runnerKey = github.json as unknown as object;
+	let cache = githubRepoCaches.get(runnerKey);
+	if (!cache) {
+		cache = new Map<string, CachedGithubRepoEntry>();
+		githubRepoCaches.set(runnerKey, cache);
+	}
+	return cache;
+}
+
+async function resolveRemoteSignature(repository: object): Promise<string> {
+	const maybeRemotes = repository as {
+		remoteList?: () => Promise<string[]>;
+		remoteUrl?: (name: string) => Promise<string | null | undefined>;
+	};
+	if (typeof maybeRemotes.remoteList !== "function" || typeof maybeRemotes.remoteUrl !== "function") {
+		return "";
+	}
+	try {
+		const remotes = [...(await maybeRemotes.remoteList())].sort();
+		const pairs = await Promise.all(
+			remotes.map(async name => `${name}=${(await maybeRemotes.remoteUrl!(name)) ?? ""}`),
+		);
+		return pairs.join("|");
+	} catch {
+		return "";
+	}
+}
+
 /** Resolve gh + the GitHub repo for the session cwd, or throw the typed reason. */
 async function requireGithubRepo(cwd: string) {
 	if (!github.available()) {
@@ -89,24 +132,49 @@ async function requireGithubRepo(cwd: string) {
 	const repository = vcs.git(cwd);
 	if (!repository) throw new RpcPrError("not_a_repo", `Not a git repository: ${cwd}`);
 	const repoRoot = repository.info().repoRoot;
-	let view: GhRepoView;
-	try {
-		view = await github.json<GhRepoView>(
-			repoRoot,
-			["repo", "view", "--json", "nameWithOwner,defaultBranchRef"],
-			undefined,
-			{
-				repoProvided: false,
-			},
-		);
-	} catch (error) {
-		throw new RpcPrError(
-			"no_github_remote",
-			`No GitHub remote for ${repoRoot}: ${error instanceof Error ? error.message : String(error)}`,
-		);
+	const remoteSignature = await resolveRemoteSignature(repository);
+	const cacheKey = `${repoRoot}\u0000${remoteSignature}`;
+	const cache = repoCacheForRunner();
+	const now = Date.now();
+	const cached = cache.get(cacheKey);
+	if (cached?.value && now < cached.expiresAt) {
+		return { ...cached.value, repository };
 	}
-	if (!view.nameWithOwner) throw new RpcPrError("no_github_remote", `No GitHub remote for ${repoRoot}`);
-	return { repo: view.nameWithOwner, defaultBranch: view.defaultBranchRef?.name ?? null, repository };
+	if (cached?.inFlight) {
+		const resolved = await cached.inFlight;
+		return { ...resolved, repository };
+	}
+
+	const inFlight = (async () => {
+		let view: GhRepoView;
+		try {
+			view = await github.json<GhRepoView>(
+				repoRoot,
+				["repo", "view", "--json", "nameWithOwner,defaultBranchRef"],
+				undefined,
+				{
+					repoProvided: false,
+				},
+			);
+		} catch (error) {
+			throw new RpcPrError(
+				"no_github_remote",
+				`No GitHub remote for ${repoRoot}: ${error instanceof Error ? error.message : String(error)}`,
+			);
+		}
+		if (!view.nameWithOwner) throw new RpcPrError("no_github_remote", `No GitHub remote for ${repoRoot}`);
+		return { repo: view.nameWithOwner, defaultBranch: view.defaultBranchRef?.name ?? null };
+	})();
+
+	cache.set(cacheKey, { expiresAt: 0, inFlight });
+	try {
+		const value = await inFlight;
+		cache.set(cacheKey, { value, expiresAt: Date.now() + GH_REPO_VIEW_TTL_MS });
+		return { ...value, repository };
+	} catch (error) {
+		if (cache.get(cacheKey)?.inFlight === inFlight) cache.delete(cacheKey);
+		throw error;
+	}
 }
 
 export async function buildRpcPrRepo(session: AgentSession): Promise<RpcPrRepo> {

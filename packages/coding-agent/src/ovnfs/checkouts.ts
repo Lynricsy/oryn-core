@@ -7,8 +7,17 @@
  * const reply = await newCheckout("ovnfs", { dir: repoRoot, name: "wt-fix-1a2b3c4", session: sessionId });
  * await removeCheckout("ovnfs", reply.checkout.name);
  */
+import { untilAborted } from "@oh-my-pi/pi-utils";
 import { callSocket, OvnfsError, socketFeatures } from "./client";
 import { forgetDaemon, startDaemon } from "./daemon";
+
+/** Default timeout for daemon checkout calls so a wedged daemon cannot hang `/wt` indefinitely. */
+export const DEFAULT_OVNFS_CALL_TIMEOUT_MS = 60_000;
+
+function resolveOvnfsSignal(signal?: AbortSignal, timeoutMs = DEFAULT_OVNFS_CALL_TIMEOUT_MS): AbortSignal {
+	const timeout = AbortSignal.timeout(timeoutMs);
+	return signal ? AbortSignal.any([signal, timeout]) : timeout;
+}
 
 /** The fields of ovnfs's `new` (`api.NewArgs`) omp sends. */
 export interface NewArgs {
@@ -35,22 +44,36 @@ export interface NewReply {
  * fields it does not know, so one without the `new.session` feature gets
  * `args` without `session`.
  */
-export async function newCheckout(command: string, args: NewArgs): Promise<NewReply> {
+export async function newCheckout(command: string, args: NewArgs, signal?: AbortSignal): Promise<NewReply> {
 	const { session, ...rest } = args;
-	const recorded = session && (await socketFeatures((await startDaemon(command)).socket)).has("new.session");
-	return callOvnfs<NewReply>(command, "new", recorded ? args : rest);
+	const effectiveSignal = resolveOvnfsSignal(signal);
+	const recorded =
+		session &&
+		(await socketFeatures((await untilAborted(effectiveSignal, startDaemon(command))).socket, effectiveSignal)).has(
+			"new.session",
+		);
+	return callOvnfs<NewReply>(command, "new", recorded ? args : rest, effectiveSignal);
 }
 
 /** One operation on the daemon `command` manages, starting it again once if it went away. */
-export async function callOvnfs<T>(command: string, op: string, args: object): Promise<T> {
-	const { socket } = await startDaemon(command);
+export async function callOvnfs<T>(
+	command: string,
+	op: string,
+	args: object,
+	signal?: AbortSignal,
+	timeoutMs = DEFAULT_OVNFS_CALL_TIMEOUT_MS,
+): Promise<T> {
+	const effectiveSignal = resolveOvnfsSignal(signal, timeoutMs);
+	const { socket } = await untilAborted(effectiveSignal, startDaemon(command));
 	try {
-		return await callSocket<T>(socket, op, args);
+		return await callSocket<T>(socket, op, args, effectiveSignal);
 	} catch (err) {
+		if (effectiveSignal.aborted) throw err;
 		const code = (err as NodeJS.ErrnoException).code;
 		if (code !== "ECONNREFUSED" && code !== "ENOENT") throw err;
 		forgetDaemon(command);
-		return callSocket<T>((await startDaemon(command)).socket, op, args);
+		const restarted = await untilAborted(effectiveSignal, startDaemon(command));
+		return callSocket<T>(restarted.socket, op, args, effectiveSignal);
 	}
 }
 

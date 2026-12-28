@@ -479,10 +479,11 @@ export class GitRefsMentionPart implements MentionPart {
 		if (!repo || !wantsRefs(q.subKind)) {
 			return { category: "vcs", items: [], bestTier: MATCH_TIER.None, total: 0, available: false };
 		}
+		const explicit = q.syntaxLock === "vcs";
 		const { key, branch } = headCacheKey(repo);
 		const fresh = this.#isFresh(cwd, key);
 		if (this.#snapshot?.cwd === cwd) {
-			return this.#querySnapshot(q, this.#snapshot, !fresh);
+			return this.#querySnapshot(q, this.#snapshot, !fresh && explicit);
 		}
 		// Cold snapshot: still emit HEAD branch synchronously on frame 0 while full refresh runs.
 		const cold: VcsSnapshot = {
@@ -498,7 +499,7 @@ export class GitRefsMentionPart implements MentionPart {
 			defaultBranch: undefined,
 			loadedAt: 0,
 		};
-		return this.#querySnapshot(q, cold, true);
+		return this.#querySnapshot(q, cold, explicit);
 	}
 
 	async queryAsync(
@@ -509,10 +510,19 @@ export class GitRefsMentionPart implements MentionPart {
 		const cwd = this.#getCwd();
 		const repo = vcs.git(cwd);
 		if (!repo || signal.aborted || !wantsRefs(q.subKind)) return null;
+		const explicit = q.syntaxLock === "vcs";
 		const { key } = headCacheKey(repo);
 		let snap = this.#snapshot?.cwd === cwd ? this.#snapshot : undefined;
 		if (!this.#isFresh(cwd, key)) {
-			snap = await this.#refresh(cwd, repo, key);
+			// Mirror GithubMentionPart: trigger SWR refresh in the background and only await it when
+			// explicitly in VCS scope (`@git:`, `@a1b2c3d`, …) so general `@file` typing never stalls
+			// on a cold `git status --porcelain`.
+			const refresh = this.#refresh(cwd, repo, key);
+			if (!explicit) {
+				void refresh;
+				return snap ? this.#querySnapshot(q, snap, false) : null;
+			}
+			snap = await refresh;
 			if (signal.aborted || !snap) return null;
 		}
 		if (!snap) return null;

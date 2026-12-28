@@ -1,4 +1,7 @@
 import { describe, expect, it } from "bun:test";
+import * as fs from "node:fs/promises";
+import * as os from "node:os";
+import * as path from "node:path";
 import type { AgentMessage } from "@oh-my-pi/pi-agent-core";
 import { encodeRpcFrame, MAX_RPC_FRAME_BYTES } from "../src/modes/rpc/rpc-frame";
 import {
@@ -7,6 +10,7 @@ import {
 	pageRpcMessages,
 	type RpcMessageSnapshot,
 } from "../src/modes/rpc/rpc-messages";
+import { ColdStore } from "../src/session/cold-store";
 import type { SessionEntry } from "../src/session/session-entries";
 
 function message(index: number, bytes = 32 * 1024): AgentMessage {
@@ -245,5 +249,156 @@ describe("RPC message pagination", () => {
 		expect(() =>
 			pageRpcMessages(messages, { ...snap, bodyRevision: 3 }, { cursor: revChanged.nextCursor, limit: 2 }),
 		).toThrow(/stale/i);
+	});
+
+	it("supports tail=true to fetch the last page in 1 round-trip and page backwards via prevCursor", () => {
+		const messages = Array.from({ length: 7 }, (_, index) => ({
+			...message(index, 32),
+			entryId: `entry-${index}`,
+		})) as AgentMessage[];
+		const snap = { sessionId: "sess-tail", leafId: "entry-6", messageCount: 7, bodyRevision: 4 };
+
+		const tailPage = pageRpcMessages(messages, snap, { limit: 3, tail: true });
+		expect(tailPage.messages).toEqual([messages[4], messages[5], messages[6]]);
+		expect(tailPage.startOffset).toBe(4);
+		expect(tailPage.totalMessages).toBe(7);
+		expect(tailPage.nextCursor).toBeUndefined();
+		expect(tailPage.prevCursor).toBeDefined();
+
+		const middlePage = pageRpcMessages(messages, snap, { cursor: tailPage.prevCursor, limit: 3 });
+		expect(middlePage.messages).toEqual([messages[1], messages[2], messages[3]]);
+		expect(middlePage.startOffset).toBe(1);
+		expect(middlePage.prevCursor).toBeDefined();
+		expect(middlePage.nextCursor).toBeDefined();
+
+		const headPage = pageRpcMessages(messages, snap, { cursor: middlePage.prevCursor, limit: 3 });
+		expect(headPage.messages).toEqual([messages[0]]);
+		expect(headPage.startOffset).toBe(0);
+		expect(headPage.prevCursor).toBeUndefined();
+		expect(headPage.nextCursor).toBeDefined();
+
+		// Stale prevCursor is rejected when snapshot changes.
+		expect(() =>
+			pageRpcMessages(messages, { ...snap, bodyRevision: 5 }, { cursor: tailPage.prevCursor, limit: 3 }),
+		).toThrow(/stale/i);
+	});
+
+	it("attaches entryIds lazily without invoking getters on un-paged cold messages", () => {
+		const readCounts = Array.from({ length: 10 }, () => 0);
+		const entryIds = Array.from({ length: 10 }, (_, index) => `entry-${index}`);
+		const messages = Array.from({ length: 10 }, (_, index) => {
+			const msg: Record<string, unknown> = { role: "user", timestamp: index };
+			Object.defineProperty(msg, "content", {
+				enumerable: true,
+				configurable: true,
+				get() {
+					readCounts[index]++;
+					return `cold-body-${index}`;
+				},
+			});
+			return msg as unknown as AgentMessage;
+		});
+		const snap: RpcMessageSnapshot = {
+			sessionId: "sess-cold-getter",
+			leafId: "entry-9",
+			messageCount: messages.length,
+			bodyRevision: 1,
+		};
+
+		// Tail page of last 2 messages: indices 0..7 must never have their content getter called.
+		const tailPage = pageRpcMessages(messages, snap, { limit: 2, tail: true, entryIds });
+		expect(tailPage.messages).toEqual([
+			{ role: "user", timestamp: 8, content: "cold-body-8", entryId: "entry-8" } as AgentMessage,
+			{ role: "user", timestamp: 9, content: "cold-body-9", entryId: "entry-9" } as AgentMessage,
+		]);
+		expect(readCounts.slice(0, 8)).toEqual([0, 0, 0, 0, 0, 0, 0, 0]);
+		expect(readCounts[8]).toBe(1);
+		expect(readCounts[9]).toBe(1);
+
+		// afterEntryId lookup uses entryIds directly and never reads getters on older messages.
+		const incremental = pageRpcMessages(messages, snap, {
+			afterEntryId: "entry-8",
+			limit: 5,
+			entryIds,
+		});
+		expect(incremental.incremental).toBe(true);
+		expect(incremental.anchorFound).toBe(true);
+		expect(incremental.messages).toEqual([
+			{ role: "user", timestamp: 9, content: "cold-body-9", entryId: "entry-9" } as AgentMessage,
+		]);
+		expect(readCounts.slice(0, 8)).toEqual([0, 0, 0, 0, 0, 0, 0, 0]);
+
+		// Even a missing afterEntryId scans entryIds without firing getters on un-paged messages.
+		const missingAnchor = pageRpcMessages(messages, snap, {
+			afterEntryId: "entry-missing",
+			tail: true,
+			limit: 1,
+			entryIds,
+		});
+		expect(missingAnchor.anchorFound).toBe(false);
+		expect(missingAnchor.messages).toEqual([
+			{ role: "user", timestamp: 9, content: "cold-body-9", entryId: "entry-9" } as AgentMessage,
+		]);
+		expect(readCounts.slice(0, 8)).toEqual([0, 0, 0, 0, 0, 0, 0, 0]);
+	});
+
+	it("keeps real ColdStore fields stowed when paging with entryIds", async () => {
+		const dir = await fs.mkdtemp(path.join(os.tmpdir(), "omp-rpc-cold-page-"));
+		try {
+			const store = ColdStore.open(dir);
+			if (!store) throw new Error("Expected ColdStore.open to succeed");
+			const messages = Array.from({ length: 6 }, (_, index) => message(index, 4096));
+			const entryIds = messages.map((_, index) => `cold-${index}`);
+			for (const msg of messages) {
+				expect(store.stow(msg, "content")).toBe(true);
+				expect(typeof Object.getOwnPropertyDescriptor(msg, "content")?.get).toBe("function");
+			}
+
+			const snap: RpcMessageSnapshot = {
+				sessionId: "sess-real-cold",
+				leafId: "cold-5",
+				messageCount: messages.length,
+				bodyRevision: 1,
+			};
+			const tailPage = pageRpcMessages(messages, snap, { limit: 2, tail: true, entryIds });
+			expect(tailPage.messages).toHaveLength(2);
+			expect((tailPage.messages[0] as { entryId?: string }).entryId).toBe("cold-4");
+			expect((tailPage.messages[1] as { entryId?: string }).entryId).toBe("cold-5");
+
+			// Returned page entries carry plain materialized data properties, so later JSON encoding
+			// outside readColdTransiently never touches the stowed source messages.
+			for (const pageMessage of tailPage.messages) {
+				const descriptor = Object.getOwnPropertyDescriptor(pageMessage, "content");
+				expect(descriptor && "value" in descriptor).toBe(true);
+			}
+			const encoded = encodeRpcFrame({
+				id: "cold-tail",
+				type: "response",
+				command: "get_transcript_page",
+				success: true,
+				data: tailPage,
+			});
+			expect(JSON.parse(encoded).data.messages[0].content).toBe(`4:${"x".repeat(4096)}`);
+
+			// Every original message (both un-paged 0..3 and paged 4..5) remains stowed in ColdStore!
+			for (const msg of messages) {
+				const descriptor = Object.getOwnPropertyDescriptor(msg, "content");
+				expect(typeof descriptor?.get).toBe("function");
+			}
+
+			// Shallow-cloning inside readColdTransiently also materializes ColdStore fields when entryIds is omitted.
+			const plainPage = pageRpcMessages(messages, snap, { limit: 2, tail: true });
+			expect(plainPage.messages).toHaveLength(2);
+			for (const [offset, pageMessage] of plainPage.messages.entries()) {
+				const source = messages[4 + offset]!;
+				expect(pageMessage).not.toBe(source);
+				const descriptor = Object.getOwnPropertyDescriptor(pageMessage, "content");
+				expect(descriptor && "value" in descriptor).toBe(true);
+				expect((pageMessage as { content?: unknown }).content).toBe(`${4 + offset}:${"x".repeat(4096)}`);
+				expect(typeof Object.getOwnPropertyDescriptor(source, "content")?.get).toBe("function");
+			}
+		} finally {
+			await fs.rm(dir, { recursive: true, force: true });
+		}
 	});
 });

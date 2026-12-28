@@ -108,6 +108,17 @@ function nonEmpty(value: unknown): value is string {
 	return typeof value === "string" && value.length > 0;
 }
 
+/** 限制 RPC 串行队列等待目录发现的时间，超时后由宿主跟踪迟到的刷新。 */
+export async function awaitDiscoveryBounded(refresh: Promise<void>): Promise<boolean> {
+	const timeout = Promise.withResolvers<false>();
+	const timer = setTimeout(() => timeout.resolve(false), 4_000);
+	try {
+		return await Promise.race([refresh.then(() => true as const), timeout.promise]);
+	} finally {
+		clearTimeout(timer);
+	}
+}
+
 /**
  * 按 provider + id 精确查找可用模型，`oryn_select_model`、`set_model`、`open_session`、`switch_session` 共用。
  *
@@ -115,14 +126,19 @@ function nonEmpty(value: unknown): value is string {
  * 刷新这一个 provider 再查一次：进程可能早于新模型上架启动（冻结的 orb 解冻后还是原进程），手里的目录是旧的。
  * 目录命中时不等待也不联网。
  */
-export async function findRpcModel(session: RpcModelLookupSession, provider: string, modelId: string) {
+export async function findRpcModel(
+	session: RpcModelLookupSession,
+	provider: string,
+	modelId: string,
+	onPending?: (refresh: Promise<void>) => void,
+) {
 	const find = () => session.getAvailableModels().find(m => m.provider === provider && m.id === modelId);
 	const model = find();
 	if (model) return model;
-	await session.modelRegistry.awaitBackgroundRefresh();
-	const discovered = find();
-	if (discovered) return discovered;
-	await session.modelRegistry.refreshProvider(provider, "online");
+	const refresh = session.modelRegistry.awaitBackgroundRefresh().then(async () => {
+		if (!find()) await session.modelRegistry.refreshProvider(provider, "online");
+	});
+	if (!(await awaitDiscoveryBounded(refresh))) onPending?.(refresh);
 	return find();
 }
 

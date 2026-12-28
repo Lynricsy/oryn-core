@@ -910,8 +910,11 @@ export class RpcClient {
 	/**
 	 * Get current session state.
 	 */
-	async getState(): Promise<RpcSessionState> {
-		const response = await this.#send({ type: "get_state" });
+	async getState(options?: { includeDump?: boolean }): Promise<RpcSessionState> {
+		const response = await this.#send({
+			type: "get_state",
+			...(options?.includeDump !== undefined ? { includeDump: options.includeDump } : {}),
+		});
 		const state = this.#getData<RpcSessionState>(response);
 		return {
 			...state,
@@ -1081,12 +1084,16 @@ export class RpcClient {
 		subagentId?: string;
 		sessionFile?: string;
 		fromByte?: number;
+		includeEntries?: boolean;
+		maxBytes?: number;
 	}): Promise<RpcSubagentMessagesResult> {
 		const response = await this.#send({
 			type: "get_subagent_messages",
 			subagentId: selector.subagentId,
 			sessionFile: selector.sessionFile,
 			fromByte: selector.fromByte,
+			includeEntries: selector.includeEntries,
+			maxBytes: selector.maxBytes,
 		});
 		return this.#getData<RpcSubagentMessagesResult>(response);
 	}

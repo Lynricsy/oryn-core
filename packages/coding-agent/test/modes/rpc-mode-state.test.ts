@@ -73,3 +73,20 @@ it("get_state reports every mode off when settings leave them off", async () => 
 		await client.stop();
 	}
 }, 30_000);
+
+it("get_state omits systemPrompt and dumpTools by default and includes them when includeDump is true", async () => {
+	using dir = TempDir.createSync("omp-rpc-state-dump-");
+	const client = clientFor(dir.path());
+	try {
+		await client.start();
+		const compactState = await client.getState();
+		expect(compactState.systemPrompt).toBeUndefined();
+		expect(compactState.dumpTools).toBeUndefined();
+
+		const fullState = await client.getState({ includeDump: true });
+		expect(Array.isArray(fullState.systemPrompt)).toBe(true);
+		expect(Array.isArray(fullState.dumpTools)).toBe(true);
+	} finally {
+		await client.stop();
+	}
+}, 30_000);

@@ -19,8 +19,12 @@ export type LeaseReply = { result: boolean | boolean[] | null | undefined } | { 
 export type LeaseWorkerInput =
 	| { type: "init"; replies: MessagePort; state: Int32Array; dir: string; tcp?: string }
 	| ({ type: "request" } & LeaseRequest)
+	| ({ type: "async_request"; requestId: number } & LeaseRequest)
 	| { type: "ack"; id: string; error?: string };
-export type LeaseWorkerEvent = { type: "control"; id: string; control: MoveControl } | { type: "lost"; error: string };
+export type LeaseWorkerEvent =
+	| { type: "control"; id: string; control: MoveControl }
+	| { type: "lost"; error: string }
+	| { type: "async_reply"; requestId: number; reply: LeaseReply };
 
 // Storage is synchronous. Only this worker runs the asynchronous daemon client; its
 // dedicated reply port and futex do not pump user code inside a storage mutation.
@@ -28,6 +32,16 @@ class LeaseBridge {
 	readonly #worker: Worker;
 	readonly #state = new Int32Array(new SharedArrayBuffer(3 * Int32Array.BYTES_PER_ELEMENT)); // [reply counter, connection lost, handoff wait ms]
 	readonly #replies: MessagePort;
+	readonly #pendingAsync = new Map<
+		number,
+		{
+			request: LeaseRequest;
+			resolve: (value: boolean | boolean[] | null | undefined) => void;
+			reject: (error: Error) => void;
+			timer: NodeJS.Timeout;
+		}
+	>();
+	#nextAsyncRequestId = 1;
 	#controls: Promise<void> = Promise.resolve();
 	#closed = false;
 
@@ -46,6 +60,7 @@ class LeaseBridge {
 		this.#worker.addEventListener("message", (event: MessageEvent<LeaseWorkerEvent>) => {
 			const message = event.data;
 			if (message.type === "lost") this.close();
+			else if (message.type === "async_reply") this.#settleAsyncReply(message.requestId, message.reply);
 			else this.#controls = this.#controls.then(() => this.#apply(message.id, message.control));
 		});
 		this.#worker.addEventListener("close", () => this.close());
@@ -89,6 +104,18 @@ class LeaseBridge {
 		if (bridges.get(this.endpoint) === this) bridges.delete(this.endpoint);
 		this.#replies.close();
 		this.#worker.terminate();
+		for (const pending of this.#pendingAsync.values()) {
+			clearTimeout(pending.timer);
+			if (pending.request.method === "probe") {
+				pending.reject(new Error("Session lease daemon connection was lost"));
+			} else {
+				logger.warn("Session lease daemon connection was lost; continuing without the daemon", {
+					method: pending.request.method,
+				});
+				pending.resolve(null);
+			}
+		}
+		this.#pendingAsync.clear();
 		for (const lease of heldKeys.values()) {
 			if (lease.client !== this) continue;
 			lease.client = undefined;
@@ -134,6 +161,77 @@ class LeaseBridge {
 		// The worker flags a lost connection before it replies, so a failure on a live one is a refusal.
 		if (reply && !this.lost) throw new Error(reply.error);
 		return this.#offline(request);
+	}
+
+	/**
+	 * Non-blocking counterpart of {@link request} for main-thread RPC handlers (`get_session_lease`) that must
+	 * never freeze the event loop on `Atomics.wait`. Replies return over `postMessage` keyed by `requestId` so
+	 * they never collide with synchronous futex/port requests on the same bridge.
+	 */
+	requestAsync(request: LeaseRequest): Promise<boolean | boolean[] | null | undefined> {
+		if (this.lost) {
+			try {
+				return Promise.resolve(this.#offline(request));
+			} catch (error) {
+				return Promise.reject(error instanceof Error ? error : new Error(String(error)));
+			}
+		}
+		const requestId = this.#nextAsyncRequestId++;
+		const { promise, resolve, reject } = Promise.withResolvers<boolean | boolean[] | null | undefined>();
+		Atomics.store(this.#state, 2, 0);
+		const armTimeout = (timeoutMs: number): NodeJS.Timeout =>
+			setTimeout(() => {
+				const pending = this.#pendingAsync.get(requestId);
+				if (!pending) return;
+				const handoff = Atomics.load(this.#state, 2);
+				if (handoff > 0 && timeoutMs === 10_000) {
+					Atomics.store(this.#state, 2, 0);
+					pending.timer = armTimeout(handoff);
+					return;
+				}
+				this.#pendingAsync.delete(requestId);
+				if (this.#pendingAsync.size === 0 && !this.#closed) this.#worker.unref();
+				const delayMs = Math.min((stalls.get(this.endpoint)?.delayMs ?? STALL_MIN_MS / 2) * 2, STALL_MAX_MS);
+				stalls.set(this.endpoint, { retryAt: Date.now() + delayMs, delayMs });
+				if (request.method === "probe") {
+					pending.reject(new Error("Session lease probe timed out"));
+				} else {
+					logger.warn("Session lease request timed out; continuing without the daemon", {
+						method: request.method,
+						retryInMs: delayMs,
+					});
+					pending.resolve(null);
+				}
+				this.close();
+			}, timeoutMs);
+
+		if (this.#pendingAsync.size === 0) this.#worker.ref();
+		const timer = armTimeout(10_000);
+		this.#pendingAsync.set(requestId, { request, resolve, reject, timer });
+		this.#worker.postMessage({ type: "async_request", requestId, ...request } satisfies LeaseWorkerInput);
+		return promise;
+	}
+
+	#settleAsyncReply(requestId: number, reply: LeaseReply): void {
+		const pending = this.#pendingAsync.get(requestId);
+		if (!pending) return;
+		this.#pendingAsync.delete(requestId);
+		clearTimeout(pending.timer);
+		if (this.#pendingAsync.size === 0 && !this.#closed) this.#worker.unref();
+		stalls.delete(this.endpoint);
+		if (!("error" in reply)) {
+			pending.resolve(reply.result);
+			return;
+		}
+		if (!this.lost) {
+			pending.reject(new Error(reply.error));
+			return;
+		}
+		try {
+			pending.resolve(this.#offline(pending.request));
+		} catch (error) {
+			pending.reject(error instanceof Error ? error : new Error(String(error)));
+		}
 	}
 
 	/** Answer `request` without the daemon after its connection was lost; held claims go back to the offline queue. */
@@ -190,6 +288,24 @@ function bridge({ endpoint, socket, tcp } = daemonTarget()): LeaseBridge | undef
 	if (!tcp && isBunTestRuntime() && !process.env[DAEMON_DIR_ENV]) return undefined;
 	// No daemon to probe; avoid even creating a thread in an offline Unix process.
 	if (!tcp && process.platform !== "win32" && !fs.lstatSync(socket, { throwIfNoEntry: false })) return undefined;
+	const client = new LeaseBridge(endpoint, daemonDir(), tcp);
+	bridges.set(endpoint, client);
+	return client;
+}
+
+async function bridgeAsync({ endpoint, socket, tcp } = daemonTarget()): Promise<LeaseBridge | undefined> {
+	if (stalled(endpoint)) return undefined;
+	const existing = bridges.get(endpoint);
+	if (existing && !existing.lost) return existing;
+	existing?.close();
+	if (!tcp && isBunTestRuntime() && !process.env[DAEMON_DIR_ENV]) return undefined;
+	if (!tcp && process.platform !== "win32") {
+		const stat = await fs.promises.lstat(socket).catch(() => undefined);
+		if (!stat) return undefined;
+	}
+	const rechecked = bridges.get(endpoint);
+	if (rechecked && !rechecked.lost) return rechecked;
+	if (stalled(endpoint)) return undefined;
 	const client = new LeaseBridge(endpoint, daemonDir(), tcp);
 	bridges.set(endpoint, client);
 	return client;
@@ -384,6 +500,33 @@ export function probeSessionLeases(ids: readonly string[], profile = getSessions
 		try {
 			const client = enrolledBridge();
 			const result = client?.request({ method: "probe", params: { profile, ids } });
+			if (Array.isArray(result)) remote = result;
+		} catch {
+			failed = true;
+		}
+	}
+	for (const [index, id] of ids.entries()) {
+		if (heldKeys.has(`session:${id}`) || remote?.[index]) report.held.push(id);
+		else if (failed) report.unknown.push(id);
+	}
+	return report;
+}
+
+/** Non-blocking counterpart of {@link probeSessionLeases}; never blocks the JS event loop on `Atomics.wait`. */
+export async function probeSessionLeasesAsync(
+	ids: readonly string[],
+	profile = getSessionsDir(),
+): Promise<SessionLeaseReport> {
+	const report: SessionLeaseReport = { held: [], unknown: [] };
+	if (!ids.length) return report;
+	let remote: boolean[] | undefined;
+	let failed = false;
+	const target = daemonTarget();
+	if (stalled(target.endpoint)) failed = true;
+	else if (!ids.every(id => heldKeys.has(`session:${id}`))) {
+		try {
+			const client = await bridgeAsync(target);
+			const result = await client?.requestAsync({ method: "probe", params: { profile, ids } });
 			if (Array.isArray(result)) remote = result;
 		} catch {
 			failed = true;

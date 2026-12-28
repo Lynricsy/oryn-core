@@ -303,15 +303,44 @@ func (v *ImageContentDetail) UnmarshalJSON(data []byte) error {
 	return unknownValue("ImageContentDetail", s)
 }
 
+type AudioFormat struct {
+	Type       string   `json:"type"`
+	SampleRate *float64 `json:"sampleRate,omitempty"`
+	// Extra holds undeclared keys and declared keys whose value did not decode (that field stays zero).
+	// Encoding writes them back, over a declared field with the same key.
+	Extra map[string]json.RawMessage `json:"-"`
+}
+
+func (v *AudioFormat) UnmarshalJSON(data []byte) error {
+	return decodeWith(data, "AudioFormat", v.decodeFrom)
+}
+
+func (v *AudioFormat) decodeFrom(raw map[string]json.RawMessage) error {
+	var out AudioFormat
+	d := fieldDecoder{raw: raw, owner: "AudioFormat", open: true}
+	d.required("type", &out.Type)
+	d.optional("sampleRate", &out.SampleRate)
+	out.Extra = d.rest()
+	if d.err != nil {
+		return d.err
+	}
+	*v = out
+	return nil
+}
+
+func (v AudioFormat) MarshalJSON() ([]byte, error) {
+	type plain AudioFormat
+	return encodeObject(plain(v), "", v.Extra)
+}
+
 // Inline audio attachment carried in user or tool-result messages.
 type AudioContent struct {
 	// Base64-encoded audio bytes.
-	Data            string   `json:"data"`
-	MimeType        string   `json:"mimeType"`
-	Format          *string  `json:"format,omitempty"`
-	SampleRate      *float64 `json:"sampleRate,omitempty"`
-	DurationSeconds *float64 `json:"durationSeconds,omitempty"`
-	SourcePath      *string  `json:"sourcePath,omitempty"`
+	Data            string       `json:"data"`
+	MimeType        string       `json:"mimeType"`
+	Format          *AudioFormat `json:"format,omitempty"`
+	DurationSeconds *float64     `json:"durationSeconds,omitempty"`
+	SourcePath      *string      `json:"sourcePath,omitempty"`
 	// Extra holds undeclared keys and declared keys whose value did not decode (that field stays zero).
 	// Encoding writes them back, over a declared field with the same key.
 	Extra map[string]json.RawMessage `json:"-"`
@@ -328,7 +357,6 @@ func (v *AudioContent) decodeFrom(raw map[string]json.RawMessage) error {
 	d.required("data", &out.Data)
 	d.required("mimeType", &out.MimeType)
 	d.optional("format", &out.Format)
-	d.optional("sampleRate", &out.SampleRate)
 	d.optional("durationSeconds", &out.DurationSeconds)
 	d.optional("sourcePath", &out.SourcePath)
 	out.Extra = d.rest()
@@ -342,6 +370,84 @@ func (v *AudioContent) decodeFrom(raw map[string]json.RawMessage) error {
 func (v AudioContent) MarshalJSON() ([]byte, error) {
 	type plain AudioContent
 	return encodeObject(plain(v), `"type":"audio"`, v.Extra)
+}
+
+type VideoReferenceMetadata struct {
+	DurationSeconds *float64 `json:"durationSeconds,omitempty"`
+	Width           *float64 `json:"width,omitempty"`
+	Height          *float64 `json:"height,omitempty"`
+	SourceFps       *float64 `json:"sourceFps,omitempty"`
+	HasAudio        *bool    `json:"hasAudio,omitempty"`
+	FileSize        *float64 `json:"fileSize,omitempty"`
+	// Extra holds undeclared keys and declared keys whose value did not decode (that field stays zero).
+	// Encoding writes them back, over a declared field with the same key.
+	Extra map[string]json.RawMessage `json:"-"`
+}
+
+func (v *VideoReferenceMetadata) UnmarshalJSON(data []byte) error {
+	return decodeWith(data, "VideoReferenceMetadata", v.decodeFrom)
+}
+
+func (v *VideoReferenceMetadata) decodeFrom(raw map[string]json.RawMessage) error {
+	var out VideoReferenceMetadata
+	d := fieldDecoder{raw: raw, owner: "VideoReferenceMetadata", open: true}
+	d.optional("durationSeconds", &out.DurationSeconds)
+	d.optional("width", &out.Width)
+	d.optional("height", &out.Height)
+	d.optional("sourceFps", &out.SourceFps)
+	d.optional("hasAudio", &out.HasAudio)
+	d.optional("fileSize", &out.FileSize)
+	out.Extra = d.rest()
+	if d.err != nil {
+		return d.err
+	}
+	*v = out
+	return nil
+}
+
+func (v VideoReferenceMetadata) MarshalJSON() ([]byte, error) {
+	type plain VideoReferenceMetadata
+	return encodeObject(plain(v), "", v.Extra)
+}
+
+// Video reference attachment carried in user or tool-result messages.
+type VideoReferenceContent struct {
+	VideoID    string                  `json:"videoId"`
+	SourcePath string                  `json:"sourcePath"`
+	MimeType   string                  `json:"mimeType"`
+	Preview    *ImageContent           `json:"preview,omitempty"`
+	Data       *string                 `json:"data,omitempty"`
+	Metadata   *VideoReferenceMetadata `json:"metadata,omitempty"`
+	// Extra holds undeclared keys and declared keys whose value did not decode (that field stays zero).
+	// Encoding writes them back, over a declared field with the same key.
+	Extra map[string]json.RawMessage `json:"-"`
+}
+
+func (v *VideoReferenceContent) UnmarshalJSON(data []byte) error {
+	return decodeWith(data, "VideoReferenceContent", v.decodeFrom)
+}
+
+func (v *VideoReferenceContent) decodeFrom(raw map[string]json.RawMessage) error {
+	var out VideoReferenceContent
+	d := fieldDecoder{raw: raw, owner: "VideoReferenceContent", open: true}
+	d.constant("type", "video")
+	d.required("videoId", &out.VideoID)
+	d.required("sourcePath", &out.SourcePath)
+	d.required("mimeType", &out.MimeType)
+	d.optional("preview", &out.Preview)
+	d.optional("data", &out.Data)
+	d.optional("metadata", &out.Metadata)
+	out.Extra = d.rest()
+	if d.err != nil {
+		return d.err
+	}
+	*v = out
+	return nil
+}
+
+func (v VideoReferenceContent) MarshalJSON() ([]byte, error) {
+	type plain VideoReferenceContent
+	return encodeObject(plain(v), `"type":"video"`, v.Extra)
 }
 
 type ToolCall struct {
@@ -458,9 +564,10 @@ type UserContentVariant interface {
 	isUserContent()
 }
 
-func (TextContent) isUserContent()  {}
-func (ImageContent) isUserContent() {}
-func (AudioContent) isUserContent() {}
+func (TextContent) isUserContent()           {}
+func (ImageContent) isUserContent()          {}
+func (AudioContent) isUserContent()          {}
+func (VideoReferenceContent) isUserContent() {}
 
 func (v UserContent) MarshalJSON() ([]byte, error) {
 	return encodeVariant("UserContent", v.Value)
@@ -483,6 +590,8 @@ func (v *UserContent) decodeFrom(raw map[string]json.RawMessage) error {
 		value, err = decodeVariant[ImageContent](raw)
 	case "audio":
 		value, err = decodeVariant[AudioContent](raw)
+	case "video":
+		value, err = decodeVariant[VideoReferenceContent](raw)
 	default:
 		return unknownValue("UserContent.type", tag)
 	}
@@ -1159,6 +1268,8 @@ type FileMentionItem struct {
 	ByteSize      *int64                        `json:"byteSize,omitempty"`
 	SkippedReason *FileMentionItemSkippedReason `json:"skippedReason,omitempty"`
 	Image         *ImageContent                 `json:"image,omitempty"`
+	Audio         *AudioContent                 `json:"audio,omitempty"`
+	Video         *VideoReferenceContent        `json:"video,omitempty"`
 	// Extra holds undeclared keys and declared keys whose value did not decode (that field stays zero).
 	// Encoding writes them back, over a declared field with the same key.
 	Extra map[string]json.RawMessage `json:"-"`
@@ -1177,6 +1288,8 @@ func (v *FileMentionItem) decodeFrom(raw map[string]json.RawMessage) error {
 	d.optional("byteSize", &out.ByteSize)
 	d.optional("skippedReason", &out.SkippedReason)
 	d.optional("image", &out.Image)
+	d.optional("audio", &out.Audio)
+	d.optional("video", &out.Video)
 	out.Extra = d.rest()
 	if d.err != nil {
 		return d.err
@@ -2008,6 +2121,7 @@ type ModelInfo struct {
 	PreferWebsockets       *bool                      `json:"preferWebsockets,omitempty"`
 	ContextPromotionTarget *string                    `json:"contextPromotionTarget,omitempty"`
 	Priority               *int64                     `json:"priority,omitempty"`
+	SupportsDoses          *bool                      `json:"supportsDoses,omitempty"`
 	Thinking               *ThinkingConfig            `json:"thinking,omitempty"`
 	Compat                 map[string]json.RawMessage `json:"compat,omitempty"`
 }
@@ -2034,6 +2148,7 @@ func (v *ModelInfo) decodeFrom(raw map[string]json.RawMessage) error {
 	d.optional("preferWebsockets", &out.PreferWebsockets)
 	d.optional("contextPromotionTarget", &out.ContextPromotionTarget)
 	d.optional("priority", &out.Priority)
+	d.optional("supportsDoses", &out.SupportsDoses)
 	d.optional("thinking", &out.Thinking)
 	d.optional("compat", &out.Compat)
 	if d.err != nil {
@@ -4348,6 +4463,8 @@ type SubagentMessages struct {
 	Reset    bool                         `json:"reset"`
 	Entries  []map[string]json.RawMessage `json:"entries"`
 	Messages []AgentMessage               `json:"messages"`
+	// True when `maxBytes` bounded the read and more bytes remain in the file.
+	HasMore *bool `json:"hasMore,omitempty"`
 }
 
 func (v *SubagentMessages) UnmarshalJSON(data []byte) error {
@@ -4363,6 +4480,7 @@ func (v *SubagentMessages) decodeFrom(raw map[string]json.RawMessage) error {
 	d.required("reset", &out.Reset)
 	d.required("entries", &out.Entries)
 	d.required("messages", &out.Messages)
+	d.optional("hasMore", &out.HasMore)
 	if d.err != nil {
 		return d.err
 	}
@@ -10849,9 +10967,11 @@ func (c Commands) GetSubagents(ctx context.Context) ([]SubagentSnapshot, error) 
 
 // GetSubagentMessagesCommand holds the parameters of "get_subagent_messages".
 type GetSubagentMessagesCommand struct {
-	SubagentID  *string `json:"subagentId,omitempty"`
-	SessionFile *string `json:"sessionFile,omitempty"`
-	FromByte    *int64  `json:"fromByte,omitempty"`
+	SubagentID     *string `json:"subagentId,omitempty"`
+	SessionFile    *string `json:"sessionFile,omitempty"`
+	FromByte       *int64  `json:"fromByte,omitempty"`
+	IncludeEntries *bool   `json:"includeEntries,omitempty"`
+	MaxBytes       *int64  `json:"maxBytes,omitempty"`
 }
 
 // GetSubagentMessages sends "get_subagent_messages": Read a subagent transcript by id or registered session file (`subagentId` wins).

@@ -17,18 +17,30 @@ import {
 } from "../../task";
 import type { EventBus } from "../../utils/event-bus";
 import type {
+	RpcDeltaSubagentEventFrame,
+	RpcMessageUpdates,
 	RpcSubagentEventFrame,
 	RpcSubagentFrame,
 	RpcSubagentMessagesResult,
 	RpcSubagentSnapshot,
 	RpcSubagentSubscriptionLevel,
 } from "./rpc-types";
+import { projectMessageUpdateDelta } from "./rpc-session-events";
 import { readPersistedSubagents } from "./rpc-subagent-restore";
 
 export interface RpcSubagentTranscriptSelector {
 	subagentId?: string;
 	sessionFile?: string;
 	fromByte?: number;
+	includeEntries?: boolean;
+	maxBytes?: number;
+}
+
+export interface ReadRpcSubagentTranscriptOptions {
+	/** When false, omit raw `entries` (`entries: []`) while still returning projected `messages`. Defaults to true. */
+	includeEntries?: boolean;
+	/** Maximum bytes to read from `fromByte`, aligned to the last complete line (`\n`); advances at least one complete line if oversized. */
+	maxBytes?: number;
 }
 
 type RpcSubagentOutput = (frame: RpcSubagentFrame) => void;
@@ -86,8 +98,19 @@ function addPruned(set: Set<string>, value: string, maxSize: number): void {
 	}
 }
 
-export async function readRpcSubagentTranscript(sessionFile: string, fromByte = 0): Promise<RpcSubagentMessagesResult> {
+const utf8Decoder = new TextDecoder("utf-8");
+
+export async function readRpcSubagentTranscript(
+	sessionFile: string,
+	fromByte = 0,
+	options: ReadRpcSubagentTranscriptOptions = {},
+): Promise<RpcSubagentMessagesResult> {
 	let startByte = Number.isFinite(fromByte) ? Math.max(0, Math.trunc(fromByte)) : 0;
+	const includeEntries = options.includeEntries ?? true;
+	const maxBytes =
+		options.maxBytes !== undefined && Number.isSafeInteger(options.maxBytes) && options.maxBytes > 0
+			? options.maxBytes
+			: undefined;
 	const file = Bun.file(sessionFile);
 	let size: number;
 	try {
@@ -101,6 +124,7 @@ export async function readRpcSubagentTranscript(sessionFile: string, fromByte = 
 			reset: false,
 			entries: [],
 			messages: [],
+			...(maxBytes !== undefined ? { hasMore: false } : {}),
 		};
 	}
 	let reset = false;
@@ -109,12 +133,67 @@ export async function readRpcSubagentTranscript(sessionFile: string, fromByte = 
 		reset = true;
 	}
 
-	const text = startByte >= size ? "" : await file.slice(startByte).text();
-	const lastNewline = text.lastIndexOf("\n");
-	const completeText = lastNewline >= 0 ? text.slice(0, lastNewline + 1) : "";
-	const entries = completeText.length > 0 ? parseSessionEntries(completeText) : [];
-	const nextByte = startByte + Buffer.byteLength(completeText, "utf8");
+	let completeText = "";
+	let nextByte = startByte;
+	let hasMore: boolean | undefined;
 
+	if (maxBytes === undefined) {
+		const text = startByte >= size ? "" : await file.slice(startByte).text();
+		const lastNewline = text.lastIndexOf("\n");
+		completeText = lastNewline >= 0 ? text.slice(0, lastNewline + 1) : "";
+		nextByte = startByte + Buffer.byteLength(completeText, "utf8");
+	} else if (startByte >= size) {
+		hasMore = false;
+	} else {
+		const readEnd = Math.min(size, startByte + maxBytes);
+		const chunk = await file.slice(startByte, readEnd).bytes();
+		const lastNewline = chunk.lastIndexOf(0x0a);
+		if (lastNewline >= 0) {
+			const completeBytes = chunk.subarray(0, lastNewline + 1);
+			completeText = utf8Decoder.decode(completeBytes);
+			nextByte = startByte + completeBytes.byteLength;
+			hasMore = readEnd < size;
+		} else if (readEnd < size) {
+			// Single line exceeds maxBytes: advance until the first newline so pagination never stalls.
+			const parts: Uint8Array[] = [chunk];
+			let totalBytes = chunk.byteLength;
+			let cursor = readEnd;
+			let foundNewline = false;
+			const scanStep = Math.max(maxBytes, 64 * 1024);
+			while (cursor < size) {
+				const nextEnd = Math.min(size, cursor + scanStep);
+				const more = await file.slice(cursor, nextEnd).bytes();
+				const nl = more.indexOf(0x0a);
+				if (nl >= 0) {
+					const tail = more.subarray(0, nl + 1);
+					parts.push(tail);
+					totalBytes += tail.byteLength;
+					foundNewline = true;
+					break;
+				}
+				parts.push(more);
+				totalBytes += more.byteLength;
+				cursor = nextEnd;
+			}
+			if (foundNewline) {
+				const combined = new Uint8Array(totalBytes);
+				let offset = 0;
+				for (const part of parts) {
+					combined.set(part, offset);
+					offset += part.byteLength;
+				}
+				completeText = utf8Decoder.decode(combined);
+				nextByte = startByte + totalBytes;
+				hasMore = nextByte < size;
+			} else {
+				hasMore = false;
+			}
+		} else {
+			hasMore = false;
+		}
+	}
+
+	const entries = completeText.length > 0 ? parseSessionEntries(completeText) : [];
 	const messages: AgentMessage[] = [];
 	for (const entry of entries) {
 		const message = projectTranscriptEntry(entry);
@@ -126,8 +205,9 @@ export async function readRpcSubagentTranscript(sessionFile: string, fromByte = 
 		fromByte: startByte,
 		nextByte,
 		reset,
-		entries,
+		entries: includeEntries ? entries : [],
 		messages,
+		...(hasMore !== undefined ? { hasMore } : {}),
 	};
 }
 
@@ -147,7 +227,9 @@ export class RpcSubagentRegistry {
 	#observabilityBus: EventBus | undefined;
 	#output: RpcSubagentOutput;
 	#subscriptionLevel: RpcSubagentSubscriptionLevel = "off";
+	#messageUpdates: RpcMessageUpdates = "full";
 	#sessionFile: () => string | undefined;
+	#sessionEntries: () => readonly unknown[];
 	/** The session file whose saved agents were read back, and that read. */
 	#restored: { sessionFile: string; done: Promise<void> } | undefined;
 
@@ -155,10 +237,12 @@ export class RpcSubagentRegistry {
 		observabilityBus: EventBus,
 		output: RpcSubagentOutput,
 		sessionFile: () => string | undefined = () => undefined,
+		sessionEntries: () => readonly unknown[] = () => [],
 	) {
 		this.#observabilityBus = observabilityBus;
 		this.#output = output;
 		this.#sessionFile = sessionFile;
+		this.#sessionEntries = sessionEntries;
 		this.#unsubscribers.push(
 			observabilityBus.on(TASK_SUBAGENT_LIFECYCLE_CHANNEL, data => {
 				this.handleLifecycle(data as SubagentLifecyclePayload);
@@ -218,7 +302,7 @@ export class RpcSubagentRegistry {
 		if (this.#restored?.sessionFile === sessionFile) return this.#restored.done;
 		const restored = {
 			sessionFile,
-			done: readPersistedSubagents(sessionFile, MAX_RETAINED_TERMINAL_SUBAGENTS).then(
+			done: readPersistedSubagents(sessionFile, MAX_RETAINED_TERMINAL_SUBAGENTS, this.#sessionEntries()).then(
 				rows => {
 					if (this.#restored !== restored) return;
 					for (const row of rows) {
@@ -249,6 +333,10 @@ export class RpcSubagentRegistry {
 			this.#eventUnsubscribe = undefined;
 		}
 		this.#subscriptionLevel = level;
+	}
+
+	setMessageUpdates(mode: RpcMessageUpdates): void {
+		this.#messageUpdates = mode;
 	}
 
 	getSubscriptionLevel(): RpcSubagentSubscriptionLevel {
@@ -414,6 +502,16 @@ export class RpcSubagentRegistry {
 	handleEvent(payload: SubagentEventPayload): void {
 		if (this.#staleSubagentIds.has(payload.id)) return;
 		if (this.#subscriptionLevel !== "events") return;
+		if (this.#messageUpdates === "delta" && payload.event.type === "message_update") {
+			this.#output({
+				type: "subagent_event",
+				payload: {
+					...payload,
+					event: projectMessageUpdateDelta(payload.event),
+				},
+			} satisfies RpcDeltaSubagentEventFrame);
+			return;
+		}
 		this.#output({ type: "subagent_event", payload } satisfies RpcSubagentEventFrame);
 	}
 

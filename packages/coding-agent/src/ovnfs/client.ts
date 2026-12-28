@@ -246,6 +246,6 @@ export async function callSocket<T>(socket: string, op: string, args: object, si
 }
 
 /** The optional request fields the daemon at `socket` honors; empty for one that names none. */
-export async function socketFeatures(socket: string): Promise<ReadonlySet<string>> {
-	return (await connection(socket)).features;
+export async function socketFeatures(socket: string, signal?: AbortSignal): Promise<ReadonlySet<string>> {
+	return (await connection(socket, signal)).features;
 }

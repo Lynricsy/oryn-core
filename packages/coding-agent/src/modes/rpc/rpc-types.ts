@@ -31,6 +31,7 @@ import type {
 	Effort,
 	ImageContent,
 	Model,
+	ModelDoses,
 	TextContent,
 	ThinkingContent,
 	ToolExample,
@@ -43,6 +44,7 @@ import type { CopyTarget } from "../view-model/overlays/copy-targets";
 import type { LoopConditionConfig, LoopLimitRuntime } from "../view-model/status-line/loop";
 import type { ManagedSkillProvenance } from "../../autolearn/managed-skills";
 import type { ProviderDiscoveryState } from "../../config/model-provider-discovery";
+import type { PreferredModel } from "../../session/retry-fallback-chains";
 import type { BashResult } from "../../exec/bash-executor";
 import type {
 	ContextUsage,
@@ -154,7 +156,7 @@ export type RpcCommand =
 	  }
 
 	// State
-	| { id?: string; type: "get_state" }
+	| { id?: string; type: "get_state"; includeDump?: boolean }
 	| { id?: string; type: "sync_editor_draft"; sessionId: string; text: string }
 	| { id?: string; type: "ensure_local_directory" }
 	| { id?: string; type: "set_fast_mode"; enabled: boolean; ultrafast?: boolean }
@@ -200,6 +202,8 @@ export type RpcCommand =
 			subagentId?: string;
 			sessionFile?: string;
 			fromByte?: number;
+			includeEntries?: boolean;
+			maxBytes?: number;
 	  }
 	| { id?: string; type: "cancel_subagent"; subagentId: string }
 	| {
@@ -394,12 +398,13 @@ export type RpcCommand =
 
 	// Messages
 	| { id?: string; type: "get_messages" }
-	| { id?: string; type: "get_messages_page"; cursor?: string; limit?: number }
+	| { id?: string; type: "get_messages_page"; cursor?: string; limit?: number; tail?: boolean }
 	| {
 			id?: string;
 			type: "get_transcript_page";
 			cursor?: string;
 			limit?: number;
+			tail?: boolean;
 			afterEntryId?: string;
 			expectedSessionId?: string;
 			expectedBodyRevision?: number;
@@ -480,7 +485,7 @@ export type RpcCommand =
 	  }
 
 	// Model roles & presets
-	| { id?: string; type: "get_model_roles" }
+	| { id?: string; type: "get_model_roles"; deduplicatePools?: boolean }
 	| {
 			id?: string;
 			type: "set_model_role";
@@ -901,6 +906,8 @@ export interface RpcSessionState {
 	slowModeScope?: "session" | "global";
 	/** Usage-limit stage of the active model's account; absent outside wrap-up and low priority. */
 	usageLimit?: UsageLimitState;
+	/** Model this session left during a usage/rate-limit fallback and intends to return to when quota recovers. */
+	preferredModel?: PreferredModel | null;
 	/** Effective sampling values and session-scoped overrides (`/sampling`). */
 	sampling?: RpcSamplingState;
 	/** The advisor setting is on for this session, even when no advisor model resolved. */
@@ -1779,6 +1786,8 @@ export interface RpcModelRoleEntry extends RpcModelRoleMetadata {
 	/** Set when `model` names one of `candidates`; absent for aliases, fallback chains and other models. */
 	selected?: RpcModelRoleSelection;
 	source: string;
+	/** Shared key into `RpcModelRolesResult.candidatePools` when `deduplicatePools` was requested. */
+	candidatePool?: string;
 	/** Available models accepted by this role, including keyless/local runners. */
 	candidates: RpcModelRoleCandidate[];
 }
@@ -1806,6 +1815,8 @@ export interface RpcModelPresetsResult {
 
 export interface RpcModelRolesResult {
 	roles: RpcModelRoleEntry[];
+	/** Shared candidate arrays keyed by `RpcModelRoleEntry.candidatePool` when `deduplicatePools` is enabled. */
+	candidatePools?: Record<string, RpcModelRoleCandidate[]>;
 	activeModelPreset?: RpcActiveModelPreset | null;
 	defaultModelPreset?: string | null;
 	modelRoleStorage?: "global" | "project" | "session";
@@ -2433,6 +2444,7 @@ export interface RpcSubagentMessagesResult {
 	reset: boolean;
 	entries: FileEntry[];
 	messages: AgentMessage[];
+	hasMore?: boolean;
 }
 
 // ============================================================================
@@ -2726,6 +2738,8 @@ export interface RpcSamplingState {
 	temperature?: number;
 	topP?: number;
 	topK?: number;
+	/** Active neuron doses (`/dose`), null when unset. */
+	doses?: ModelDoses | null;
 	overrides: {
 		temperature?: number;
 		topP?: number;
@@ -4445,6 +4459,24 @@ export interface RpcLoopUpdatedFrame {
 	loop: RpcLoopState | null;
 }
 
+/** Linked Git worktree metadata attached to {@link RpcSessionInfoUpdateFrame}. */
+export interface RpcSessionInfoWorktree {
+	path: string;
+	branch: string;
+	baseCwd: string;
+}
+
+/** Session metadata update pushed on title, session-switch, deletion, or relocation changes. */
+export interface RpcSessionInfoUpdateFrame {
+	type: "session_info_update";
+	title: string | null;
+	sessionId: string;
+	kind?: "chat";
+	cwd?: string;
+	sessionFile?: string | null;
+	worktree?: RpcSessionInfoWorktree | null;
+}
+
 /** Full record snapshot on every lifecycle change: started, complete, cancelled, error. */
 export interface RpcBtwRecordFrame {
 	type: "btw_record";
@@ -4477,6 +4509,8 @@ export interface RpcBtwAsideState {
 	handBack?: RpcBtwAsideHandBack;
 	/** Steering text passed to main as `btw-inject`, so hosts can avoid duplicating the card. */
 	injectedText?: string;
+	/** True when `<inject/>` forwarded the user's question verbatim, so hosts can skip repeating `→ question`. */
+	verbatim?: boolean;
 }
 
 /** Lifecycle snapshot for one mid-turn aside card (`steeringTarget: aside`). */
@@ -4529,7 +4563,18 @@ export interface RpcSubagentEventFrame {
 	payload: SubagentEventPayload;
 }
 
-export type RpcSubagentFrame = RpcSubagentLifecycleFrame | RpcSubagentProgressFrame | RpcSubagentEventFrame;
+export interface RpcDeltaSubagentEventFrame {
+	type: "subagent_event";
+	payload: Omit<SubagentEventPayload, "event"> & {
+		event: Omit<RpcDeltaMessageUpdateFrame, "messageId">;
+	};
+}
+
+export type RpcSubagentFrame =
+	| RpcSubagentLifecycleFrame
+	| RpcSubagentProgressFrame
+	| RpcSubagentEventFrame
+	| RpcDeltaSubagentEventFrame;
 
 /** Message lifecycle event kinds that RPC mode stamps with a `messageId`. */
 export type RpcMessageEventType = "message_start" | "message_update" | "message_end";

@@ -83,8 +83,8 @@ export async function buildAvailableSlashCommands(
 			allowArgs: command.allowArgs === true,
 			textModeExecutable,
 			// Dynamic candidates beyond static subcommands: MCP server names,
-			// /move directories (served by get_command_arg_completions).
-			hasDynamicArgCompletion: command.name === "mcp" || command.name === "move",
+			// /move directories, /dose presets (served by get_command_arg_completions).
+			hasDynamicArgCompletion: command.name === "mcp" || command.name === "move" || command.name === "dose",
 		});
 		// ACP dispatch resolves builtin aliases before `session.prompt()` sees the
 		// input, so a custom/file command sharing an alias would be advertised but

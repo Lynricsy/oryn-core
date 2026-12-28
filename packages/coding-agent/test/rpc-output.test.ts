@@ -177,6 +177,59 @@ it("merges streamed increments per block while the reader lags, keeping every ot
 	]);
 });
 
+it("lazily serializes merged backpressured deltas once on flush instead of on every overwritten token", async () => {
+	const chunks: Buffer[] = [];
+	const sink = new Writable({
+		highWaterMark: 1,
+		write(chunk, _encoding, callback) {
+			chunks.push(Buffer.from(chunk));
+			queueMicrotask(() => callback());
+		},
+	});
+	const writer = new RpcOutputWriter(sink, error => {
+		throw error;
+	});
+	const encoder = new RpcFrameEncoder();
+	let encodeCalls = 0;
+	const encode = (frame: object) => {
+		encodeCalls++;
+		return encoder.encodeFrames(frame);
+	};
+
+	// First write triggers backpressure (`#blocked = true`).
+	writer.write(encode({ type: "ready" }));
+	expect(encodeCalls).toBe(1);
+
+	let accumulated = "";
+	for (let index = 0; index < 40; index++) {
+		accumulated += "x";
+		const partial = { role: "assistant", content: [{ type: "text", text: accumulated }] };
+		const delta = streamDeltaOf(
+			{
+				type: "message_update",
+				messageId: "m-lazy",
+				message: partial,
+				assistantMessageEvent: { type: "text_delta", contentIndex: 0, delta: "x", partial },
+			},
+			encode,
+		);
+		writer.writeDelta(delta!);
+	}
+	// None of the 40 backpressured tokens serialized eagerly while held.
+	expect(encodeCalls).toBe(1);
+
+	await writer.close();
+	// Serialized once when flushed on close!
+	expect(encodeCalls).toBe(2);
+	const frames = Buffer.concat(chunks)
+		.toString()
+		.trimEnd()
+		.split("\n")
+		.map(line => JSON.parse(line));
+	expect(frames).toHaveLength(2);
+	expect(frames[1].assistantMessageEvent.delta).toBe("x".repeat(40));
+});
+
 it.each([
 	["reader disconnect", "reader disconnected"],
 	["spool exhaustion", "disk full"],

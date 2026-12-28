@@ -221,13 +221,15 @@
 			{
 				"name": "get_state",
 				"doc": "Snapshot the session state.",
-				"params": null,
+				"params": "GetStateParams",
 				"result": "SessionState",
 				"nullable": false,
 				"unwrap": null,
 				"timeoutMs": null,
 				"completion": null,
-				"clientOmit": []
+				"clientOmit": [
+					"includeDump"
+				]
 			},
 			{
 				"name": "set_fast_mode",
@@ -1010,7 +1012,9 @@
 				"unwrap": null,
 				"timeoutMs": null,
 				"completion": null,
-				"clientOmit": []
+				"clientOmit": [
+					"tail"
+				]
 			},
 			{
 				"name": "get_login_providers",
@@ -1333,6 +1337,21 @@
 			"description": "Inline image; also the shape hosts send with prompts.",
 			"x-open": true
 		},
+		"AudioFormat": {
+			"type": "object",
+			"properties": {
+				"type": {
+					"type": "string"
+				},
+				"sampleRate": {
+					"type": "number"
+				}
+			},
+			"required": [
+				"type"
+			],
+			"x-open": true
+		},
 		"AudioContent": {
 			"type": "object",
 			"properties": {
@@ -1347,10 +1366,7 @@
 					"type": "string"
 				},
 				"format": {
-					"type": "string"
-				},
-				"sampleRate": {
-					"type": "number"
+					"$ref": "#/$defs/AudioFormat"
 				},
 				"durationSeconds": {
 					"type": "number"
@@ -1365,6 +1381,64 @@
 				"mimeType"
 			],
 			"description": "Inline audio attachment carried in user or tool-result messages.",
+			"x-open": true
+		},
+		"VideoReferenceMetadata": {
+			"type": "object",
+			"properties": {
+				"durationSeconds": {
+					"type": "number"
+				},
+				"width": {
+					"type": "number"
+				},
+				"height": {
+					"type": "number"
+				},
+				"sourceFps": {
+					"type": "number"
+				},
+				"hasAudio": {
+					"type": "boolean"
+				},
+				"fileSize": {
+					"type": "number"
+				}
+			},
+			"x-open": true
+		},
+		"VideoReferenceContent": {
+			"type": "object",
+			"properties": {
+				"type": {
+					"const": "video"
+				},
+				"videoId": {
+					"type": "string"
+				},
+				"sourcePath": {
+					"type": "string"
+				},
+				"mimeType": {
+					"type": "string"
+				},
+				"preview": {
+					"$ref": "#/$defs/ImageContent"
+				},
+				"data": {
+					"type": "string"
+				},
+				"metadata": {
+					"$ref": "#/$defs/VideoReferenceMetadata"
+				}
+			},
+			"required": [
+				"type",
+				"videoId",
+				"sourcePath",
+				"mimeType"
+			],
+			"description": "Video reference attachment carried in user or tool-result messages.",
 			"x-open": true
 		},
 		"ToolCall": {
@@ -1463,6 +1537,9 @@
 				},
 				{
 					"$ref": "#/$defs/AudioContent"
+				},
+				{
+					"$ref": "#/$defs/VideoReferenceContent"
 				}
 			]
 		},
@@ -2077,6 +2154,12 @@
 				},
 				"image": {
 					"$ref": "#/$defs/ImageContent"
+				},
+				"audio": {
+					"$ref": "#/$defs/AudioContent"
+				},
+				"video": {
+					"$ref": "#/$defs/VideoReferenceContent"
 				}
 			},
 			"required": [
@@ -2675,6 +2758,9 @@
 				},
 				"priority": {
 					"type": "integer"
+				},
+				"supportsDoses": {
+					"type": "boolean"
 				},
 				"thinking": {
 					"$ref": "#/$defs/ThinkingConfig"
@@ -4671,6 +4757,10 @@
 					"items": {
 						"$ref": "#/$defs/AgentMessage"
 					}
+				},
+				"hasMore": {
+					"type": "boolean",
+					"description": "True when `maxBytes` bounded the read and more bytes remain in the file."
 				}
 			},
 			"required": [
@@ -8481,6 +8571,15 @@
 				}
 			}
 		},
+		"GetStateParams": {
+			"type": "object",
+			"properties": {
+				"includeDump": {
+					"type": "boolean",
+					"description": "Include `systemPrompt` and `dumpTools` for `/dump`-style inspection; omitted by default."
+				}
+			}
+		},
 		"SetFastModeParams": {
 			"type": "object",
 			"properties": {
@@ -8804,6 +8903,12 @@
 					"type": "string"
 				},
 				"fromByte": {
+					"type": "integer"
+				},
+				"includeEntries": {
+					"type": "boolean"
+				},
+				"maxBytes": {
 					"type": "integer"
 				}
 			}
@@ -9751,6 +9856,10 @@
 				},
 				"limit": {
 					"type": "integer"
+				},
+				"tail": {
+					"type": "boolean",
+					"description": "Start from the end of the snapshot and return the last page of messages in chronological order."
 				}
 			}
 		},

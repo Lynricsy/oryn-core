@@ -96,7 +96,7 @@ import {
 } from "@oh-my-pi/pi-catalog/provider-models";
 import { toModelSpec } from "@oh-my-pi/pi-catalog/provider-models/bundled-references";
 import { withThinkingCapability } from "@oh-my-pi/pi-catalog/thinking-capability";
-import { apiServesKind, modelKind, type ModelKind } from "@oh-my-pi/pi-catalog/types";
+import { apiServesKind, type InputModality, modelKind, type ModelKind } from "@oh-my-pi/pi-catalog/types";
 import { isOfficialCodexApiUrl } from "@oh-my-pi/pi-catalog/wire/codex";
 import { STENCIL_PROVIDER, stencilCloudOriginOverride } from "@oh-my-pi/pi-catalog/wire/stencil-cloud";
 import { getAgentDir, isBunTestRuntime, logger, wrapFetchForExtraCa } from "@oh-my-pi/pi-utils";
@@ -1693,6 +1693,19 @@ export class ModelRegistry {
 		const revalidation = this.#revalidateForView();
 		if (!revalidation) return changed;
 		await revalidation;
+		return true;
+	}
+
+	/**
+	 * Synchronously reload `models.yml` if its mtime on disk changed since the last load.
+	 * Safe to call while a background refresh is in flight, matching the immediate pre-queue
+	 * static reload in {@link refresh} so edited/removed static entries take effect without waiting.
+	 */
+	reloadStaticConfigIfChanged(): boolean {
+		if (this.#owner) return this.#owner.reloadStaticConfigIfChanged?.() ?? false;
+		if (this.#modelsConfigFile.getMtimeMs() === this.#lastStaticLoadMtime) return false;
+		this.#reloadStaticModels();
+		this.#catalogGeneration += 1;
 		return true;
 	}
 
@@ -6579,6 +6592,8 @@ export interface ModelRegistryOwner {
 	awaitBackgroundRefresh(): Promise<void>;
 	/** {@link ModelRegistry.refreshIfStale} on the owner. */
 	refreshIfStale(): Promise<boolean>;
+	/** {@link ModelRegistry.reloadStaticConfigIfChanged} on the owner. */
+	reloadStaticConfigIfChanged?(): boolean;
 	/** {@link ModelRegistry.awaitInitialBackgroundRefresh} on the owner. */
 	awaitInitialBackgroundRefresh(signal?: AbortSignal): Promise<void>;
 }
@@ -6882,7 +6897,7 @@ export interface ProviderConfigInput {
 		/** Reviewed capability; omitted when request-time discovery should determine support. */
 		reasoning?: boolean;
 		thinking?: ThinkingConfig;
-		input: ("text" | "image" | "audio")[];
+		input: InputModality[];
 		supportsTools?: boolean;
 		/** Snapcompact frame shape, replacing the model line's default (see `Model.snapcompactShape`). */
 		snapcompactShape?: Model<Api>["snapcompactShape"];

@@ -715,6 +715,10 @@ describe("session lifecycle commands", () => {
 			if (!deletedFile) throw new Error("Expected a persisted session");
 
 			const { output, session, runtime } = createRuntime();
+			let titleNotifications = 0;
+			runtime.notifyTitleChanged = () => {
+				titleNotifications++;
+			};
 			runtime.sessionManager = manager;
 			session.newSession = async options => {
 				await manager.newSession(options);
@@ -723,6 +727,7 @@ describe("session lifecycle commands", () => {
 				return true;
 			};
 			expect(await run("/session delete", runtime)).toEqual(CONSUMED);
+			expect(titleNotifications).toBe(1);
 			expect(await Bun.file(deletedFile).exists()).toBe(false);
 			expect(manager.getSessionId()).not.toBe(deletedId);
 			expect(output[0]).toContain(manager.getSessionId());
@@ -1048,10 +1053,51 @@ describe("/wt", () => {
 				expect.stringContaining(`Moved to worktree ${movedTo} on branch feature/hook`),
 				...(cancelled ? [] : ["Warning: Worktree created, but post-checkout hook exited with 3: not today"]),
 			]);
-			// The hook ran in the worktree, and the carried-over file had already left the source.
-			expect(await Bun.file(path.join(movedTo, ".source-at-hook")).text()).toBe("");
+			// When not cancelled, the hook ran after source cleanup. When cancelled before the hook
+			// started, the abort signal skipped launching it while keeping the created worktree.
+			if (cancelled) {
+				expect(await Bun.file(path.join(movedTo, ".source-at-hook")).exists()).toBe(false);
+			} else {
+				expect(await Bun.file(path.join(movedTo, ".source-at-hook")).text()).toBe("");
+			}
 			expect(await Bun.file(path.join(movedTo, "untracked.txt")).text()).toBe("new\n");
 		}),
+	);
+
+	it.skipIf(process.platform === "win32")(
+		"aborts a slow post-checkout hook promptly when runtime.signal fires and keeps the worktree",
+		() =>
+			withRepo(async ({ root, repoDir, git }) => {
+				const prompt = new AbortController();
+				const hook = path.join(root, "hooks", "post-checkout");
+				await git("commit", "-q", "--allow-empty", "-m", "init");
+				await Bun.write(hook, "#!/bin/sh\ntouch .hook-started\nsleep 30\n");
+				await fs.chmod(hook, 0o755);
+				const { output, runtime, fakeSessionManager } = wtRuntime(repoDir);
+
+				const running = run("/wt feature/abort-hook", {
+					...runtime,
+					signal: prompt.signal,
+				});
+				const deadline = Date.now() + 5_000;
+				while (
+					!fakeSessionManager._movedTo ||
+					!(await Bun.file(path.join(fakeSessionManager._movedTo, ".hook-started")).exists())
+				) {
+					if (Date.now() > deadline) throw new Error("post-checkout hook never started");
+					await Bun.sleep(20);
+				}
+				const abortStarted = performance.now();
+				prompt.abort();
+
+				expect(await running).toEqual(CONSUMED);
+				expect(performance.now() - abortStarted).toBeLessThan(3_000);
+				const movedTo = fakeSessionManager._movedTo!;
+				expect(output).toEqual([
+					expect.stringContaining(`Moved to worktree ${movedTo} on branch feature/abort-hook`),
+				]);
+				expect(await Bun.file(path.join(movedTo, ".git")).exists()).toBe(true);
+			}),
 	);
 
 	it("aborts before creating a branch or worktree and leaves the source untouched when settings flush fails", () =>

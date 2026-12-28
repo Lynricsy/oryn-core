@@ -4,7 +4,10 @@ import { parseStreamingJsonThrottled } from "@oh-my-pi/pi-utils/json-parse";
 export const kStreamingPartialJson = Symbol("provider.block.partialJson");
 
 /** Carries streamed tool-call argument JSON without exposing a string-keyed property. */
-export type StreamingPartialJsonCarrier = object & { [kStreamingPartialJson]?: string };
+export type StreamingPartialJsonCarrier = object & {
+	[kStreamingPartialJson]?: string;
+	[kStreamingLastParseLen]?: number;
+};
 
 /** Reads streamed tool-call argument JSON from a block or event snapshot. */
 export function getStreamingPartialJson(block: StreamingPartialJsonCarrier | null | undefined): string | undefined {
@@ -19,6 +22,7 @@ export function setStreamingPartialJson(block: StreamingPartialJsonCarrier, valu
 /** Clears streamed tool-call argument JSON without deleting or changing object shape. */
 export function clearStreamingPartialJson(block: StreamingPartialJsonCarrier): void {
 	if (Object.hasOwn(block, kStreamingPartialJson)) block[kStreamingPartialJson] = undefined;
+	if (Object.hasOwn(block, kStreamingLastParseLen)) block[kStreamingLastParseLen] = undefined;
 }
 
 /** Stores a provider-local stream block index without exposing a string-keyed property. */
