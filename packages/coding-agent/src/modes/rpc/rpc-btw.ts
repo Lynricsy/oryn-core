@@ -32,7 +32,8 @@ import {
 	runBtwTurn,
 } from "../../session/btw-turn";
 import { BTW_INJECT_MESSAGE_TYPE } from "../../session/messages";
-import { cfgBtwInject } from "../settings";
+import { sideTernExe } from "../../tools/side-tern";
+import { cfgBtwInject, cfgBtwTernActions } from "../settings";
 import type {
 	RpcBtwAsideDeltaFrame,
 	RpcBtwAsideFrame,
@@ -1083,6 +1084,7 @@ export class RpcBtwController {
 				...(replay?.length ? { replay: [...replay] } : {}),
 				inject: running.inject,
 				...(running.span ? { working: true } : {}),
+				ternActions: sideTernExe() !== undefined && cfgBtwTernActions.get(this.#session.settings),
 				conversationKey,
 				signal: running.abort.signal,
 				onTextDelta: delta => {

@@ -102,6 +102,8 @@ scripts/oryn/sync.sh
 - **旁路提问遵守限定的工具名单**：上游的 `/btw` 自带 `read` / `grep` / `glob`，与顾问共用造工具的代码，不看会话的 `--no-tools --tools <名单>`，只给了 `todo` 的会话也能借它读宿主文件。现在限定了工具名单的会话（`restrictToolNames`：`--no-tools`、`--chat`、受限的子 agent 等）里，旁路提问只能用名单内的那几个，一个都没有时按现有上下文直接回答；没有限定的会话、只写 `--tools` 的会话与顾问不变。改动只有 `sdk.ts` 里 `sideTools.names` 的过滤，合并后跑 `test/oryn-btw-restricted-tools.test.ts`。
 - **出图失败也记用量，图片 token 单独记**：上游的 `generate_image` 只在成功时写 `model_usage`，且只有输入、输出总数。现在每次尝试都写一行：被拒绝或出错为 `stopReason: "error"`，超时和取消为 `"aborted"`，token 与金额为 0；接口正常返回却没有图也算 `"error"`，但保留返回的用量；除了 4xx，都带 `usage.tokensMissing: true`，表示不知道收没收费。请求没发出去（本地校验没过、取不到凭据、发出前就取消）的不写；取消和超时当下就写，不等底层收尾，每次尝试只写一行。供应商给了明细时写进 `usage.imageTokens{input?, output?}`（其余是文字，两者单价不同），OpenAI 取 `input_tokens_details` / `output_tokens_details`，Gemini 取各模态的计数，并把思考 token 算进输出。金额仍只取接口返回的，由 Oryn 按标价补。
 
+- **Core 19.8.15 同步**：合入 nornzach 19.8.14 和官方 v19.8.15。保留 Oryn 的 RPC 应答预算、落盘通知、计划模式恢复、工具名单限制及新模型按需刷新。`get_state` 的工具清单改为按 `includeDump` 获取；旁问工具还必须出现在主会话已声明的工具里。会话租约异步查询与后台认领共用上游有序队列。网关优先使用 OpenAI 系原生结构化输出，其他协议保留 Oryn 的 Chat Completions 适配。
+
 ## 脚本
 
 | 文件 | 用途 |

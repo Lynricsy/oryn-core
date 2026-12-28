@@ -4086,9 +4086,10 @@ export async function runRpcMode(session: AgentSession, options: RpcModeOptions 
 							cwd: session.sessionManager.getCwd(),
 							output: commandOutput => output({ type: "command_output", text: commandOutput }),
 							refreshCommands: emitAvailableCommandsUpdate,
-							reloadPlugins: async () => {
-								await reloadPluginState();
-							},
+							reloadPlugins: restartExtensions =>
+								serializePluginReload(() =>
+									session.reloadSources(restartExtensions, { refreshCommands: emitAvailableCommandsUpdate }),
+								),
 							mcpManager: options.mcpManager,
 							reconnectMcpServer: options.mcpManager
 								? async (mcpName, selected) => {
@@ -5865,18 +5866,16 @@ export async function runRpcMode(session: AgentSession, options: RpcModeOptions 
 				const tree = command.tree === true;
 				const result = await serializePluginReload(async () => {
 					let counts: RpcReloadPluginsResult = { plugins: 0, skills: 0, commands: 0 };
-					let changed = false;
-					if (!keep) {
-						changed = await session.foldHead(async () => {
-							counts = await runReloadPluginsNow();
-						});
-					} else {
+					const { head, errors } = await session.reloadAll(async () => {
+						const extensions = await session.extensionRunner?.reloadExtensions();
 						counts = await runReloadPluginsNow();
-					}
+						return extensions;
+					}, keep);
+					if (errors.length) throw new Error(errors.map(error => error.error).join("\n"));
 					const subagents = tree ? await session.reloadSubagents(keep) : undefined;
 					return {
 						...counts,
-						changed,
+						changed: head !== "unchanged",
 						headChangeHeld: session.headChangeHeld,
 						...(subagents ? { subagents } : {}),
 					};

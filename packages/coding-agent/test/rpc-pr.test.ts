@@ -237,14 +237,14 @@ describe("rpc-pr", () => {
 		};
 		vi.spyOn(vcs, "git").mockReturnValue(repository as never);
 		let repoViewCalls = 0;
-		vi.spyOn(github, "json").mockImplementation(async (_cwd, args) => {
+		vi.spyOn(github, "json").mockImplementation(async <T>(_cwd: string, args: string[]): Promise<T> => {
 			if (args[0] === "repo" && args[1] === "view") {
 				repoViewCalls++;
 				await Bun.sleep(15);
 				return {
 					nameWithOwner: remoteUrl.includes("fork") ? "fork/widgets" : "acme/widgets",
 					defaultBranchRef: { name: "main" },
-				};
+				} as T;
 			}
 			throw new Error(`unexpected gh call: ${args.join(" ")}`);
 		});
