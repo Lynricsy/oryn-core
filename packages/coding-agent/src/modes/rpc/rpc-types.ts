@@ -792,7 +792,18 @@ export type RpcCommand =
 	  }
 
 	// Side questions (/btw); answers stream as `btw_delta` / `btw_record` frames
-	| { id?: string; type: "btw"; question: string; recordId?: string; inject?: boolean; images?: ImageContent[] }
+	| {
+			id?: string;
+			type: "btw";
+			question: string;
+			recordId?: string;
+			inject?: boolean;
+			images?: ImageContent[];
+			/** Skip disk history persistence and `<btw>` user-prompt wrapping (headless side-channel). */
+			ephemeral?: boolean;
+			/** Optional cap on read-only tool rounds (`read`/`grep`/`glob`); `0` disables read tools. */
+			maxReadRounds?: number;
+	  }
 	| { id?: string; type: "btw_aside"; question: string; images?: ImageContent[] }
 	| { id?: string; type: "btw_cancel"; recordId?: string }
 	| { id?: string; type: "btw_inject"; recordId: string }

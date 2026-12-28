@@ -1276,12 +1276,19 @@ export class RpcClient {
 	 * running record; the answer streams via {@link onBtwDelta} and {@link onBtwRecord}.
 	 * With `inject`, the turn drafts a steering prompt for the main session in an `<inject>` block.
 	 */
-	async btw(question: string, recordId?: string, inject?: boolean): Promise<RpcBtwHistoryRecord> {
+	async btw(
+		question: string,
+		recordId?: string,
+		inject?: boolean,
+		options?: { ephemeral?: boolean; maxReadRounds?: number },
+	): Promise<RpcBtwHistoryRecord> {
 		const response = await this.#send({
 			type: "btw",
 			question,
 			...(recordId === undefined ? {} : { recordId }),
 			...(inject === undefined ? {} : { inject }),
+			...(options?.ephemeral === true ? { ephemeral: true } : {}),
+			...(options?.maxReadRounds === undefined ? {} : { maxReadRounds: options.maxReadRounds }),
 		});
 		return this.#getData<{ record: RpcBtwHistoryRecord }>(response).record;
 	}

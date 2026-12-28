@@ -6579,6 +6579,10 @@ export async function runRpcMode(session: AgentSession, options: RpcModeOptions 
 					command.recordId,
 					typeof command.inject === "boolean" ? command.inject : cfgBtwInject.get(session.settings),
 					command.images,
+					{
+						ephemeral: command.ephemeral === true,
+						...(typeof command.maxReadRounds === "number" ? { maxReadRounds: command.maxReadRounds } : {}),
+					},
 				);
 				return success(id, "btw", { record });
 			}

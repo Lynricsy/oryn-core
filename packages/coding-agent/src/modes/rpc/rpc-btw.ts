@@ -107,10 +107,14 @@ interface RpcBtwSpan {
 
 interface RunningBtw {
 	record: BtwHistoryRecord;
-	store: BtwHistoryStore;
+	store?: BtwHistoryStore;
 	abort: AbortController;
 	/** The turn asked for a steering prompt in an `<inject>` block (explicit param, `btw.inject`, or aside span). */
 	inject: boolean;
+	/** Headless ephemeral side turn: bypasses `BtwHistoryStore` disk I/O and `<btw>` prompt wrapper. */
+	ephemeral?: boolean;
+	/** Optional cap on read-only tool rounds (`0` disables read tools). */
+	maxReadRounds?: number;
 	images?: ImageContent[];
 	span?: RpcBtwSpan;
 	spanMessage?: RpcBtwSpanMessage;
@@ -211,10 +215,19 @@ export class RpcBtwController {
 		recordId?: string,
 		inject?: boolean,
 		rawImages?: ImageContent[],
+		options?: { ephemeral?: boolean; maxReadRounds?: number },
 	): Promise<RpcBtwHistoryRecord> {
 		const trimmed = typeof question === "string" ? question.trim() : "";
 		if (!trimmed) throw new Error("btw requires a non-empty question");
 		const images = sanitizeBtwImages(rawImages);
+		if (options?.ephemeral === true && recordId !== undefined) {
+			throw new Error("ephemeral /btw turns cannot continue an existing topic");
+		}
+		const isEphemeral = options?.ephemeral === true;
+		const maxReadRounds =
+			typeof options?.maxReadRounds === "number" && Number.isFinite(options.maxReadRounds)
+				? Math.max(0, Math.min(8, Math.floor(options.maxReadRounds)))
+				: undefined;
 		if (this.#startingBtwTopic !== undefined || this.#activeBtw) {
 			throw new Error("A /btw question is still running; cancel it first");
 		}
@@ -223,6 +236,22 @@ export class RpcBtwController {
 			(this.#activeSpan?.record.id === recordId || this.#startingSpanTopic === recordId)
 		) {
 			throw new Error("A /btw question is still running; cancel it first");
+		}
+		if (isEphemeral) {
+			if (!this.#session.model) throw new Error("No active model available for /btw.");
+			const manager = this.#session.sessionManager;
+			const { record, history, conversationKey } = beginBtwTurn(trimmed, manager.getLeafId(), undefined, images);
+			const running: RunningBtw = {
+				record,
+				abort: new AbortController(),
+				inject: false,
+				ephemeral: true,
+				...(maxReadRounds !== undefined ? { maxReadRounds } : {}),
+			};
+			this.#activeBtw = running;
+			this.#output({ type: "btw_record", record: toRpcRecord(record), branchable: false });
+			setTimeout(() => void this.#run(running, trimmed, history, conversationKey, images), 0);
+			return toRpcRecord(record);
 		}
 		this.#startingBtwTopic = recordId ?? null;
 		this.#completed = undefined;
@@ -272,6 +301,7 @@ export class RpcBtwController {
 				store,
 				abort: new AbortController(),
 				inject: inject ?? cfgBtwInject.get(this.#session.settings),
+				...(maxReadRounds !== undefined ? { maxReadRounds } : {}),
 			};
 			this.#activeBtw = running;
 			this.#output({ type: "btw_record", record: toRpcRecord(record) });
@@ -1007,7 +1037,7 @@ export class RpcBtwController {
 		while (this.#writes.size > 0) await Promise.all(this.#writes);
 		for (const [id, failed] of this.#unsaved) {
 			try {
-				await failed.store.retry(failed.record);
+				if (failed.store) await failed.store.retry(failed.record);
 				this.#unsaved.delete(id);
 			} catch (error) {
 				if (error instanceof BtwHistoryConflictError) {
@@ -1083,6 +1113,8 @@ export class RpcBtwController {
 				...(replay?.length ? { replay: [...replay] } : {}),
 				inject: running.inject,
 				...(running.span ? { working: true } : {}),
+				...(running.ephemeral ? { rawPrompt: true } : {}),
+				...(running.maxReadRounds !== undefined ? { maxReadRounds: running.maxReadRounds } : {}),
 				conversationKey,
 				signal: running.abort.signal,
 				onTextDelta: delta => {
@@ -1100,7 +1132,7 @@ export class RpcBtwController {
 							asideId: running.spanMessage.id,
 							delta,
 						});
-					} else {
+					} else if (!running.ephemeral) {
 						this.#output({
 							type: "btw_delta",
 							recordId: running.record.id,
@@ -1127,7 +1159,7 @@ export class RpcBtwController {
 				status: "complete",
 				updatedAt: Date.now(),
 			});
-			if (!running.span) {
+			if (!running.span && !running.ephemeral) {
 				const leafId = running.record.leafId;
 				const sessionId = this.#session.sessionManager?.getSessionId() ?? null;
 				// A null leaf (ephemeral start) can't be branched — branchFromBtw requires it.
@@ -1188,26 +1220,28 @@ export class RpcBtwController {
 			type: "btw_record",
 			record: this.#toRpc(running.record),
 			...(inject === undefined ? {} : { inject }),
-			...(running.span ? { branchable: false } : {}),
+			...(running.span || running.ephemeral ? { branchable: false } : {}),
 		});
-		const write = running.store.upsert(running.record).then(
-			() => {
-				this.#unsaved.delete(running.record.id);
-			},
-			error => {
-				this.#unsaved.set(running.record.id, running);
-				const message = `Could not save /btw history: ${toError(error).message}`;
-				logger.error(message);
-				this.#output({
-					type: "notice",
-					level: "error",
-					message,
-					source: "btw-history",
-				});
-			},
-		);
-		this.#writes.add(write);
-		void write.finally(() => this.#writes.delete(write));
+		if (running.store) {
+			const write = running.store.upsert(running.record).then(
+				() => {
+					this.#unsaved.delete(running.record.id);
+				},
+				error => {
+					this.#unsaved.set(running.record.id, running);
+					const message = `Could not save /btw history: ${toError(error).message}`;
+					logger.error(message);
+					this.#output({
+						type: "notice",
+						level: "error",
+						message,
+						source: "btw-history",
+					});
+				},
+			);
+			this.#writes.add(write);
+			void write.finally(() => this.#writes.delete(write));
+		}
 		if (running.span) {
 			const span = running.span;
 			span.record = running.record;
