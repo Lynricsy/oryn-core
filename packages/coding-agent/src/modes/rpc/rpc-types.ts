@@ -35,6 +35,7 @@ import type {
 	TextContent,
 	ThinkingContent,
 	ToolExample,
+	UsageCredits,
 	UsageModelShare,
 } from "@oh-my-pi/pi-ai";
 import type { ModelKind } from "@oh-my-pi/pi-catalog/types";
@@ -1496,6 +1497,8 @@ export interface RpcUsageReport {
 	account?: string;
 	/** Saved rate-limit resets available to redeem, when reported. */
 	resetCreditsAvailable?: number;
+	/** Purchased credit balance and spend state, when the provider reports them. */
+	credits?: UsageCredits;
 	/** Provider-reported plan metadata (e.g. Stencil `omp pass` / `Max` subscription tier). */
 	metadata?: {
 		subscriptionPlan?: string;
@@ -1562,6 +1565,17 @@ export interface RpcSettingsSchemaResult {
 	tabs: Array<{ id: string; label: string; groups: string[] }>;
 }
 
+/** Soonest expiring or expired OAuth login deadline for a provider with fixed-lifetime grants. */
+export interface RpcProviderLoginExpiry {
+	endsAtMs: number;
+	remainingMs: number;
+	daysLeft: number;
+	tokenBound: boolean;
+	stated: boolean;
+	accountLabel?: string;
+	loginId?: string;
+}
+
 /** A configured model provider and its auth/config state. */
 export interface RpcProviderInfo {
 	id: string;
@@ -1572,6 +1586,8 @@ export interface RpcProviderInfo {
 	authKind?: "oauth" | "apikey" | "env";
 	/** Account identity (email/org) for OAuth providers. */
 	account?: string;
+	/** Soonest OAuth login expiring within the warning window or already expired, when applicable. */
+	loginExpiry?: RpcProviderLoginExpiry;
 	/** True when the provider has a registered interactive credential flow. */
 	loginAvailable: boolean;
 	/** True when `set_api_key` can sign the provider in: it also reads an API key from the environment. */

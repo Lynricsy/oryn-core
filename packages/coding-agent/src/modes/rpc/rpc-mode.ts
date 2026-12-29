@@ -304,6 +304,7 @@ import {
 	applyRpcFresh,
 	applyRpcGetForceTool,
 	applyRpcReloadPlugins,
+	reconnectRpcMcpServers,
 	type RpcReloadPluginsOptions,
 	applyRpcSetForceTool,
 	applyRpcSetPrewalk,
@@ -3973,14 +3974,13 @@ export async function runRpcMode(session: AgentSession, options: RpcModeOptions 
 							refreshCommands: emitAvailableCommandsUpdate,
 							reloadPlugins: restartExtensions =>
 								serializePluginReload(async () => {
-									if (restartExtensions) {
-										return session.reloadSources(true, {
-											reconnectMcpServers: async () => {
-												await runReloadPluginsNow();
-											},
+									if (typeof session.reloadSources === "function") {
+										return session.reloadSources(Boolean(restartExtensions), {
+											reconnectMcpServers: () => reconnectRpcMcpServers(session),
+											refreshCommands: () => emitAvailableCommandsUpdate({ useWarmFileCommands: true }),
 										});
 									}
-									await runReloadPluginsNow();
+									await runReloadPluginsNow({ restartExtensions: Boolean(restartExtensions) });
 									return null;
 								}),
 							mcpManager: options.mcpManager,
