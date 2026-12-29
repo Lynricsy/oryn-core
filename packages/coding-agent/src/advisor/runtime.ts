@@ -51,6 +51,8 @@ export interface AdvisorAgent {
 	readonly state: { messages: AgentMessage[]; error?: string };
 }
 
+type AdvisorFailureReason = "refusal" | "blocked" | "timeout" | "error";
+
 export interface AdvisorRuntimeHost {
 	/** Live primary transcript (use `agent.state.messages`). */
 	snapshotMessages(): AgentMessage[];
@@ -102,9 +104,9 @@ export interface AdvisorRuntimeHost {
 	/** Called when a failed batch is permanently dropped so replay-only state can be discarded. */
 	onTurnAbandoned?(): void;
 	/** Surface a non-recovering advisor failure to the host UI without adding model-visible context. */
-	notifyFailure?(error: unknown): void;
+	notifyFailure?(error: unknown, reason: AdvisorFailureReason, category?: string | null): void;
 	/** Signal that the advisor paused on a quota/rate-limit after host-level recovery declined. */
-	notifyQuotaExhausted?(): void;
+	notifyQuotaExhausted?(error: unknown): void;
 	/** Watch for an available credential while quota-paused. Return the watcher cleanup. */
 	watchQuotaRecovery?(resume: () => void): () => void;
 	/** Stable identity for the live advisor model. Used to restore full transcript rendering after a model switch. */
@@ -330,7 +332,7 @@ export class AdvisorRuntime {
 	#iterationAbort: AbortController | undefined;
 	#backlog = 0;
 	#consecutiveFailures = 0;
-	#failureNotified = false;
+	#failureNotified: AdvisorFailureReason | false = false;
 	/** Consecutive quarantined turns since the last success/reset (issue #6661). */
 	#consecutiveQuarantines = 0;
 	/**
@@ -408,7 +410,7 @@ export class AdvisorRuntime {
 		return this.#quotaExhausted;
 	}
 	get failureNotified(): boolean {
-		return this.#failureNotified;
+		return this.#failureNotified !== false;
 	}
 	/** True after the runtime hard-stopped on repeated or permanent failures. */
 	get halted(): boolean {
@@ -1000,7 +1002,13 @@ export class AdvisorRuntime {
 
 	#formatRawDelta(rawMessages: AgentMessage[], wip = false, updateSeenContext = true): string | null {
 		const delta = rawMessages
-			.filter(message => !(message.role === "custom" && message.customType === "advisor"))
+			.filter(
+				message =>
+					!(
+						message.role === "custom" &&
+						(message.customType === "advisor" || message.customType === "advisor-status")
+					),
+			)
 			.map(message =>
 				updateSeenContext ? this.#dedupContextMessage(message) : this.#dedupContextMessageReadOnly(message),
 			)
@@ -1381,7 +1389,13 @@ export class AdvisorRuntime {
 		// snapshot across coalescing re-prepares within one in-flight batch.
 		this.#seenContextInFlight ??= [...this.#seenContext];
 		return rawMessages
-			.filter(message => !(message.role === "custom" && message.customType === "advisor"))
+			.filter(
+				message =>
+					!(
+						message.role === "custom" &&
+						(message.customType === "advisor" || message.customType === "advisor-status")
+					),
+			)
 			.map(message => this.#dedupContextMessage(message))
 			.map(message => this.host.withImageDescriptions?.(message) ?? message);
 	}
@@ -1395,11 +1409,18 @@ export class AdvisorRuntime {
 		return undefined;
 	}
 
-	#notifyFailureOnce(error: unknown): void {
-		if (this.#failureNotified) return;
-		this.#failureNotified = true;
+	#notifyFailureOnce(error: unknown, failure: AssistantMessage | undefined): void {
+		// 只在恢复耗尽后分类显示，不参与重试或模型选择。
+		const id = failure ? AIError.classifyMessage(failure) : AIError.classify(error);
+		const stop = failure?.stopDetails;
+		let reason: AdvisorFailureReason = "error";
+		if (stop?.type === "refusal") reason = "refusal";
+		else if (stop?.type === "sensitive" || AIError.is(id, AIError.Flag.ContentBlocked)) reason = "blocked";
+		else if (AIError.is(id, AIError.Flag.Timeout)) reason = "timeout";
+		if (this.#failureNotified === reason) return;
+		this.#failureNotified = reason;
 		try {
-			this.host.notifyFailure?.(error);
+			this.host.notifyFailure?.(error, reason, stop?.category);
 		} catch (notifyErr) {
 			logger.warn("advisor failure notification failed", { err: String(notifyErr) });
 		}
@@ -1661,7 +1682,7 @@ export class AdvisorRuntime {
 						// The batch is terminal, so the next primary update is a new
 						// refusal cascade and must be allowed to try the chain again.
 						this.#refusalModelsTried.clear();
-						this.#notifyFailureOnce(err);
+						this.#notifyFailureOnce(err, terminalFailure);
 						this.#notifyTurnAbandoned();
 						this.#clearSeenContext();
 						this.#backlog = Math.max(0, this.#backlog - finalTurns);
@@ -1691,7 +1712,7 @@ export class AdvisorRuntime {
 						// and drop the batch to break the loop (issue #6661).
 						this.#consecutiveQuarantines++;
 						if (this.#consecutiveQuarantines >= MAX_QUARANTINE_RETRIES) {
-							this.#notifyFailureOnce(err);
+							this.#notifyFailureOnce(err, terminalFailure);
 							this.#consecutiveQuarantines = 0;
 							this.#notifyTurnAbandoned();
 							this.#resetAdvisorContext(true, true, "quarantine-retry-exhausted");
@@ -1743,7 +1764,7 @@ export class AdvisorRuntime {
 							logger.warn("advisor quota recovery watcher failed", { err: String(watchErr) });
 						}
 						try {
-							this.host.notifyQuotaExhausted?.();
+							this.host.notifyQuotaExhausted?.(err);
 						} catch (notifyErr) {
 							logger.warn("advisor quota notification failed", { err: String(notifyErr) });
 						}
@@ -1751,7 +1772,7 @@ export class AdvisorRuntime {
 					}
 					if (!terminalFailureRetriable) {
 						logger.warn("advisor terminal failure is non-retriable; dropping bounded batch");
-						this.#notifyFailureOnce(err);
+						this.#notifyFailureOnce(err, terminalFailure);
 						this.#notifyTurnAbandoned();
 						this.#consecutiveFailures = 0;
 						// The dropped batch may carry primary-context we never delivered; drop
@@ -1767,7 +1788,7 @@ export class AdvisorRuntime {
 							// only this batch after its one fresh-context retry; pending and later
 							// deltas remain eligible so one oversized update cannot disable the advisor.
 							logger.warn("advisor update overflowed a fresh context; dropping bounded batch");
-							this.#notifyFailureOnce(err);
+							this.#notifyFailureOnce(err, terminalFailure);
 							this.#notifyTurnAbandoned();
 							success = true;
 						} else {
@@ -1791,7 +1812,7 @@ export class AdvisorRuntime {
 						this.#consecutiveFailures++;
 						if (this.#consecutiveFailures >= 3) {
 							logger.warn("advisor failed consecutively 3 times; dropping backlog to prevent stall");
-							this.#notifyFailureOnce(err);
+							this.#notifyFailureOnce(err, terminalFailure);
 							this.#notifyTurnAbandoned();
 							this.#consecutiveFailures = 0;
 							// The dropped batch may carry primary-context we never delivered; drop

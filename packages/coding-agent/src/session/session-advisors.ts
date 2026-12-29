@@ -42,7 +42,7 @@ import { completeSimple, isUsageLimitOutcome, resolveModelServiceTier, streamSim
 import * as AIError from "@oh-my-pi/pi-ai/error";
 import { extractProviderRetryHint } from "@oh-my-pi/pi-ai/utils/retry-after";
 import { modelsAreEqual } from "@oh-my-pi/pi-catalog/models";
-import { extractHttpStatusFromError, logger, prompt } from "@oh-my-pi/pi-utils";
+import { extractHttpStatusFromError, logger, prompt, sanitizeText, truncate } from "@oh-my-pi/pi-utils";
 import type { AdvisorConfig } from "../advisor/advisor-config-types";
 import type { ExtensionAgentIdentity } from "../extensibility/extensions/types";
 import {
@@ -97,6 +97,7 @@ import { serviceTierForAllFamilies, serviceTierSettingToTier } from "../config/s
 import type { Settings } from "../config/settings";
 import type { CursorMcpResourceAdapter } from "../cursor";
 import { computeSessionToolSchemaTokens } from "./context-usage";
+import { redactMemorySecrets } from "../memory-backend/redact";
 import type { PlanModeState } from "../plan-mode/state";
 import advisorBoundaryGuidance from "../prompts/advisor/boundary-guidance.md" with { type: "text" };
 import advisorSystemPrompt from "../prompts/advisor/system.md" with { type: "text" };
@@ -1484,6 +1485,8 @@ export class SessionAdvisors {
 				advisorToolMap.set(tool.name, tool);
 				if (tool.customWireName !== undefined) advisorToolMap.set(tool.customWireName, tool);
 			}
+			let submittedAdvice = false;
+			let lastStatus: string | undefined;
 			let quarantinedAdvisorOutput: string | undefined;
 			let currentAdvisorInput = "";
 
@@ -1645,6 +1648,7 @@ export class SessionAdvisors {
 				afterToolCall: ctx => {
 					if (ctx.toolCall.name !== adviseTool.name) return undefined;
 					if (ctx.isError) return undefined;
+					submittedAdvice = true;
 					let lastAdviseId: string | undefined;
 					for (const block of ctx.assistantMessage.content) {
 						if (block.type !== "toolCall") continue;
@@ -1749,6 +1753,7 @@ export class SessionAdvisors {
 				reset: () => {
 					advisorLoopGuard.reset();
 					advisorReviewStopped = false;
+					lastStatus = undefined;
 					advisorAgent.reset();
 					advisorAgent.commitWireTools();
 				},
@@ -1786,6 +1791,46 @@ export class SessionAdvisors {
 					? Promise.all([this.#advisorRecorderClosed, this.#advisorCostSnapshotBarrier])
 					: this.#advisorRecorderClosed,
 			);
+			// 只保存末次失败的简短原因，不保存原始响应、请求转储或顾问的自由文本。
+			const recordStatus = (reason: string, error?: unknown, category?: string | null) => {
+				if (submittedAdvice || lastStatus === reason) return;
+				lastStatus = reason;
+				const model = formatModelString(advisorAgent.requireModel());
+				const name = slug ? `Advisor "${advisorName}"` : "Advisor";
+				let content = `${name} (${model}) returned text without submitting advice.`;
+				if (reason !== "text") {
+					const raw =
+						category && reason === "refusal"
+							? `Refusal (${category})`
+							: error instanceof Error
+								? error.message
+								: String(error);
+					const masked = this.#host.obfuscator()?.obfuscate(raw) ?? raw;
+					const detail = truncate(
+						redactMemorySecrets(sanitizeText(masked.split(/[\r\n]/, 1)[0]))
+							.split(
+								/\b(?:Bearer\s|Authorization:|(?:api[_-]?key|password|secret|token)\s*[:=])|https?:\/\/|[{}]/i,
+								1,
+							)[0]
+							.trim(),
+						160,
+					);
+					const state = reason === "quota" ? "quota exhausted — paused" : "unavailable";
+					content = `${name} ${state} for ${model}: ${detail || reason}`;
+					// 保留已有监听器使用的通知，消息与通知使用同一份脱敏正文。
+					this.#host.emitNotice("warning", content, "advisor");
+				}
+				void this.#host
+					.sendCustomMessage({
+						customType: "advisor-status",
+						content,
+						display: false,
+						excludeFromContext: true,
+						attribution: "agent",
+						details: { advisor: advisorName, reason, model },
+					})
+					.catch(err => logger.debug("advisor status delivery failed", { err: String(err) }));
+			};
 			const runtime = new AdvisorRuntime(advisorAgentFacade, {
 				snapshotMessages: () => this.#host.agent.state.messages,
 				maintainContext: (incoming, signal) => this.#maintainAdvisorContext(advisorRef, incoming, signal),
@@ -1811,6 +1856,7 @@ export class SessionAdvisors {
 				includeReasoning: descriptor.config.includeReasoning,
 				getModelIdentity: () => formatModelString(advisorRef.agent.requireModel()),
 				beginAdvisorUpdate: inProgress => {
+					submittedAdvice = false;
 					advisorRef.recorder.beginTurn();
 					// Flushes the deferred backlog on the in-progress→completed
 					// transition (notes already cleared admission when reserved) and
@@ -1829,6 +1875,16 @@ export class SessionAdvisors {
 					// Commit the delivered batch so retries of a failed turn stay deduped
 					// while this successful turn's context is persisted once (issue #9553).
 					advisorRef.recorder.commitTurn();
+					const messages = advisorAgent.state.messages;
+					const last = messages.length > advisorReviewStart ? messages.at(-1) : undefined;
+					if (
+						!submittedAdvice &&
+						last?.role === "assistant" &&
+						last.stopReason === "stop" &&
+						last.content.some(block => block.type === "text" && block.text.trim())
+					) {
+						recordStatus("text");
+					} else lastStatus = undefined;
 					// A completed turn ended the provider-block episode — start the next
 					// block's bounded wait budget fresh.
 					this.#resetRecoveryBudgets(advisorRef);
@@ -1851,22 +1907,13 @@ export class SessionAdvisors {
 					// cannot hold the restore guard's mid-run check for a later review.
 					advisorRef.retryFallbackPendingSuccess = false;
 				},
-				notifyFailure: error => {
+				notifyFailure: (error, reason, category) => {
 					this.#advisorStatuses.set(slug, { name: advisorName, status: "error" });
-					const message = error instanceof Error ? error.message : String(error);
-					this.#host.emitNotice(
-						"warning",
-						`Advisor${slug ? ` "${advisorName}"` : ""} unavailable for ${formatModelString(advisorAgent.requireModel())}: ${message}`,
-						"advisor",
-					);
+					recordStatus(reason, error, category);
 				},
-				notifyQuotaExhausted: () => {
+				notifyQuotaExhausted: error => {
 					this.#advisorStatuses.set(slug, { name: advisorName, status: "quota_exhausted" });
-					this.#host.emitNotice(
-						"warning",
-						`Advisor "${advisorName}" quota exhausted — paused until a credential is available or the advisor is reset.`,
-						"advisor",
-					);
+					recordStatus("quota", error);
 				},
 				watchQuotaRecovery: resume => this.#watchAdvisorQuotaRecovery(advisorRef, resume),
 				notifyIdle: () => {
@@ -1946,7 +1993,11 @@ export class SessionAdvisors {
 		if (this.#host.agent.hasQueuedMessages() || this.#host.hasPendingNextTurnMessages()) return false;
 		const messages = this.#host.agent.state.messages;
 		let tail = messages.length - 1;
-		while (tail >= 0 && isAdvisorCard(messages[tail])) tail--;
+		while (tail >= 0) {
+			const m = messages[tail];
+			if (!(m.role === "custom" && m.customType === "advisor-status") && !isAdvisorCard(m)) break;
+			tail--;
+		}
 		return isTerminalTextAssistantAnswer(messages[tail]);
 	}
 

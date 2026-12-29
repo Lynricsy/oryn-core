@@ -5,6 +5,11 @@
 ### Breaking Changes
 
 - `/reload-plugins` is replaced by `/reload keep`, which reloads the same sources without breaking the prompt cache.
+
+### Added
+
+- Advisor failures keep the existing notice and save a hidden session record instead of showing a second card. Text-only reviews are recorded silently. Neither record enters the primary model's context.
+
 ### Fixed
 
 - 删除 GitHub Release 的常用命令即使在自动批准模式下也会先询问。助手和 Bot 在自己的电脑上删除远端分支时也会询问，工作线程清理分支照旧。

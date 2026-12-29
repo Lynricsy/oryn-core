@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Fixed
+
+- Advisor feedback is now labeled as another model's opinion rather than sent as a developer instruction.
+
 ## [19.8.15] - 2026-12-27
 
 ### Added

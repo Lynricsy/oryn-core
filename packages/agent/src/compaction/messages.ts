@@ -12,6 +12,7 @@ import { isExcludedFromContext } from "../message-context";
 import type { AgentMessage } from "../types";
 import type { SessionEntry } from "./entries";
 import type { IdleCompactionInfo } from "./idle";
+import advisorContext from "./prompts/advisor-context.md" with { type: "text" };
 import branchSummaryContextPrompt from "./prompts/branch-summary-context.md" with { type: "text" };
 import compactionSummaryContextPrompt from "./prompts/compaction-summary-context.md" with { type: "text" };
 import handoffSummaryContextPrompt from "./prompts/handoff-summary-context.md" with { type: "text" };
@@ -245,6 +246,16 @@ export function convertMessageToLlm(message: AgentMessage): Message | undefined 
 					typeof message.content === "string"
 						? [{ type: "text" as const, text: message.content }]
 						: message.content;
+				// 只改变发给模型的角色；旧会话、分支和压缩回放共用这条转换路径。
+				if (message.role === "custom" && message.customType === "advisor") {
+					return {
+						role: "user",
+						attribution: "agent",
+						content: [{ type: "text", text: advisorContext }, ...content],
+						timestamp: message.timestamp,
+						...(message.shakeRewriteAt !== undefined && { shakeRewriteAt: message.shakeRewriteAt }),
+					};
+				}
 				return {
 					role: "developer",
 					content,
