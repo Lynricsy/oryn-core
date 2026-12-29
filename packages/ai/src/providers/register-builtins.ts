@@ -104,6 +104,7 @@ function forwardStream<TApi extends Api>(
 		// provider locally and stop awaiting it (the iterator races `requestSignal`).
 		const stallSignal = options.stallSignal;
 		const onStall = () => abortTracker.abortLocally(new AIError.StreamTimeoutError(STREAM_IDLE_TIMEOUT_ERROR));
+		let partial: AssistantMessage | undefined;
 		if (stallSignal?.aborted) onStall();
 		else stallSignal?.addEventListener("abort", onStall, { once: true });
 		try {
@@ -154,6 +155,7 @@ function forwardStream<TApi extends Api>(
 			});
 
 			for await (const event of watchedSource) {
+				if (options.meterThinkingProbe && "partial" in event) partial = event.partial;
 				target.push(event);
 			}
 			if (hasFinalResult(source)) {
@@ -164,6 +166,11 @@ function forwardStream<TApi extends Api>(
 		} catch (error) {
 			const stopReason = abortTracker.wasCallerAbort() ? "aborted" : "error";
 			const message = createProviderStreamError(model, error, stopReason, options.signal);
+			// 超时可能抢在适配器的最终错误事件之前，沿用供应商已经上报的用量。
+			if (partial) {
+				message.usage = partial.usage;
+				message.upstreamModel = partial.upstreamModel;
+			}
 			target.push({ type: "error", reason: stopReason, error: message });
 			target.end(message);
 		} finally {

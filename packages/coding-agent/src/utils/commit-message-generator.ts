@@ -128,6 +128,7 @@ export async function generateCommitMessage(
 							sessionId,
 							maxTokens,
 							reasoning: toReasoningEffort(candidate.thinkingLevel),
+							onThinkingProbeUsage: journal?.probe,
 							oneOff: true,
 						},
 					);

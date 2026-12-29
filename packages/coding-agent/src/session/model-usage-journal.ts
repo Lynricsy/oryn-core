@@ -67,7 +67,11 @@ export interface CompletionJournalOptions {
 }
 
 /** Receives each settled attempt of a side-channel completion, with the user-turn text it was sent. */
-export type CompletionJournal = (message: AssistantMessage, prompt?: string) => void;
+export interface CompletionJournal {
+	(message: AssistantMessage, prompt?: string): void;
+	/** 与发起请求共用归属快照，但单独计量，不保存探测内容。 */
+	probe?: (message: AssistantMessage) => void;
+}
 
 /**
  * Build a reporter that journals every attempt of one side-channel request on
@@ -83,11 +87,11 @@ export function journalCompletion(
 ): CompletionJournal | undefined {
 	if (!isModelUsageLedger(manager)) return undefined;
 	const owner = { sessionId: manager.getSessionId(), parentId: manager.getLeafId() };
-	return (message, prompt) => {
+	const record = (message: AssistantMessage, prompt?: string, probe = false): void => {
 		try {
 			manager.appendModelUsage(
 				{
-					purpose: options.purpose,
+					purpose: probe ? "thinking-probe" : options.purpose,
 					role: options.role,
 					api: message.api,
 					provider: message.provider,
@@ -97,7 +101,7 @@ export function journalCompletion(
 					errorMessage: message.errorMessage,
 					duration: message.duration,
 					ttft: message.ttft,
-					...(options.usageOnly ? {} : { completion: completionRecord(prompt, message) }),
+					...(probe || options.usageOnly ? {} : { completion: completionRecord(prompt, message) }),
 				},
 				owner,
 			);
@@ -105,4 +109,5 @@ export function journalCompletion(
 			logger.debug("model usage journal failed", { purpose: options.purpose, error: String(error) });
 		}
 	};
+	return Object.assign(record, { probe: (message: AssistantMessage) => record(message, undefined, true) });
 }

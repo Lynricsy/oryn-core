@@ -2239,6 +2239,10 @@ const streamOpenAICompletionsOnce = (
 				finishOpenBlocksOnError();
 			} catch {}
 			const capturedErrorResponse = error instanceof OpenAIHttpError ? error.captured : undefined;
+			const body = capturedErrorResponse?.bodyJson;
+			if (options?.meterThinkingProbe && isRecord(body) && isRecord(body.usage)) {
+				output.usage = parseChunkUsage(body.usage, model, output.usage.premiumRequests, output.timestamp);
+			}
 			const result = await AIError.finalize(error, {
 				api: model.api,
 				provider: model.provider,

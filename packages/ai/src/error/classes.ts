@@ -91,6 +91,7 @@ export const __anthropicApiErrorForTesting = {
 /** Non-2xx response from the Anthropic API. */
 export class AnthropicApiError extends ProviderHttpError {
 	declare readonly headers: Headers;
+	usage?: unknown;
 	readonly requestId: string | null;
 
 	constructor(status: number, message: string, headers: Headers, options?: { code?: string; cause?: unknown }) {
@@ -182,9 +183,11 @@ export class AnthropicApiError extends ProviderHttpError {
 		const contentType = response.headers.get("content-type");
 		let detail = rawDetail || "status code (no body)";
 		let code: string | undefined;
+		let usage: unknown;
 		if (rawDetail) {
 			try {
 				const parsed: unknown = JSON.parse(detail);
+				if (parsed && typeof parsed === "object" && "usage" in parsed) usage = parsed.usage;
 				if (parsed && typeof parsed === "object" && "error" in parsed) {
 					const err = parsed.error;
 					if (err && typeof err === "object") {
@@ -207,7 +210,9 @@ export class AnthropicApiError extends ProviderHttpError {
 				}
 			}
 		}
-		return new AnthropicApiError(response.status, `${response.status} ${detail}`, response.headers, { code });
+		const error = new AnthropicApiError(response.status, `${response.status} ${detail}`, response.headers, { code });
+		if (usage !== undefined) error.usage = usage;
+		return error;
 	}
 }
 

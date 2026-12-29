@@ -1563,6 +1563,7 @@ async function completeMemoryPrompt(
 					metadata: options.metadata,
 					maxTokens: request.maxTokens,
 					reasoning: clampThinkingLevelForModel(model, request.effort),
+					onThinkingProbeUsage: journal?.probe,
 					cacheRetention: MEMORY_CACHE_RETENTION,
 					// OpenAI chat-completions owns its transient retries in the HTTP
 					// transport; never restart that budget at the provider/oneshot layers.

@@ -1587,6 +1587,7 @@ export class SessionAdvisors {
 				// session's provider state, so a latch they flip there reaches the session too.
 				const options = {
 					...this.#host.observeProviderLatches(streamOptions ?? {}),
+					onThinkingProbeUsage: this.#advisorProbeJournal(advisorRef),
 					preferWebsockets: streamOptions?.preferWebsockets ?? this.#host.preferWebsockets(requestModel),
 					cursorRole: streamOptions?.cursorRole ?? ("main" as const),
 				};
@@ -2219,6 +2220,16 @@ export class SessionAdvisors {
 		this.#advisors = [];
 		this.#advisorYieldQueueUnsubscribe?.();
 		this.#advisorYieldQueueUnsubscribe = undefined;
+	}
+
+	#advisorProbeJournal(advisor: ActiveAdvisor): (message: AssistantMessage) => void {
+		// 切会话、关闭或重建顾问会拆下这次订阅，迟到的响应不能重开旧文件或写进新会话。
+		const feed = advisor.agentUnsubscribe;
+		return message => {
+			if (!feed || advisor.agentUnsubscribe !== feed) return;
+			this.#recordAdvisorCost(advisor, message);
+			advisor.recorder.record(message, "thinking-probe");
+		};
 	}
 
 	#recordAdvisorCost(advisor: ActiveAdvisor, message: AssistantMessage): void {
@@ -3055,7 +3066,10 @@ export class SessionAdvisors {
 						codexCompaction,
 						// The default transport, wrapped so every provider attempt is journaled.
 						completeImpl: async (requestModel, requestContext, requestOptions) => {
-							const message = await completeSimple(requestModel, requestContext, requestOptions);
+							const message = await completeSimple(requestModel, requestContext, {
+								...requestOptions,
+								onThinkingProbeUsage: this.#advisorProbeJournal(advisor),
+							});
 							journal?.(message);
 							return message;
 						},

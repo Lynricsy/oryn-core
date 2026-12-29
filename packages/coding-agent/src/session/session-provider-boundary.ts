@@ -21,6 +21,7 @@ import type { ImageDescriptions } from "../utils/image-vision-fallback";
 import { imageAttachmentSource } from "../utils/image-source";
 import { blobExtensionForImageMimeType } from "../utils/image-format";
 import { convertToLlm } from "./messages";
+import { journalCompletion } from "./model-usage-journal";
 import { cfgCompactionV2RetainedMessageBudget } from "./context-settings";
 import {
 	getReadableCompactionEntry,
@@ -253,6 +254,9 @@ export class SessionProviderBoundary {
 				: undefined;
 		const preparedOptions: SimpleStreamOptions = {
 			...options,
+			onThinkingProbeUsage:
+				options.onThinkingProbeUsage ??
+				journalCompletion(this.#host.sessionManager, { purpose: "thinking-probe", usageOnly: true }),
 			...(openrouterVariant !== undefined && { openrouterVariant }),
 			maxInFlightRequests: validateProviderMaxInFlightRequests(
 				options.maxInFlightRequests ?? cfgProvidersMaxInFlightRequests.get(this.#host.settings),

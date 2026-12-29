@@ -267,6 +267,7 @@ async function runSharpshooterExtraction(
 					sessionId: session.sessionId,
 					maxTokens: 2048,
 					reasoning: clampThinkingLevelForModel(model, Effort.Low),
+					onThinkingProbeUsage: journal?.probe,
 					toolChoice: "required",
 					oneOff: true,
 				},

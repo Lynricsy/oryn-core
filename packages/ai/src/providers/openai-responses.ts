@@ -2,7 +2,15 @@ import { resolveCatalogPolicy } from "@oh-my-pi/pi-catalog/compat/catalog-policy
 import { resolveResponsesWebSocketPreference } from "@oh-my-pi/pi-catalog/compat/responses-websocket";
 import type { Effort } from "@oh-my-pi/pi-catalog/effort";
 import { minimumSupportedEffort } from "@oh-my-pi/pi-catalog/model-thinking";
-import { $flag, cloneJsonTree, isUnexpectedSocketCloseMessage, logger, structuredCloneJSON } from "@oh-my-pi/pi-utils";
+import { calculateCost } from "@oh-my-pi/pi-catalog/models";
+import {
+	$flag,
+	cloneJsonTree,
+	isRecord,
+	isUnexpectedSocketCloseMessage,
+	logger,
+	structuredCloneJSON,
+} from "@oh-my-pi/pi-utils";
 import * as AIError from "../error";
 import { getEnvApiKey } from "../env-api-key";
 import { stripStencilBodySpeed } from "./stencil-speed";
@@ -136,6 +144,7 @@ import {
 	type OpenAIPromptCacheOptions,
 	type OpenAIStrictToolsScope,
 	type OpenAIStrictToolsState,
+	populateResponsesUsageFromResponse,
 	processResponsesStream,
 	replaysEncryptedReasoning,
 	resolveOpenAICompatPolicy,
@@ -1721,6 +1730,11 @@ const streamOpenAIResponsesOnce = (
 						)
 					: failure;
 			const capturedErrorResponse = error instanceof OpenAIHttpError ? error.captured : undefined;
+			const body = capturedErrorResponse?.bodyJson;
+			if (options?.meterThinkingProbe && isRecord(body) && isRecord(body.usage)) {
+				populateResponsesUsageFromResponse(output, body.usage);
+				calculateCost(model, output.usage, output.timestamp);
+			}
 			const result = await AIError.finalize(classifiedError, {
 				api: model.api,
 				provider: model.provider,

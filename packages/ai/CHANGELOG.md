@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Added
+
+- 调用方可以通过 `onThinkingProbeUsage` 接收每次思考能力探测的实际用量。
+
 ## [19.8.15] - 2026-12-27
 
 ### Breaking Changes

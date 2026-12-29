@@ -14,7 +14,7 @@ import {
 	advisorTranscriptFilename,
 	loadAdvisorTranscriptCosts,
 } from "@oh-my-pi/pi-coding-agent/advisor/transcript-recorder";
-import { removeWithRetries } from "@oh-my-pi/pi-utils";
+import { isRecord, removeWithRetries } from "@oh-my-pi/pi-utils";
 
 interface AdvisorEntry {
 	type?: string;
@@ -77,6 +77,26 @@ const textMessage = (role: string, text: string, timestamp = 1) =>
 const DELTA = "### Session update";
 
 describe("AdvisorTranscriptRecorder", () => {
+	it("restores probe spend in the named advisor without inserting the probe reply into its conversation", async () => {
+		const file = advisorTranscriptFilename("review");
+		const r = recorder(file);
+		r.record(assistantMessage("391", 22, 0.01, "relay"), "thinking-probe");
+		r.record(assistantMessage("review", 55, 0.25));
+		await r.close();
+		const target = path.join(dir, "sess", file);
+		const content = await Bun.file(target).text();
+		const entries = Bun.JSONL.parse(content);
+		expect(entries.filter(entry => isRecord(entry) && entry.type === "model_usage")).toMatchObject([
+			{ purpose: "thinking-probe", provider: "relay", model: "test-advisor-model", usage: { input: 22 } },
+		]);
+		expect(await readMessages(target)).toHaveLength(1);
+		expect(content).not.toContain('"391"');
+		const providers = new Map<string, Set<string>>();
+		const costs = await loadAdvisorTranscriptCosts(sessionFile, { providersBySlug: providers });
+		expect(costs.get("review")).toBeCloseTo(0.26, 8);
+		expect(providers.get("review")).toEqual(new Set(["anthropic", "relay"]));
+	});
+
 	it("persists assistant usage and synthetic agent-attributed user deltas, skipping other kinds", async () => {
 		const r = recorder();
 		r.record(textMessage("user", DELTA));

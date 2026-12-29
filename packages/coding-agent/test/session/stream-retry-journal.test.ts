@@ -1,5 +1,7 @@
 import { afterEach, expect, it, vi } from "bun:test";
 import * as path from "node:path";
+import { buildModel } from "@oh-my-pi/pi-catalog/build";
+import { Effort } from "@oh-my-pi/pi-catalog/effort";
 import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
 import { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
@@ -37,6 +39,60 @@ function copilotReply(text: string, nano: number): Response {
 }
 
 afterEach(() => vi.restoreAllMocks());
+
+it("records thinking probes as separate usage without replaying their messages in the conversation", async () => {
+	using dir = TempDir.createSync("omp-thinking-journal-");
+	const authStorage = await AuthStorage.create(dir.join("auth.db"));
+	authStorage.keys.setRuntime("probe-relay", "test");
+	const model = buildModel({
+		id: "unlisted-model",
+		name: "Unlisted",
+		provider: "probe-relay",
+		api: "openai-completions",
+		baseUrl: "https://probe-relay.example/v1",
+		input: ["text"],
+		contextWindow: 128_000,
+		maxTokens: 4096,
+		cost: { input: 1, output: 2, cacheRead: 0, cacheWrite: 0 },
+	});
+	vi.spyOn(globalThis, "fetch").mockImplementation(
+		asGlobalFetch((input, init) => {
+			if (!String(input).endsWith("/chat/completions")) return new Response(null, { status: 404 });
+			const probe = String(init?.body).includes("17 times 23");
+			const chunk = {
+				choices: [{ index: 0, delta: { content: probe ? "391" : "done" }, finish_reason: "stop" }],
+				usage: { prompt_tokens: probe ? 22 : 101, completion_tokens: probe ? 13 : 3 },
+			};
+			return new Response(`data: ${JSON.stringify(chunk)}\n\ndata: [DONE]\n\n`, {
+				headers: { "content-type": "text/event-stream" },
+			});
+		}),
+	);
+	const { session } = await createAgentSession({
+		...bareSessionOptions(dir.path()),
+		authStorage,
+		modelRegistry: new ModelRegistry(authStorage, dir.join("models.yml")),
+		settings: Settings.isolated({ "compaction.enabled": false }),
+		model,
+		thinkingLevel: Effort.High,
+		cacheWarming: "off",
+	});
+	try {
+		await session.prompt("hi");
+		const rows = session.sessionManager.getEntries().flatMap(entry => (entry.type === "model_usage" ? [entry] : []));
+		expect(rows.map(row => [row.purpose, row.provider, row.model, row.usage.totalTokens, row.completion])).toEqual(
+			Array(7).fill(["thinking-probe", "probe-relay", "unlisted-model", 35, undefined]),
+		);
+		expect(session.sessionManager.getUsageStatistics().cost).toBeCloseTo(0.000443, 9);
+		expect(session.sessionManager.buildSessionContext().messages.map(message => message.role)).toEqual([
+			"user",
+			"assistant",
+		]);
+	} finally {
+		await session.dispose();
+		authStorage.close();
+	}
+});
 
 it("journals an empty completion the retry replaced, counting it and the delivered reply once each", async () => {
 	using dir = TempDir.createSync("omp-stream-retry-journal-");

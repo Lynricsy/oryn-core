@@ -664,6 +664,7 @@ async function resolveMnemopiProviderOptions(
 										temperature: opts?.temperature,
 										reasoning: clampThinkingLevelForModel(model, toReasoningEffort(level)),
 										disableReasoning: shouldDisableReasoning(level) ? true : undefined,
+										onThinkingProbeUsage: journal?.probe,
 										signal,
 										oneOff: true,
 									},

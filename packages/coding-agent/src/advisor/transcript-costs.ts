@@ -93,9 +93,14 @@ export async function loadAdvisorTranscriptCosts(
 					// A syntactically valid but non-object entry (e.g. a bare
 					// `null` line) must cost only itself, not crash entry.type
 					// access and discard everything accumulated for this transcript.
-					if (!validHeader || !isObject || entry.type !== "message") return;
-					const message = entry.message;
-					if (!message || typeof message !== "object" || message.role !== "assistant") return;
+					if (!validHeader || !isObject) return;
+					const message =
+						entry.type === "model_usage" && entry.purpose === "thinking-probe"
+							? entry
+							: entry.type === "message" && entry.message?.role === "assistant"
+								? entry.message
+								: undefined;
+					if (!message) return;
 					// One malformed usage block must cost that entry only, not the
 					// whole transcript's total.
 					const total_ = message.usage?.cost?.total;

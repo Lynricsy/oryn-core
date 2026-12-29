@@ -5803,6 +5803,11 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 				settingsBoundStreamFn(streamModel, outbound, {
 					...streamOptions,
 					thinkingCapabilityDbPath: modelRegistry.modelsDbPath,
+					onThinkingProbeUsage:
+						streamOptions?.onThinkingProbeUsage ??
+						(streamModel.thinking?.unverified || streamModel.thinking?.dialectUnverified
+							? journalCompletion(sessionManager, { purpose: "thinking-probe", usageOnly: true })
+							: undefined),
 					onPayload:
 						secretWire && !directContext
 							? async (payload, model, signal) => {

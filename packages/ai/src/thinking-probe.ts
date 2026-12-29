@@ -1,5 +1,9 @@
 import { Effort, STANDARD_EFFORTS } from "@oh-my-pi/pi-catalog/effort";
-import { clampThinkingLevelForModel, getSupportedStandardEfforts } from "@oh-my-pi/pi-catalog/model-thinking";
+import {
+	clampThinkingLevelForModel,
+	getSupportedStandardEfforts,
+	resolveWireModelId,
+} from "@oh-my-pi/pi-catalog/model-thinking";
 import {
 	applyThinkingCapability,
 	readThinkingCapability,
@@ -123,12 +127,11 @@ async function probeRequest<TApi extends Api>(
 	let payloadCount = 0;
 	const fetchImpl = options.fetch ?? globalThis.fetch;
 	const probeFetch: FetchImpl = async (input, init) => {
-		// Validation retries would turn a rejected tier into a false positive.
-		// Stop the adapter after its first rejected HTTP request; classification
-		// below uses the original status, not the resulting local abort.
+		// 错误响应可能带用量，不能收到响应头就取消；在发送前拦住适配器的校验重试。
+		if (responseStatus !== undefined) throw new Error("Thinking capability probes cannot retry");
 		const response = await fetchImpl(input, init);
 		responseStatus = response.status;
-		if (!response.ok) controller.abort();
+		if (!response.ok && !options.onThinkingProbeUsage) controller.abort();
 		return response;
 	};
 	const context: Context = { messages: [{ role: "user", content: prompt, timestamp: Date.now() }] };
@@ -144,6 +147,7 @@ async function probeRequest<TApi extends Api>(
 			disableReasoning: request.disableReasoning,
 			maxTokens: request.maxTokens,
 			maxHttpAttempts: 1,
+			meterThinkingProbe: options.onThinkingProbeUsage !== undefined,
 			maxRetryDelayMs: 0,
 			maxInFlightRequests: options.maxInFlightRequests,
 			beforeDispatch: options.beforeDispatch,
@@ -159,6 +163,27 @@ async function probeRequest<TApi extends Api>(
 				if (++payloadCount > 1) throw new Error("Thinking capability probes cannot retry");
 			},
 		}).result();
+		// 适配器在中断、出错时也可能交回已收到的用量。空白占位值不是免费请求。
+		const usage = result.usage;
+		if (
+			options.onThinkingProbeUsage &&
+			(usage.totalTokens > 0 ||
+				usage.input > 0 ||
+				usage.output > 0 ||
+				usage.cacheRead > 0 ||
+				usage.cacheWrite > 0 ||
+				usage.cost.total > 0 ||
+				usage.aiu ||
+				usage.credits ||
+				usage.premiumRequests)
+		) {
+			const model = result.upstreamModel ?? resolveWireModelId(candidate, request.reasoning);
+			try {
+				options.onThinkingProbeUsage(model === result.model ? result : { ...result, model });
+			} catch (error) {
+				logger.warn("思考探测用量记录失败", { error: String(error) });
+			}
+		}
 		options.signal?.throwIfAborted();
 		if (responseStatus === 400 || responseStatus === 422) return { accepted: false, observed: false };
 		if (responseStatus === 500 || responseStatus === 501) return "server-error";

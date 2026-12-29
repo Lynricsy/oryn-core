@@ -974,8 +974,8 @@ function recordAnthropicSpeed(output: AssistantMessage, model: Model<Api>, usage
 	output.serviceTier = recordStencilServedTier(model, output.usage, usage.speed === "fast" ? "priority" : "default");
 }
 
-/** Copy a pre-warm response's usage onto `output`; its (empty) content is not kept. */
-function applyAnthropicPrewarmResponse(output: AssistantMessage, body: unknown, model: Model<Api>): void {
+/** 预热和探测失败响应只记用量，不保留正文。 */
+function applyAnthropicUsageResponse(output: AssistantMessage, body: unknown, model: Model<Api>): void {
 	if (!isRecord(body) || !isRecord(body.usage)) {
 		throw new AIError.AnthropicStreamEnvelopeError("Anthropic pre-warm response carried no usage");
 	}
@@ -2326,7 +2326,7 @@ const streamAnthropicOnce = (
 					if (rawRequestDump) rawRequestDump.body = prewarmBody;
 					const prewarmed = await getAnthropicMessageResponse(createMessage(prewarmBody));
 					await notifyProviderResponse(options, prewarmed.response, sourceModel, prewarmed.requestId);
-					applyAnthropicPrewarmResponse(output, prewarmed.message, sourceModel);
+					applyAnthropicUsageResponse(output, prewarmed.message, sourceModel);
 					// Zero output tokens always stop at the cap.
 					output.stopReason = "length";
 					break;
@@ -3201,6 +3201,9 @@ const streamAnthropicOnce = (
 				if (block.type === "toolCall") clearStreamingPartialJson(block);
 			}
 			const retained = settleFallbackHandoff();
+			if (options?.meterThinkingProbe && error instanceof AIError.AnthropicApiError && isRecord(error.usage)) {
+				applyAnthropicUsageResponse(output, error, sourceModel);
+			}
 			const result = await AIError.finalize(error, {
 				api: sourceModel.api,
 				provider: sourceModel.provider,

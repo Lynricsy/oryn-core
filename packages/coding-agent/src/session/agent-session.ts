@@ -15930,10 +15930,13 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 					(this.#titleSystemPrompt ? withOrynTitleLanguage(this.#titleSystemPrompt) : undefined),
 				titleSignal,
 				parentSessionId,
-				(message, prompt) => {
-					costGate.record(message.usage.cost.total);
-					this.#reportTitleUsage(usageOwner, "title", message, prompt);
-				},
+				Object.assign(
+					(message: AssistantMessage, prompt: string) => {
+						costGate.record(message.usage.cost.total);
+						this.#reportTitleUsage(usageOwner, "title", message, prompt);
+					},
+					{ probe: journalCompletion(this.sessionManager, { purpose: "thinking-probe", usageOnly: true }) },
+				),
 			),
 		);
 		if (await this.#sessionGenerationChanged(sessionGeneration)) return null;

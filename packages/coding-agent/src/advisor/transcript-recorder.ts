@@ -3,6 +3,7 @@ import type { AgentMessage } from "@oh-my-pi/pi-agent-core";
 import type { Message, UserMessage } from "@oh-my-pi/pi-ai";
 import { logger } from "@oh-my-pi/pi-utils";
 import { ADVISOR_TRANSCRIPT_FILENAME, JSONL_SUFFIX } from "./transcript-names";
+import { journalCompletion } from "../session/model-usage-journal";
 import { SessionManager } from "../session/session-manager";
 import { fingerprintMessage } from "./message-fingerprint";
 
@@ -87,7 +88,7 @@ export class AdvisorTranscriptRecorder {
 	 * `synthetic`/agent-attributed so they never inflate user-message metrics.
 	 * Non-conversational message kinds are skipped.
 	 */
-	record(message: AgentMessage): void {
+	record(message: AgentMessage, purpose?: "thinking-probe"): void {
 		let persisted: Message;
 		switch (message.role) {
 			case "assistant":
@@ -144,7 +145,11 @@ export class AdvisorTranscriptRecorder {
 				});
 				this.#file = file;
 			}
-			this.#manager?.appendMessage(persisted);
+			if (purpose && persisted.role === "assistant") {
+				journalCompletion(this.#manager, { purpose, usageOnly: true })?.(persisted);
+			} else {
+				this.#manager?.appendMessage(persisted);
+			}
 		});
 	}
 

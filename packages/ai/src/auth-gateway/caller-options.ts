@@ -92,6 +92,8 @@ const OPTION_TIERS = {
 	providerOptions: "server",
 	providerSessionState: "server",
 	thinkingCapabilityDbPath: "server",
+	onThinkingProbeUsage: "server",
+	meterThinkingProbe: "server",
 	providerRetryWait: "server",
 	onDiscardedAttempt: "server",
 	cacheAffinitySessionId: "server",

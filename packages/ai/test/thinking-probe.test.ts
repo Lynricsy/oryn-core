@@ -1,7 +1,7 @@
 import { buildModel } from "@oh-my-pi/pi-catalog/build";
 import { describe, expect, it, spyOn } from "bun:test";
 import { streamSimple } from "@oh-my-pi/pi-ai/stream";
-import type { Api, Context, Model, SimpleStreamOptions } from "@oh-my-pi/pi-ai/types";
+import type { Api, AssistantMessage, Context, Model, SimpleStreamOptions } from "@oh-my-pi/pi-ai/types";
 import { Effort, STANDARD_EFFORTS } from "@oh-my-pi/pi-catalog/effort";
 import { sseResponse } from "./helpers/tai8";
 import { mockFetch } from "./helpers/fetch-mock";
@@ -273,6 +273,94 @@ describe("unknown-dialect thinking off switch", () => {
 });
 
 describe("unknown-model thinking negotiation", () => {
+	it("charges shared probes once, including failed streams with usage but not unmetered replies", async () => {
+		await using temp = await TempDir.create("thinking-probe-");
+		const billed: AssistantMessage[] = [];
+		const test = probe(temp, body => {
+			if (!isCapabilityProbe(body)) return chatSuccess(2);
+			if (body.reasoning_effort === "low") return transientFailure();
+			if (body.reasoning_effort === "medium") {
+				return sseResponse([{ choices: [{ index: 0, delta: { content: "391" }, finish_reason: "stop" }] }]);
+			}
+			if (body.reasoning_effort === "high") {
+				return sseResponse([
+					{
+						choices: [{ index: 0, delta: { content: "391" } }],
+						usage: { prompt_tokens: 9, completion_tokens: 1 },
+					},
+					{ choices: [{ index: 0, delta: {}, finish_reason: "content_filter" }] },
+				]);
+			}
+			return chatSuccess(1);
+		});
+		const options = { onThinkingProbeUsage: (message: AssistantMessage) => billed.push(message) };
+		await Promise.all([test.run(Effort.High, options), test.run(Effort.Low, options)]);
+		expect(billed.map(message => `${message.stopReason}:${message.usage.totalTokens}`).sort()).toEqual([
+			"error:10",
+			"stop:13",
+			"stop:13",
+			"stop:13",
+			"stop:13",
+		]);
+	});
+
+	it.each([
+		["anthropic-messages", { usage: { input_tokens: 5, output_tokens: 3 } }],
+		["google-generative-ai", { usageMetadata: { promptTokenCount: 5, candidatesTokenCount: 3, totalTokenCount: 8 } }],
+		["openai-responses", { usage: { input_tokens: 5, output_tokens: 3 } }],
+	] as const)("keeps usage returned with a refusal from %s", async (api, metering) => {
+		await using temp = await TempDir.create("thinking-probe-");
+		let calls = 0;
+		const billed: number[] = [];
+		const test = probe(
+			temp,
+			() => {
+				if (++calls === 1) return Response.json({ error: { message: "invalid" }, ...metering }, { status: 400 });
+				return transientFailure();
+			},
+			api,
+		);
+		await test.run(Effort.High, {
+			onThinkingProbeUsage: message => billed.push(message.usage.totalTokens),
+			maxHttpAttempts: 1,
+		});
+		expect(billed).toEqual([8]);
+	});
+
+	it("retains metering received before a timeout and in a rejected HTTP response", async () => {
+		await using temp = await TempDir.create("thinking-probe-");
+		const deadline = new AbortController();
+		const timeout = AbortSignal.timeout.bind(AbortSignal);
+		using _clock = spyOn(AbortSignal, "timeout").mockImplementation(ms =>
+			ms === 45_000 ? deadline.signal : timeout(ms),
+		);
+		const billed: number[] = [];
+		const test = probe(temp, (body, signal) => {
+			if (!isCapabilityProbe(body)) return chatSuccess();
+			if (body.reasoning_effort === "medium") {
+				return Response.json(
+					{ error: { message: "invalid effort" }, usage: { prompt_tokens: 8, completion_tokens: 1 } },
+					{ status: 400 },
+				);
+			}
+			if (body.reasoning_effort !== "high") return transientFailure();
+			const stream = new ReadableStream<Uint8Array>({
+				start(controller) {
+					const chunk = {
+						choices: [{ index: 0, delta: { content: "3" } }],
+						usage: { prompt_tokens: 7, completion_tokens: 1 },
+					};
+					controller.enqueue(new TextEncoder().encode(`data: ${JSON.stringify(chunk)}\n\n`));
+					signal?.addEventListener("abort", () => controller.error(signal.reason), { once: true });
+					setImmediate(() => deadline.abort());
+				},
+			});
+			return new Response(stream, { headers: { "content-type": "text/event-stream" } });
+		});
+		await test.run(Effort.High, { onThinkingProbeUsage: message => billed.push(message.usage.totalTokens) });
+		expect(billed.sort()).toEqual([8, 9]);
+	});
+
 	it("tests the full string ladder concurrently, persists rejections, and clamps later turns without probing again", async () => {
 		await using temp = await TempDir.create("thinking-probe-");
 		const gate = Promise.withResolvers<void>();

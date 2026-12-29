@@ -25,6 +25,7 @@ import { prompt } from "@oh-my-pi/pi-utils";
 import { resolvePrimaryModel } from "../../commit/model-selection";
 import { extractToolCall } from "../../commit/utils";
 import type { AgentSession } from "../../session/agent-session";
+import { journalCompletion } from "../../session/model-usage-journal";
 import { toReasoningEffort } from "../../thinking/levels";
 import { checkoutPullRequest } from "../../tools/gh-pr-checkout";
 import { parsePrUnifiedDiff } from "../../tools/gh-pr-diff";
@@ -356,7 +357,15 @@ export async function buildRpcPrDraft(
 			messages: [{ role: "user", content: userPrompt, timestamp: Date.now() }],
 			tools: [PrDraftTool],
 		},
-		{ apiKey: resolved.apiKey, maxTokens: 1500, reasoning: toReasoningEffort(resolved.thinkingLevel) },
+		{
+			apiKey: resolved.apiKey,
+			maxTokens: 1500,
+			reasoning: toReasoningEffort(resolved.thinkingLevel),
+			onThinkingProbeUsage: journalCompletion(session.sessionManager, {
+				purpose: "thinking-probe",
+				usageOnly: true,
+			}),
+		},
 	);
 	const call = extractToolCall(message, PrDraftTool.name);
 	if (!call) throw new RpcPrError("pr_draft_failed", "The model did not return a draft");

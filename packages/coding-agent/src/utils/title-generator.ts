@@ -214,7 +214,10 @@ function getTitleModels(registry: ModelRegistry, settings: Settings, currentMode
  * usage ledger: every attempt a provider billed, and a local model's title, which bills nothing.
  * Must not throw: accounting never fails a title.
  */
-export type TitleUsageReporter = (message: AssistantMessage, prompt: string) => void;
+export interface TitleUsageReporter {
+	(message: AssistantMessage, prompt: string): void;
+	probe?: (message: AssistantMessage) => void;
+}
 
 /** Hand one title attempt to the caller's ledger. Best-effort: accounting never fails a title. */
 function reportTitleAttempt(
@@ -463,6 +466,7 @@ async function generateTitleOnlineWithModels(
 							sessionId,
 							maxTokens,
 							disableReasoning: true,
+							onThinkingProbeUsage: onUsage?.probe,
 							// Greedy decode: titling is extraction, not generation. Backends that
 							// default temperature high (e.g. Ollama's 0.8) otherwise garble names
 							// from the message ("hashline" → "HasHroshi"). Providers whose models
