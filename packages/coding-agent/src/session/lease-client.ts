@@ -18,13 +18,21 @@ export type LeaseRequest =
 export type LeaseReply = { result: boolean | boolean[] | null | undefined } | { error: string };
 export type LeaseWorkerInput =
 	| { type: "init"; replies: MessagePort; state: Int32Array; dir: string; tcp?: string }
-	| ({ type: "request" } & LeaseRequest)
+	| ({ type: "request"; posted: boolean } & LeaseRequest)
 	| ({ type: "async_request"; requestId: number } & LeaseRequest)
-	| { type: "ack"; id: string; error?: string };
+	| { type: "ack"; id: string; error?: string }
+	| { type: "close" };
 export type LeaseWorkerEvent =
 	| { type: "control"; id: string; control: MoveControl }
+	/** A posted request's reply is on the reply port. */
+	| { type: "replied" }
+	| { type: "async_reply"; requestId: number; reply: LeaseReply }
 	| { type: "lost"; error: string }
-	| { type: "async_reply"; requestId: number; reply: LeaseReply };
+	/** The answer to `close`: no socket is left open. */
+	| { type: "closed" };
+
+/** How long the daemon may take to answer before its endpoint counts as {@link stalled}. */
+const REPLY_TIMEOUT_MS = 10_000;
 
 // Storage is synchronous. Only this worker runs the asynchronous daemon client; its
 // dedicated reply port and futex do not pump user code inside a storage mutation.
@@ -43,6 +51,11 @@ class LeaseBridge {
 	>();
 	#nextAsyncRequestId = 1;
 	#controls: Promise<void> = Promise.resolve();
+	/** Replies taken off the port; the reply counter is ahead of it while one waits there. */
+	#taken = 0;
+	/** Posted requests without a reply yet, oldest first: the lease a claim is for, undefined for a release. */
+	readonly #posted: (HeldLease | undefined)[] = [];
+	#watchdog: Timer | undefined;
 	#closed = false;
 
 	constructor(
@@ -59,7 +72,11 @@ class LeaseBridge {
 		this.#replies = port1;
 		this.#worker.addEventListener("message", (event: MessageEvent<LeaseWorkerEvent>) => {
 			const message = event.data;
-			if (message.type === "lost") this.close();
+			if (message.type === "closed") this.#worker.terminate();
+			// A move control still on its way must not freeze a realm its thaw can no longer reach.
+			else if (this.#closed) return;
+			else if (message.type === "lost") this.close();
+			else if (message.type === "replied") this.#drain();
 			else if (message.type === "async_reply") this.#settleAsyncReply(message.requestId, message.reply);
 			else this.#controls = this.#controls.then(() => this.#apply(message.id, message.control));
 		});
@@ -92,7 +109,8 @@ class LeaseBridge {
 	}
 
 	/**
-	 * Shut the worker and its connection. The daemon keeps this process's claims for it a while
+	 * Shut the connection, then the worker: ending the thread alone leaves its sockets open, and the
+	 * daemon refuses the next bridge a claim this one still holds. The daemon keeps this process's claims for it a while
 	 * (`SessionLeasesModule.disconnected`, or the next daemon image), so every lease held through
 	 * this bridge goes back to the offline queue, keeps writing, and is claimed again through the
 	 * next bridge.
@@ -101,9 +119,10 @@ class LeaseBridge {
 		if (this.#closed) return;
 		this.#closed = true;
 		Atomics.store(this.#state, 1, 1);
+		clearTimeout(this.#watchdog);
 		if (bridges.get(this.endpoint) === this) bridges.delete(this.endpoint);
 		this.#replies.close();
-		this.#worker.terminate();
+		const hadPendingAsync = this.#pendingAsync.size > 0;
 		for (const pending of this.#pendingAsync.values()) {
 			clearTimeout(pending.timer);
 			if (pending.request.method === "probe") {
@@ -116,6 +135,8 @@ class LeaseBridge {
 			}
 		}
 		this.#pendingAsync.clear();
+		if (hadPendingAsync) this.#worker.unref();
+		this.#worker.postMessage({ type: "close" } satisfies LeaseWorkerInput);
 		for (const lease of heldKeys.values()) {
 			if (lease.client !== this) continue;
 			lease.client = undefined;
@@ -134,29 +155,22 @@ class LeaseBridge {
 	 * One synchronous request. A daemon that does not answer in time stalls the endpoint (see
 	 * {@link stalled}); a connection lost before or during the request does not. Either way the bridge
 	 * closes, a probe throws, and anything else gets the offline answer. A refusal on a live connection throws.
+	 * Posted requests are settled first, so this one never runs on an undecided claim.
 	 */
 	request(request: LeaseRequest): boolean | boolean[] | null | undefined {
+		this.settle();
 		if (this.lost) return this.#offline(request);
-		const seen = Atomics.load(this.#state, 0);
-		Atomics.store(this.#state, 2, 0);
-		this.#worker.postMessage({ type: "request", ...request } satisfies LeaseWorkerInput);
-		if (!waitPast(this.#state, seen, 10_000)) {
-			const handoff = Atomics.load(this.#state, 2);
-			if (!handoff || !waitPast(this.#state, seen, handoff)) {
-				// A claim the daemon still grants on this connection stays this process's to take back.
-				this.close();
-				const delayMs = Math.min((stalls.get(this.endpoint)?.delayMs ?? STALL_MIN_MS / 2) * 2, STALL_MAX_MS);
-				stalls.set(this.endpoint, { retryAt: Date.now() + delayMs, delayMs });
-				if (request.method === "probe") throw new Error("Session lease probe timed out");
-				logger.warn("Session lease request timed out; continuing without the daemon", {
-					method: request.method,
-					retryInMs: delayMs,
-				});
-				return null;
-			}
+		this.#worker.postMessage({ type: "request", posted: false, ...request } satisfies LeaseWorkerInput);
+		if (!this.#awaitReply()) {
+			const retryInMs = this.#stall();
+			if (request.method === "probe") throw new Error("Session lease probe timed out");
+			logger.warn("Session lease request timed out; continuing without the daemon", {
+				method: request.method,
+				retryInMs,
+			});
+			return null;
 		}
-		stalls.delete(this.endpoint);
-		const reply: LeaseReply | undefined = receiveMessageOnPort(this.#replies)?.message;
+		const reply = this.#takeReply();
 		if (reply && !("error" in reply)) return reply.result;
 		// The worker flags a lost connection before it replies, so a failure on a live one is a refusal.
 		if (reply && !this.lost) throw new Error(reply.error);
@@ -178,35 +192,32 @@ class LeaseBridge {
 		}
 		const requestId = this.#nextAsyncRequestId++;
 		const { promise, resolve, reject } = Promise.withResolvers<boolean | boolean[] | null | undefined>();
-		Atomics.store(this.#state, 2, 0);
-		const armTimeout = (timeoutMs: number): NodeJS.Timeout =>
+		const armTimeout = (timeoutMs: number, extended = false): NodeJS.Timeout =>
 			setTimeout(() => {
 				const pending = this.#pendingAsync.get(requestId);
 				if (!pending) return;
 				const handoff = Atomics.load(this.#state, 2);
-				if (handoff > 0 && timeoutMs === 10_000) {
+				if (handoff > 0 && !extended) {
 					Atomics.store(this.#state, 2, 0);
-					pending.timer = armTimeout(handoff);
+					pending.timer = armTimeout(handoff, true);
 					return;
 				}
 				this.#pendingAsync.delete(requestId);
 				if (this.#pendingAsync.size === 0 && !this.#closed) this.#worker.unref();
-				const delayMs = Math.min((stalls.get(this.endpoint)?.delayMs ?? STALL_MIN_MS / 2) * 2, STALL_MAX_MS);
-				stalls.set(this.endpoint, { retryAt: Date.now() + delayMs, delayMs });
+				const retryInMs = this.#stall();
 				if (request.method === "probe") {
 					pending.reject(new Error("Session lease probe timed out"));
 				} else {
 					logger.warn("Session lease request timed out; continuing without the daemon", {
 						method: request.method,
-						retryInMs: delayMs,
+						retryInMs,
 					});
 					pending.resolve(null);
 				}
-				this.close();
 			}, timeoutMs);
 
 		if (this.#pendingAsync.size === 0) this.#worker.ref();
-		const timer = armTimeout(10_000);
+		const timer = armTimeout(REPLY_TIMEOUT_MS);
 		this.#pendingAsync.set(requestId, { request, resolve, reject, timer });
 		this.#worker.postMessage({ type: "async_request", requestId, ...request } satisfies LeaseWorkerInput);
 		return promise;
@@ -234,6 +245,99 @@ class LeaseBridge {
 		}
 	}
 
+	/** Close the bridge to a daemon that did not answer in time and hold back the next one; returns for how long. */
+	#stall(): number {
+		// A claim the daemon still grants on this connection stays this process's to take back.
+		this.close();
+		const delayMs = Math.min((stalls.get(this.endpoint)?.delayMs ?? STALL_MIN_MS / 2) * 2, STALL_MAX_MS);
+		stalls.set(this.endpoint, { retryAt: Date.now() + delayMs, delayMs });
+		return delayMs;
+	}
+
+	/** Wait for the oldest unanswered request's reply; false when the daemon did not answer in time. */
+	#awaitReply(): boolean {
+		if (waitPast(this.#state, this.#taken, REPLY_TIMEOUT_MS)) return true;
+		const handoff = Atomics.load(this.#state, 2);
+		return handoff > 0 && waitPast(this.#state, this.#taken, handoff);
+	}
+
+	#takeReply(): LeaseReply | undefined {
+		this.#taken++;
+		stalls.delete(this.endpoint);
+		return receiveMessageOnPort(this.#replies)?.message;
+	}
+
+	/** Send a request without waiting; `lease` is the one a claim is for. */
+	#post(request: LeaseRequest, lease?: HeldLease): void {
+		this.#worker.postMessage({ type: "request", posted: true, ...request } satisfies LeaseWorkerInput);
+		if (this.#posted.push(lease) === 1) this.#watch(REPLY_TIMEOUT_MS);
+	}
+
+	/** Hold the oldest posted request to the deadline a synchronous one gets. */
+	#watch(timeoutMs: number, { extended = false } = {}): void {
+		clearTimeout(this.#watchdog);
+		this.#watchdog = setTimeout(() => {
+			const taken = this.#taken;
+			this.#drain();
+			if (this.#closed || this.#taken !== taken) return; // Answered behind a busy event loop.
+			const handoff = Atomics.load(this.#state, 2);
+			if (handoff && !extended) this.#watch(handoff, { extended: true });
+			else this.#stallPosted();
+		}, timeoutMs).unref();
+	}
+
+	#stallPosted(): void {
+		const retryInMs = this.#stall();
+		logger.warn("Session lease enrollment timed out; continuing without the daemon", { retryInMs });
+	}
+
+	/**
+	 * Claim this endpoint's offline leases without waiting: connecting to a daemon that just restarted takes
+	 * long enough to freeze the UI. Each reply is applied when it arrives, or by {@link settle}.
+	 */
+	enroll(): void {
+		for (const [lease, endpoint] of offline) {
+			if (endpoint !== this.endpoint || this.#posted.includes(lease)) continue;
+			const { profile, key, session } = lease;
+			this.#post({ method: "claim", params: { profile, key, session } }, lease);
+		}
+	}
+
+	/** Wait for the reply to every posted request. */
+	settle(): void {
+		while (this.#posted.length && !this.lost) {
+			if (!this.#awaitReply()) return this.#stallPosted();
+			this.#applyPosted();
+		}
+	}
+
+	/** Apply the replies to posted requests that already arrived. */
+	#drain(): void {
+		while (this.#posted.length && !this.lost && Atomics.load(this.#state, 0) !== this.#taken) this.#applyPosted();
+	}
+
+	#applyPosted(): void {
+		const lease = this.#posted.shift();
+		const reply = this.#takeReply();
+		clearTimeout(this.#watchdog);
+		if (this.#posted.length) this.#watch(REPLY_TIMEOUT_MS);
+		// Without an answer, or with no running daemon behind the endpoint, the lease stays offline.
+		if (!lease || !reply || this.lost || ("result" in reply && reply.result === null)) return;
+		const granted = "result" in reply && reply.result;
+		if (!offline.has(lease)) {
+			// Released while its claim was on the way.
+			if (granted) this.#post({ method: "release", params: { profile: lease.profile, key: lease.key } });
+			return;
+		}
+		if (granted) lease.client = this;
+		else {
+			const refusal =
+				"error" in reply ? reply.error : `Another writer holds ${lease.key}; cannot enroll an offline session`;
+			failEnrollment(lease, new Error(refusal));
+		}
+		offline.delete(lease);
+		stopEmptyRetry();
+	}
 	/** Answer `request` without the daemon after its connection was lost; held claims go back to the offline queue. */
 	#offline(request: LeaseRequest): null {
 		this.close();
@@ -347,25 +451,6 @@ function failEnrollment(lease: HeldLease, error: unknown): void {
 	logger.error("Could not enroll an offline session lease", { error: lease.error.message });
 }
 
-function enrollOffline(client: LeaseBridge): void {
-	for (const [lease, endpoint] of offline) {
-		if (endpoint !== client.endpoint) continue;
-		try {
-			const granted = client.request({
-				method: "claim",
-				params: { profile: lease.profile, key: lease.key, session: lease.session },
-			});
-			if (granted === null) return; // Endpoint present but still no running daemon.
-			if (!granted) throw new Error(`Another writer holds ${lease.key}; cannot enroll an offline session`);
-			lease.client = client;
-		} catch (error) {
-			failEnrollment(lease, error);
-		}
-		offline.delete(lease);
-	}
-	stopEmptyRetry();
-}
-
 /**
  * The endpoint's bridge after enrolling its offline claims. Enrollment can lose the bridge (a restarting
  * daemon refused the claim), so it is resolved again for the caller's own request.
@@ -373,7 +458,8 @@ function enrollOffline(client: LeaseBridge): void {
 function enrolledBridge(target = daemonTarget()): LeaseBridge | undefined {
 	const client = bridge(target);
 	if (!client || !offline.size) return client;
-	enrollOffline(client);
+	client.enroll();
+	client.settle();
 	return bridge(target);
 }
 
@@ -385,7 +471,7 @@ function watchOffline(lease: HeldLease, endpoint: string): void {
 		retry = setInterval(() => {
 			const target = daemonTarget();
 			try {
-				enrolledBridge(target);
+				bridge(target)?.enroll();
 			} catch (error) {
 				for (const [pending, address] of offline) {
 					if (address !== target.endpoint) continue;
@@ -494,13 +580,18 @@ export function probeSessionLeases(ids: readonly string[], profile = getSessions
 	if (!ids.length) return report;
 	let remote: boolean[] | undefined;
 	let failed = false;
+	const target = daemonTarget();
 	// A daemon that just left a request unanswered may hold any of them.
-	if (stalled(daemonTarget().endpoint)) failed = true;
+	if (stalled(target.endpoint)) failed = true;
 	else if (!ids.every(id => heldKeys.has(`session:${id}`))) {
 		try {
-			const client = enrolledBridge();
-			const result = client?.request({ method: "probe", params: { profile, ids } });
-			if (Array.isArray(result)) remote = result;
+			const client = enrolledBridge(target);
+			// Enrollment that timed out closes the bridge and stalls the endpoint; the daemon never answered.
+			if (!client && stalled(target.endpoint)) failed = true;
+			else {
+				const result = client?.request({ method: "probe", params: { profile, ids } });
+				if (Array.isArray(result)) remote = result;
+			}
 		} catch {
 			failed = true;
 		}
@@ -526,8 +617,11 @@ export async function probeSessionLeasesAsync(
 	else if (!ids.every(id => heldKeys.has(`session:${id}`))) {
 		try {
 			const client = await bridgeAsync(target);
-			const result = await client?.requestAsync({ method: "probe", params: { profile, ids } });
-			if (Array.isArray(result)) remote = result;
+			if (!client && stalled(target.endpoint)) failed = true;
+			else {
+				const result = await client?.requestAsync({ method: "probe", params: { profile, ids } });
+				if (Array.isArray(result)) remote = result;
+			}
 		} catch {
 			failed = true;
 		}

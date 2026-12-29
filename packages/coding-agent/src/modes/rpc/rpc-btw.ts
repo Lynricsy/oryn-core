@@ -26,13 +26,15 @@ import {
 } from "../../session/btw-history";
 import {
 	beginBtwTurn,
+	btwHistoryMessages,
 	btwPromptMessage,
 	patchLatestBtwTurn,
 	renderBtwSteerPrompt,
 	runBtwTurn,
 } from "../../session/btw-turn";
 import { BTW_INJECT_MESSAGE_TYPE } from "../../session/messages";
-import { cfgBtwInject } from "../settings";
+import { sideTernExe } from "../../tools/side-tern";
+import { cfgBtwInject, cfgBtwTernActions } from "../settings";
 import type {
 	RpcBtwAsideDeltaFrame,
 	RpcBtwAsideFrame,
@@ -1104,15 +1106,30 @@ export class RpcBtwController {
 	): Promise<void> {
 		if (!this.#isActive(running)) return;
 		const startedAt = Date.now();
-		const replay = running.span?.replay;
+		const ternActions =
+			!running.ephemeral && sideTernExe() !== undefined && cfgBtwTernActions.get(this.#session.settings);
+		const flags = {
+			inject: running.inject,
+			...(running.span ? { working: true } : {}),
+			ternActions,
+		};
+		const spanReplay = running.span?.replay;
+		const { model } = this.#session;
+		const seededReplay =
+			spanReplay !== undefined
+				? spanReplay.length > 0
+					? [...spanReplay]
+					: model && history?.length
+						? btwHistoryMessages(model, history, flags)
+						: []
+				: undefined;
 		try {
 			const { replyText, assistantMessage, messages } = await runBtwTurn(this.#session, {
 				question,
 				images,
 				history,
-				...(replay?.length ? { replay: [...replay] } : {}),
-				inject: running.inject,
-				...(running.span ? { working: true } : {}),
+				...(seededReplay?.length ? { replay: seededReplay } : {}),
+				...flags,
 				...(running.ephemeral ? { rawPrompt: true } : {}),
 				...(running.maxReadRounds !== undefined ? { maxReadRounds: running.maxReadRounds } : {}),
 				conversationKey,
@@ -1150,10 +1167,15 @@ export class RpcBtwController {
 			// Cancelled (or superseded) while the reply resolved: the turn is not
 			// complete, so it must not become branchable.
 			if (!this.#isActive(running)) return;
-			replay?.push(
-				btwPromptMessage(question, images, { inject: running.inject, working: true }, startedAt),
-				...messages,
-			);
+			if (spanReplay) {
+				spanReplay.splice(
+					0,
+					spanReplay.length,
+					...(seededReplay ?? []),
+					btwPromptMessage(question, images, flags, startedAt),
+					...messages,
+				);
+			}
 			this.#finish(running, {
 				answer: replyText,
 				status: "complete",
