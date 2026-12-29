@@ -5,10 +5,12 @@
 ### Breaking Changes
 
 - `/reload-plugins` is replaced by `/reload keep`, which reloads the same sources without breaking the prompt cache.
-### Fixed
+
+### Added
 
 - Advisor failures and text-only reviews now leave a display-only record without sending the error or reply to the primary model.
 
+### Fixed
 ## [19.8.15] - 2026-12-27
 
 ### Added
