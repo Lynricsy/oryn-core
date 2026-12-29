@@ -2,6 +2,14 @@
 
 ## [Unreleased]
 
+### Added
+
+- 调用方可以通过 `onThinkingProbeUsage` 接收每次思考能力探测的实际用量。
+
+### Changed
+
+- 思考能力探测最多阻塞正式请求 10 秒；后台有结果仍会缓存，整批无结论时同进程 10 分钟内不重复探测。
+
 ## [19.8.15] - 2026-12-27
 
 ### Breaking Changes

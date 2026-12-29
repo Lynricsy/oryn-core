@@ -203,7 +203,8 @@ function freshHalves(capability: ThinkingCapability): ThinkingCapability | undef
 	return freshEnable ? { enable } : { disable };
 }
 
-function cacheKey(model: ProbeModel): ThinkingCapabilityCacheKey | undefined {
+/** 内存冷却和持久化结果使用同一端点标识，不保留认证信息。 */
+export function thinkingCapabilityCacheKey(model: ProbeModel): ThinkingCapabilityCacheKey | undefined {
 	try {
 		const endpoint = new URL(model.baseUrl);
 		// Authentication may travel in userinfo, queries or fragments; none belongs
@@ -249,7 +250,7 @@ function merge(stored: ThinkingCapability | undefined, incoming: ThinkingCapabil
 
 /** Read fresh, validated metadata for this exact provider/API/endpoint/wire id. */
 export function readThinkingCapability(model: ProbeModel, dbPath?: string): ThinkingCapability | undefined {
-	const key = cacheKey(model);
+	const key = thinkingCapabilityCacheKey(model);
 	if (!key) return undefined;
 	const serialized = readCachedThinkingCapability(key, dbPath);
 	return serialized === undefined ? undefined : freshCapability(serialized);
@@ -265,7 +266,7 @@ export function writeThinkingCapability(
 	capability: ThinkingCapability,
 	dbPath?: string,
 ): ThinkingCapability {
-	const key = cacheKey(model);
+	const key = thinkingCapabilityCacheKey(model);
 	if (!key || !isCapability(capability)) return capability;
 	let merged = capability;
 	for (let attempt = 0; attempt < MERGE_WRITE_ATTEMPTS; attempt++) {

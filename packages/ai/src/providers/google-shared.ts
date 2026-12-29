@@ -1333,8 +1333,19 @@ function streamGoogleGenAIOnce<T extends "google-generative-ai" | "google-vertex
 							skipOuterProviderRetry = true;
 						}
 						const errorText = await response.text().catch(() => "");
+						const detail = extractGoogleErrorMessage(
+							errorText,
+							response.status,
+							response.headers.get("content-type"),
+							options?.meterThinkingProbe
+								? usage => {
+										output.usage = mapGoogleUsage(usage);
+										calculateCost(model, output.usage, output.timestamp);
+									}
+								: undefined,
+						);
 						throw new AIError.GoogleApiError(
-							`Google API error (${response.status}): ${extractGoogleErrorMessage(errorText, response.status, response.headers.get("content-type"))}`,
+							`Google API error (${response.status}): ${detail}`,
 							response.status,
 							{ headers: response.headers },
 						);
@@ -1522,12 +1533,19 @@ function paramsToWireBody(params: GenerateContentParameters): Record<string, unk
  * a per-minute throttle (retryable), and reducing the body to `error.message`
  * hid both, so every billing 429 replayed as a transient rate limit (#13090).
  */
-function extractGoogleErrorMessage(errorText: string, status: number, contentType?: string | null): string {
+function extractGoogleErrorMessage(
+	errorText: string,
+	status: number,
+	contentType?: string | null,
+	onUsage?: (usage: UsageMetadata) => void,
+): string {
 	if (!errorText) return "Unknown error";
 	try {
 		const parsed = JSON.parse(errorText) as {
 			error?: { message?: string; status?: string; details?: unknown[] };
+			usageMetadata?: UsageMetadata;
 		};
+		if (parsed.usageMetadata) onUsage?.(parsed.usageMetadata);
 		const error = parsed.error;
 		if (!error?.message) return errorText;
 		if (!AIError.isUsageLimitStatus(status)) return error.message;

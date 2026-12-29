@@ -136,6 +136,7 @@ export class OmpCommitInference implements CommitInference {
 						sessionId: this.#sessionId,
 						maxTokens: 16_384,
 						reasoning,
+						...journal?.probe,
 						signal,
 						oneOff: true,
 					},

@@ -251,6 +251,7 @@ async function consolidateLocked(
 						sessionId: options.sessionId,
 						maxTokens,
 						reasoning: clampThinkingLevelForModel(model, Effort.Medium),
+						...journal?.probe,
 						toolChoice: "required",
 						oneOff: true,
 					},

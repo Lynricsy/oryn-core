@@ -1,7 +1,8 @@
-import { describe, expect, it } from "bun:test";
+import { describe, expect, it, spyOn } from "bun:test";
 import type { AssistantMessage, Usage } from "@oh-my-pi/pi-ai";
 import { COMPLETION_TEXT_MAX_CHARS, journalCompletion } from "@oh-my-pi/pi-coding-agent/session/model-usage-journal";
 import type { ModelUsageEntry } from "@oh-my-pi/pi-coding-agent/session/session-entries";
+import { logger } from "@oh-my-pi/pi-utils";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import { createAssistantMessage } from "./helpers/agent-session-setup";
 
@@ -80,5 +81,37 @@ describe("journalCompletion", () => {
 		journal?.(reply("late"));
 
 		expect(journaled(manager)).toEqual([]);
+	});
+
+	it("logs when late probe usage has no valid session owner", async () => {
+		const manager = SessionManager.inMemory();
+		const journal = journalCompletion(manager, { purpose: "thinking" });
+		const debug = spyOn(logger, "debug").mockImplementation(() => {});
+		await manager.newSession();
+		journal?.probe?.onThinkingProbeUsage?.(reply("late"));
+
+		expect(journaled(manager)).toEqual([]);
+		expect(debug).toHaveBeenCalledWith("思考探测用量归属已失效", expect.objectContaining({ purpose: "thinking" }));
+	});
+	it("drops late probe usage after close even while the session id still matches", async () => {
+		const manager = SessionManager.inMemory();
+		const journal = journalCompletion(manager, { purpose: "thinking" });
+		const debug = spyOn(logger, "debug").mockImplementation(() => {});
+		await manager.close();
+		journal?.probe?.onThinkingProbeUsage?.(reply("late"));
+
+		expect(journaled(manager)).toEqual([]);
+		expect(debug).toHaveBeenCalledWith("思考探测用量归属已失效", expect.objectContaining({ purpose: "thinking" }));
+	});
+
+	it("logs when a sealed manager rejects late probe usage", () => {
+		const manager = SessionManager.inMemory();
+		const journal = journalCompletion(manager, { purpose: "thinking" });
+		const debug = spyOn(logger, "debug").mockImplementation(() => {});
+		manager.seal();
+		journal?.probe?.onThinkingProbeUsage?.(reply("late"));
+
+		expect(journaled(manager)).toEqual([]);
+		expect(debug).toHaveBeenCalledWith("思考探测用量归属已失效", expect.objectContaining({ purpose: "thinking" }));
 	});
 });

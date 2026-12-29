@@ -6,6 +6,8 @@ import { type GeneratedProvider, getBundledModel } from "@oh-my-pi/pi-catalog/mo
 import { formatModelStringWithRouting, resolveModelOverride } from "@oh-my-pi/pi-coding-agent/config/model-resolver";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { DEFAULT_TITLE_SPINNER_INTERVAL_MS } from "@oh-my-pi/pi-coding-agent/config/spinner-interval";
+import { journalCompletion } from "@oh-my-pi/pi-coding-agent/session/model-usage-journal";
+import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import { tinyTitleClient } from "@oh-my-pi/pi-coding-agent/tiny/title-client";
 import titleSystemPrompt from "../src/prompts/system/title-system.md" with { type: "text" };
 import {
@@ -21,7 +23,8 @@ import {
 	TERMINAL_TITLE_SPINNER_STYLES,
 } from "@oh-my-pi/pi-coding-agent/utils/title-generator";
 import { setNativeRenderingForTest as setNativeRendering } from "@oh-my-pi/pi-tui";
-import { isWsl, logger, setTerminalHeadless } from "@oh-my-pi/pi-utils";
+import { isWsl, logger, setTerminalHeadless, untilAborted } from "@oh-my-pi/pi-utils";
+import { asGlobalFetch } from "./helpers/fetch-mock";
 import { mockWindowsConsoleTitle, type WindowsConsoleTitleMock } from "./terminal-title-test-utils";
 
 function bundled(provider: GeneratedProvider, id: string): Model<Api> {
@@ -67,6 +70,66 @@ afterEach(() => {
 });
 
 describe("title generator", () => {
+	it("cancels pending off probes without cancelling the title's own request", async () => {
+		const model = buildModel({
+			provider: "title-relay",
+			api: "openai-completions",
+			id: "title-model",
+			name: "Title",
+			reasoning: true,
+			input: ["text"],
+			baseUrl: "https://title-relay.example/v1",
+			contextWindow: 32768,
+			maxTokens: 4096,
+			cost: { input: 1, output: 1, cacheRead: 0, cacheWrite: 0 },
+		});
+		const manager = SessionManager.inMemory();
+		const request = new AbortController();
+		const started = Promise.withResolvers<void>();
+		const gate = Promise.withResolvers<void>();
+		const probes: AbortSignal[] = [];
+		spyOn(globalThis, "fetch").mockImplementation(
+			asGlobalFetch(async (_input, init) => {
+				if (String(init?.body).includes("17 times 23") && init?.signal) {
+					probes.push(init.signal);
+					started.resolve();
+					await untilAborted(init.signal, gate.promise);
+				}
+				const chunk = {
+					choices: [
+						{ index: 0, delta: { content: "<title>Check pending probes</title>" }, finish_reason: "stop" },
+					],
+					usage: { prompt_tokens: 12, completion_tokens: 4 },
+				};
+				return new Response(`data: ${JSON.stringify(chunk)}\n\ndata: [DONE]\n\n`, {
+					headers: { "content-type": "text/event-stream" },
+				});
+			}),
+		);
+		try {
+			const title = generateSessionTitle(
+				"Investigate why pending model checks delay requests",
+				registry([model]),
+				tinySettings(model),
+				undefined,
+				undefined,
+				undefined,
+				undefined,
+				request.signal,
+				undefined,
+				journalCompletion(manager, { purpose: "title" }),
+			);
+			await started.promise;
+			manager.cancelThinkingProbes();
+			expect(await title).toBe("Check pending probes");
+			expect(probes.every(signal => signal.aborted)).toBe(true);
+			expect(manager.getUsageStatistics().totalTokens).toBe(16);
+		} finally {
+			gate.resolve();
+			request.abort();
+		}
+	});
+
 	it("sends a single user turn without forcing a tool call and returns the marker-wrapped title", async () => {
 		const complete = mockComplete("<title>Structured Title</title>");
 

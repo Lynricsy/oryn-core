@@ -417,6 +417,7 @@ export async function attemptEditAutoRepair(options: {
 						sessionId,
 						maxTokens: COMPLETION_MAX_TOKENS,
 						disableReasoning: true,
+						...journal?.probe,
 						signal,
 						oneOff: true,
 					},

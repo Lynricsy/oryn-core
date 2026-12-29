@@ -14,14 +14,15 @@
  * journal?.(message, userPrompt);
  * ```
  */
-import type { AssistantMessage } from "@oh-my-pi/pi-ai";
+import type { AssistantMessage, SimpleStreamOptions } from "@oh-my-pi/pi-ai";
 import { logger } from "@oh-my-pi/pi-utils";
 import { extractTextContent } from "../commit/utils";
 import type { CompletionRecord } from "./session-entries";
 import type { SessionManager } from "./session-manager";
 
 /** Session journal surface that records off-transcript model calls; journal-only managers omit it. */
-export type ModelUsageLedger = Pick<SessionManager, "appendModelUsage" | "getSessionId" | "getLeafId">;
+export type ModelUsageLedger = Pick<SessionManager, "appendModelUsage" | "getSessionId" | "getLeafId"> &
+	Partial<Pick<SessionManager, "thinkingProbeScope">>;
 
 /** Whether `manager` can journal model usage (full session managers can; advisor-local journals cannot). */
 export function isModelUsageLedger(manager: Partial<ModelUsageLedger> | undefined): manager is ModelUsageLedger {
@@ -67,7 +68,11 @@ export interface CompletionJournalOptions {
 }
 
 /** Receives each settled attempt of a side-channel completion, with the user-turn text it was sent. */
-export type CompletionJournal = (message: AssistantMessage, prompt?: string) => void;
+export interface CompletionJournal {
+	(message: AssistantMessage, prompt?: string): void;
+	/** 与发起请求共用归属快照，但单独计量，不保存探测内容。 */
+	probe?: Pick<SimpleStreamOptions, "onThinkingProbeUsage" | "thinkingProbeScope">;
+}
 
 /**
  * Build a reporter that journals every attempt of one side-channel request on
@@ -83,11 +88,16 @@ export function journalCompletion(
 ): CompletionJournal | undefined {
 	if (!isModelUsageLedger(manager)) return undefined;
 	const owner = { sessionId: manager.getSessionId(), parentId: manager.getLeafId() };
-	return (message, prompt) => {
+	const probeScope = manager.thinkingProbeScope;
+	const record = (message: AssistantMessage, prompt?: string, probe = false): void => {
 		try {
-			manager.appendModelUsage(
+			if (probe && probeScope?.closed.aborted) {
+				logger.debug("思考探测用量归属已失效", { purpose: options.purpose });
+				return;
+			}
+			const entryId = manager.appendModelUsage(
 				{
-					purpose: options.purpose,
+					purpose: probe ? "thinking-probe" : options.purpose,
 					role: options.role,
 					api: message.api,
 					provider: message.provider,
@@ -97,12 +107,21 @@ export function journalCompletion(
 					errorMessage: message.errorMessage,
 					duration: message.duration,
 					ttft: message.ttft,
-					...(options.usageOnly ? {} : { completion: completionRecord(prompt, message) }),
+					...(probe || options.usageOnly ? {} : { completion: completionRecord(prompt, message) }),
 				},
 				owner,
 			);
+			if (probe && entryId === undefined) {
+				logger.debug("思考探测用量归属已失效", { purpose: options.purpose });
+			}
 		} catch (error) {
 			logger.debug("model usage journal failed", { purpose: options.purpose, error: String(error) });
 		}
 	};
+	return Object.assign(record, {
+		probe: {
+			thinkingProbeScope: probeScope,
+			onThinkingProbeUsage: (message: AssistantMessage) => record(message, undefined, true),
+		},
+	});
 }

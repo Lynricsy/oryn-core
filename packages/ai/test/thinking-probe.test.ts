@@ -1,7 +1,8 @@
 import { buildModel } from "@oh-my-pi/pi-catalog/build";
-import { describe, expect, it, spyOn } from "bun:test";
+import { describe, expect, it, spyOn, vi } from "bun:test";
+import { scheduler } from "node:timers/promises";
 import { streamSimple } from "@oh-my-pi/pi-ai/stream";
-import type { Api, Context, Model, SimpleStreamOptions } from "@oh-my-pi/pi-ai/types";
+import type { Api, AssistantMessage, Context, Model, SimpleStreamOptions } from "@oh-my-pi/pi-ai/types";
 import { Effort, STANDARD_EFFORTS } from "@oh-my-pi/pi-catalog/effort";
 import { sseResponse } from "./helpers/tai8";
 import { mockFetch } from "./helpers/fetch-mock";
@@ -272,7 +273,255 @@ describe("unknown-dialect thinking off switch", () => {
 	});
 });
 
+describe("thinking probe deadlines", () => {
+	it("does not let probes occupy the last slot needed for the released request", async () => {
+		await using temp = await TempDir.create("thinking-probe-");
+		const started = Promise.withResolvers<void>();
+		const release = Promise.withResolvers<void>();
+		const test = probe(temp, async (body, signal) => {
+			if (isCapabilityProbe(body)) {
+				started.resolve();
+				await untilAborted(signal, release.promise);
+			}
+			return chatSuccess();
+		});
+		vi.useFakeTimers();
+		try {
+			const result = test.run(Effort.High, { maxInFlightRequests: { "thinking-probe-test": 2 } });
+			await started.promise;
+			vi.advanceTimersByTime(10_000);
+			await scheduler.yield();
+			expect(test.requests.filter(body => !isCapabilityProbe(body))).toHaveLength(1);
+			expect((await result).stopReason).toBe("stop");
+			expect(test.probes()).toHaveLength(1);
+		} finally {
+			release.resolve();
+			await scheduler.yield();
+			vi.useRealTimers();
+		}
+	});
+
+	it("does not start another burst when a rate-limited endpoint switches between on and off", async () => {
+		await using temp = await TempDir.create("thinking-probe-");
+		const test = harness(
+			temp,
+			body => (isCapabilityProbe(body) ? transientFailure() : chatSuccess()),
+			deepseekModel(),
+		);
+		await test.off();
+		const requests = test.requests.length;
+		await test.run(Effort.High);
+		expect(test.requests).toHaveLength(requests + 1);
+		expect(test.sent().reasoning_effort).toBe("high");
+	});
+
+	it("dispatches at ten seconds without repeating rejected tiers and learns the late result for the next turn", async () => {
+		await using temp = await TempDir.create("thinking-probe-");
+		const started = Promise.withResolvers<void>();
+		const release = Promise.withResolvers<void>();
+		const billed: number[] = [];
+		const test = probe(temp, async (body, signal) => {
+			if (!isCapabilityProbe(body)) return chatSuccess();
+			if (body.reasoning_effort === "max") return rejection();
+			if (body.reasoning_effort === "low") {
+				started.resolve();
+				await untilAborted(signal, release.promise);
+				return chatSuccess(1);
+			}
+			return transientFailure();
+		});
+		vi.useFakeTimers();
+		try {
+			const result = test.run(Effort.Max, {
+				onThinkingProbeUsage: message => billed.push(message.usage.totalTokens),
+			});
+			await started.promise;
+			await scheduler.yield();
+			vi.advanceTimersByTime(9_999);
+			expect(test.requests.filter(body => !isCapabilityProbe(body))).toEqual([]);
+			vi.advanceTimersByTime(1);
+			await scheduler.yield();
+			expect(test.requests.filter(body => !isCapabilityProbe(body))).toHaveLength(1);
+			expect((await result).stopReason).toBe("stop");
+			expect(test.sent().reasoning_effort).toBe("xhigh");
+			expect(test.saved()).toBeUndefined();
+			release.resolve();
+			await scheduler.yield();
+			expect(billed).toEqual([13]);
+			expect(test.saved()?.efforts).toEqual([Effort.Low]);
+			await test.run(Effort.Max);
+			expect(test.sent().reasoning_effort).toBe("low");
+			expect(test.probes()).toHaveLength(7);
+		} finally {
+			release.resolve();
+			vi.useRealTimers();
+		}
+	});
+
+	it.each(["enable", "disable"] as const)(
+		"backs off inconclusive %s probes, but learns again after ten minutes",
+		async direction => {
+			await using temp = await TempDir.create("thinking-probe-");
+			const test = harness(
+				temp,
+				body => (isCapabilityProbe(body) ? transientFailure() : chatSuccess()),
+				deepseekModel(),
+			);
+			const run = () => (direction === "enable" ? test.run(Effort.High) : test.off());
+			const start = performance.now();
+			using time = spyOn(performance, "now").mockReturnValue(start);
+			await run();
+			const count = test.probes().length;
+			expect(count).toBeGreaterThan(0);
+			const sent = test.sent();
+			time.mockReturnValue(start + 599_999);
+			await run();
+			expect(test.probes()).toHaveLength(count);
+			expect(test.sent().reasoning_effort).toBe(sent.reasoning_effort);
+			expect(test.stored()).toBeUndefined();
+			time.mockReturnValue(start + 600_001);
+			await run();
+			expect(test.probes()).toHaveLength(count * 2);
+		},
+	);
+
+	it("keeps a shared off probe after release until its last session leaves, then allows an immediate retry", async () => {
+		await using temp = await TempDir.create("thinking-probe-");
+		const started = Promise.withResolvers<void>();
+		const gate = Promise.withResolvers<void>();
+		const signals: AbortSignal[] = [];
+		const test = harness(
+			temp,
+			async (body, signal) => {
+				if (isCapabilityProbe(body) && signal) {
+					signals.push(signal);
+					started.resolve();
+					await untilAborted(signal, gate.promise);
+				}
+				return chatSuccess();
+			},
+			deepseekModel(),
+		);
+		const first = new AbortController();
+		const second = new AbortController();
+		vi.useFakeTimers();
+		try {
+			const a = test.run(undefined, { disableReasoning: true, signal: first.signal });
+			const b = test.run(undefined, {
+				disableReasoning: true,
+				thinkingProbeScope: { signal: second.signal, closed: new AbortController().signal },
+			});
+			await started.promise;
+			vi.advanceTimersByTime(10_000);
+			await scheduler.yield();
+			expect(test.requests.filter(body => !isCapabilityProbe(body))).toHaveLength(2);
+			await Promise.all([a, b]);
+			first.abort();
+			await scheduler.yield();
+			expect(signals.some(signal => signal.aborted)).toBe(false);
+			second.abort();
+			await scheduler.yield();
+			expect(signals.every(signal => signal.aborted)).toBe(true);
+			expect(test.stored()).toBeUndefined();
+			gate.resolve();
+			await test.off();
+			expect(test.stored()?.disable?.mode).toBeDefined();
+		} finally {
+			gate.resolve();
+			vi.useRealTimers();
+		}
+	});
+});
+
 describe("unknown-model thinking negotiation", () => {
+	it("charges shared probes once, including failed streams with usage but not unmetered replies", async () => {
+		await using temp = await TempDir.create("thinking-probe-");
+		const billed: AssistantMessage[] = [];
+		const test = probe(temp, body => {
+			if (!isCapabilityProbe(body)) return chatSuccess(2);
+			if (body.reasoning_effort === "low") return transientFailure();
+			if (body.reasoning_effort === "medium") {
+				return sseResponse([{ choices: [{ index: 0, delta: { content: "391" }, finish_reason: "stop" }] }]);
+			}
+			if (body.reasoning_effort === "high") {
+				return sseResponse([
+					{
+						choices: [{ index: 0, delta: { content: "391" } }],
+						usage: { prompt_tokens: 9, completion_tokens: 1 },
+					},
+					{ choices: [{ index: 0, delta: {}, finish_reason: "content_filter" }] },
+				]);
+			}
+			return chatSuccess(1);
+		});
+		const options = { onThinkingProbeUsage: (message: AssistantMessage) => billed.push(message) };
+		await Promise.all([test.run(Effort.High, options), test.run(Effort.Low, options)]);
+		expect(billed.map(message => `${message.stopReason}:${message.usage.totalTokens}`).sort()).toEqual([
+			"error:10",
+			"stop:13",
+			"stop:13",
+			"stop:13",
+			"stop:13",
+		]);
+	});
+
+	it.each([
+		["anthropic-messages", { usage: { input_tokens: 5, output_tokens: 3 } }],
+		["google-generative-ai", { usageMetadata: { promptTokenCount: 5, candidatesTokenCount: 3, totalTokenCount: 8 } }],
+		["openai-responses", { usage: { input_tokens: 5, output_tokens: 3 } }],
+	] as const)("keeps usage returned with a refusal from %s", async (api, metering) => {
+		await using temp = await TempDir.create("thinking-probe-");
+		let calls = 0;
+		const billed: number[] = [];
+		const test = probe(
+			temp,
+			() => {
+				if (++calls === 1) return Response.json({ error: { message: "invalid" }, ...metering }, { status: 400 });
+				return transientFailure();
+			},
+			api,
+		);
+		await test.run(Effort.High, {
+			onThinkingProbeUsage: message => billed.push(message.usage.totalTokens),
+			maxHttpAttempts: 1,
+		});
+		expect(billed).toEqual([8]);
+	});
+
+	it("retains metering received before a timeout and in a rejected HTTP response", async () => {
+		await using temp = await TempDir.create("thinking-probe-");
+		const deadline = new AbortController();
+		const timeout = AbortSignal.timeout.bind(AbortSignal);
+		using _clock = spyOn(AbortSignal, "timeout").mockImplementation(ms =>
+			ms === 45_000 ? deadline.signal : timeout(ms),
+		);
+		const billed: number[] = [];
+		const test = probe(temp, (body, signal) => {
+			if (!isCapabilityProbe(body)) return chatSuccess();
+			if (body.reasoning_effort === "medium") {
+				return Response.json(
+					{ error: { message: "invalid effort" }, usage: { prompt_tokens: 8, completion_tokens: 1 } },
+					{ status: 400 },
+				);
+			}
+			if (body.reasoning_effort !== "high") return transientFailure();
+			const stream = new ReadableStream<Uint8Array>({
+				start(controller) {
+					const chunk = {
+						choices: [{ index: 0, delta: { content: "3" } }],
+						usage: { prompt_tokens: 7, completion_tokens: 1 },
+					};
+					controller.enqueue(new TextEncoder().encode(`data: ${JSON.stringify(chunk)}\n\n`));
+					signal?.addEventListener("abort", () => controller.error(signal.reason), { once: true });
+					setImmediate(() => deadline.abort());
+				},
+			});
+			return new Response(stream, { headers: { "content-type": "text/event-stream" } });
+		});
+		await test.run(Effort.High, { onThinkingProbeUsage: message => billed.push(message.usage.totalTokens) });
+		expect(billed.sort()).toEqual([8, 9]);
+	});
+
 	it("tests the full string ladder concurrently, persists rejections, and clamps later turns without probing again", async () => {
 		await using temp = await TempDir.create("thinking-probe-");
 		const gate = Promise.withResolvers<void>();
