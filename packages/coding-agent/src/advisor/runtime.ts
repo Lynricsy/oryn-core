@@ -1003,7 +1003,11 @@ export class AdvisorRuntime {
 	#formatRawDelta(rawMessages: AgentMessage[], wip = false, updateSeenContext = true): string | null {
 		const delta = rawMessages
 			.filter(
-				message => !(message.role === "custom" && (message.customType === "advisor" || message.excludeFromContext)),
+				message =>
+					!(
+						message.role === "custom" &&
+						(message.customType === "advisor" || message.customType === "advisor-status")
+					),
 			)
 			.map(message =>
 				updateSeenContext ? this.#dedupContextMessage(message) : this.#dedupContextMessageReadOnly(message),
@@ -1386,7 +1390,11 @@ export class AdvisorRuntime {
 		this.#seenContextInFlight ??= [...this.#seenContext];
 		return rawMessages
 			.filter(
-				message => !(message.role === "custom" && (message.customType === "advisor" || message.excludeFromContext)),
+				message =>
+					!(
+						message.role === "custom" &&
+						(message.customType === "advisor" || message.customType === "advisor-status")
+					),
 			)
 			.map(message => this.#dedupContextMessage(message))
 			.map(message => this.host.withImageDescriptions?.(message) ?? message);

@@ -1,12 +1,21 @@
 import { afterEach, expect, it } from "bun:test";
-import { Agent } from "@oh-my-pi/pi-agent-core";
+import { type } from "@oh-my-pi/omptype";
+import { Agent, type AgentTool } from "@oh-my-pi/pi-agent-core";
 import { createMockModel, type MockResponse } from "@oh-my-pi/pi-ai/providers/mock";
+import { AssistantMessageEventStream } from "@oh-my-pi/pi-ai/utils/event-stream";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
 import { convertToLlm } from "@oh-my-pi/pi-coding-agent/session/messages";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import { createAssistantMessage } from "./helpers/agent-session-setup";
-import { createTestRegistry, disposeTestSessions, harnessDir, onDispose, sonnet } from "./helpers/t-agent-session-7";
+import {
+	createTestRegistry,
+	createTestSession,
+	disposeTestSessions,
+	harnessDir,
+	onDispose,
+	sonnet,
+} from "./helpers/t-agent-session-7";
 
 afterEach(disposeTestSessions);
 
@@ -101,6 +110,111 @@ it("只有文字的答复不推断拒答原因，正文不进入主模型", asyn
 
 const blocked: MockResponse = { stopReason: "error", errorMessage: "400 content_filter: blocked by content policy" };
 const silent: MockResponse = { content: [] };
+
+it.each(["stream", "tool"] as const)(
+	"默认异步顾问在 %s 期间失败，主线程不中断、不续跑，状态只落盘一次",
+	async during => {
+		// 第一轮工具结果触发审阅。等第二轮确实收到文本增量或进入工具，再让顾问返回失败。
+		const entered = Promise.withResolvers<void>();
+		const release = Promise.withResolvers<void>();
+		const advisor = createMockModel({
+			responses: [
+				async () => {
+					await entered.promise;
+					return blocked;
+				},
+			],
+			handler: silent,
+		});
+		const step: AgentTool = {
+			name: "step",
+			label: "Step",
+			description: "Choose a color",
+			parameters: type({}),
+			interruptible: true,
+			async execute(_id, _args, signal) {
+				if (++steps === 2) {
+					entered.resolve();
+					await release.promise;
+				}
+				signal?.throwIfAborted();
+				return { content: [{ type: "text", text: "blue" }], details: {} };
+			},
+		};
+		let steps = 0;
+		let calls = 0;
+		const toolRounds = during === "stream" ? 1 : 2;
+		const tools = createMockModel({
+			handler: { content: [{ type: "toolCall", name: "step", arguments: {} }] },
+		});
+		const final = new AssistantMessageEventStream();
+		const { session, agent, settings, sessionManager } = createTestSession({
+			sessionManager: "persisted",
+			tools: [step],
+			config: { advisorStreamFn: advisor.stream },
+			agent: {
+				convertToLlm,
+				streamFn: (model, context, options) => {
+					if (++calls <= toolRounds) return tools.stream(model, context, options);
+					const partial = createAssistantMessage("blue");
+					final.push({ type: "start", partial });
+					final.push({ type: "text_start", contentIndex: 0, partial });
+					final.push({ type: "text_delta", contentIndex: 0, delta: "blue", partial });
+					void release.promise.then(() => {
+						const message = createAssistantMessage("blue sky");
+						final.push({ type: "text_delta", contentIndex: 0, delta: " sky", partial: message });
+						final.push({ type: "text_end", contentIndex: 0, content: "blue sky", partial: message });
+						final.push({ type: "done", reason: "stop", message });
+					});
+					return final;
+				},
+			},
+		});
+		settings.setModelRole("advisor", "anthropic/claude-sonnet-4-5");
+		session.setAdvisorEnabled(true);
+		session.subscribe(event => {
+			if (
+				during === "stream" &&
+				event.type === "message_update" &&
+				event.assistantMessageEvent.type === "text_delta"
+			)
+				entered.resolve();
+		});
+		const run = session.prompt("Choose a color");
+		try {
+			await entered.promise;
+			await session.waitForAdvisorCatchup(2000, { waitThroughRecovery: true });
+			expect(session.getAdvisorStatusOverview().advisors[0]?.status).toBe("error");
+			expect(agent.state.isStreaming).toBe(true);
+			expect(agent.hasQueuedMessages()).toBe(false);
+			expect(session.queuedMessageCount).toBe(0);
+		} finally {
+			release.resolve();
+		}
+		await run;
+		await session.waitForIdle();
+		await session.waitForAdvisorCatchup(2000, { waitThroughRecovery: true });
+		expect(calls).toBe(toolRounds + 1);
+		expect(agent.state.messages.filter(m => m.role === "toolResult" && !m.isError)).toHaveLength(toolRounds);
+		expect(agent.state.messages.findLast(m => m.role === "assistant")).toMatchObject({
+			stopReason: "stop",
+			content: [{ type: "text", text: "blue sky" }],
+		});
+		await sessionManager.flush();
+		const dir = harnessDir().path();
+		const saved = await SessionManager.open(sessionManager.getSessionFile()!, dir, undefined, {
+			initialCwd: dir,
+			suppressBreadcrumb: true,
+		});
+		try {
+			const rows = saved.getBranch().filter(e => e.type === "custom_message" && e.customType === "advisor-status");
+			expect(rows).toMatchObject([{ excludeFromContext: true, display: true, details: { reason: "blocked" } }]);
+		} finally {
+			await saved.close();
+		}
+	},
+);
+
 it.each<[string, MockResponse, number]>([
 	[
 		"refusal",
