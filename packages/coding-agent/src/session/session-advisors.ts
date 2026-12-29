@@ -72,7 +72,6 @@ import {
 	AdvisorOutputQuarantinedError,
 	AdvisorRuntime,
 	buildAdvisorQuarantineSourceText,
-	isClassifierRefusal,
 	quarantineAdvisorUnsafeOutput,
 } from "../advisor/runtime";
 import {
@@ -154,108 +153,17 @@ import { cfgProvidersOpenaiCodexDaybreak, cfgRetry, cfgTextVerbosity, cfgTierAdv
 
 const ADVISOR_CODEX_SSE_MAX_ATTEMPTS = 1;
 
-/**
- * Buffer added to a sibling credential's unblock deadline before the advisor
- * retries, so the next `getApiKey` re-rank sees the block already expired.
- * Mirrors turn-recovery's `SIBLING_UNBLOCK_BUFFER_MS`.
- */
-const ADVISOR_SIBLING_UNBLOCK_BUFFER_MS = 1_000;
 /** Long quota windows can exceed the platform's single-timer limit. */
 const MAX_ADVISOR_QUOTA_TIMER_MS = 2_147_483_647;
 
-export interface AdvisorUsageLimitWaitArgs {
-	retryAtMs?: number;
-	blockedUntilMs?: number;
-	retryAfterMs?: number;
-	reportResetAtMs?: number;
-	requestedBlockedUntilMs?: number;
-	priorBlockedUntilMs?: number;
-	priorBlockedUntilTimed?: boolean;
-	retry: { enabled: boolean; baseDelayMs: number; maxDelayMs: number; maxRetries: number };
-	attempt: number;
-	nowMs: number;
-}
-
-/**
- * Decide whether an advisor should wait out a usage-limit block and retry the
- * turn instead of latching {@link AdvisorRuntime}'s quota pause.
- *
- * Mirrors the primary turn-recovery wait: a transient credential block (a short
- * provider retry-after / `blockedUntilMs`, or a sibling that frees soon via
- * `retryAtMs`) is waited out; a wait past `retry.maxDelayMs`, an exhausted retry
- * budget, or an error with no authoritative timing at all falls through to the
- * quota pause (e.g. a genuine multi-hour quota window). Uses the block window,
- * not the classification, so a per-minute burst limit misclassified as
- * `QUOTA_EXHAUSTED` still recovers.
- *
- * @returns the wait in ms (≥0) when the advisor should sleep and retry, or
- *   `undefined` when it should decline (latch).
- */
-export function planAdvisorUsageLimitWait(args: AdvisorUsageLimitWaitArgs): number | undefined {
-	const {
-		retryAtMs,
-		blockedUntilMs,
-		retryAfterMs,
-		reportResetAtMs,
-		requestedBlockedUntilMs,
-		priorBlockedUntilMs,
-		priorBlockedUntilTimed,
-		retry,
-		attempt,
-		nowMs,
-	} = args;
-	if (!retry.enabled) return undefined;
-	// A direct compare keeps maxRetries=0 meaning "no retries" (latch immediately),
-	// matching the primary retry path's exhausted-budget semantics.
-	if (attempt >= retry.maxRetries) return undefined;
-	// Retry as soon as either the just-blocked credential frees or a temporarily
-	// blocked sibling does. The sibling's post-deadline buffer makes selection
-	// see an expired block, but does not extend the provider wait budget.
-	let credentialUnblockAtMs: number | undefined;
-	if (retryAfterMs !== undefined) {
-		// Provider-stated retry hint, merged with any longer persisted/shared block.
-		credentialUnblockAtMs = blockedUntilMs ?? nowMs + retryAfterMs;
-	} else if (reportResetAtMs !== undefined) {
-		// A complete usage report is authoritative for a hintless failure and
-		// replaces this call's heuristic block in either direction. Preserve a
-		// prior provider-timed block, which remains independently authoritative.
-		credentialUnblockAtMs = reportResetAtMs;
-		if (
-			priorBlockedUntilTimed === true &&
-			priorBlockedUntilMs !== undefined &&
-			priorBlockedUntilMs > credentialUnblockAtMs
-		) {
-			credentialUnblockAtMs = priorBlockedUntilMs;
-		}
-		if (
-			blockedUntilMs !== undefined &&
-			requestedBlockedUntilMs !== undefined &&
-			blockedUntilMs > requestedBlockedUntilMs &&
-			blockedUntilMs > credentialUnblockAtMs
-		) {
-			// A merged deadline beyond this call's initial block belongs to a
-			// persisted/shared block (or a longer report) that credential
-			// selection still enforces; never wake before it.
-			credentialUnblockAtMs = blockedUntilMs;
-		}
-	}
-	// Hintless with no complete report → blockedUntilMs is only the default
-	// heuristic (e.g. a permanent 402 balance/spend cap). Never wait on it: a
-	// sibling unblock (retryAtMs) may still authorize a wait, otherwise decline
-	// instead of retrying the dead credential until the budget drains.
-	const credentialWaitMs =
-		credentialUnblockAtMs === undefined ? undefined : Math.max(0, credentialUnblockAtMs - nowMs);
-	const siblingWaitMs = retryAtMs === undefined ? undefined : Math.max(0, retryAtMs - nowMs);
-	if (credentialWaitMs === undefined && siblingWaitMs === undefined) return undefined;
-	const retryBackoffMs = calculateRetryBackoffDelayMs(retry.baseDelayMs, attempt + 1);
-	const earliestUnblockMs = Math.min(credentialWaitMs ?? Infinity, siblingWaitMs ?? Infinity);
-	if (retry.maxDelayMs > 0 && Math.max(earliestUnblockMs, retryBackoffMs) > retry.maxDelayMs) return undefined;
-	const providerWaitMs = Math.min(
-		credentialWaitMs ?? Infinity,
-		siblingWaitMs === undefined ? Infinity : siblingWaitMs + ADVISOR_SIBLING_UNBLOCK_BUFFER_MS,
-	);
-	return Math.max(providerWaitMs, retryBackoffMs);
-}
+const advisorStatusText = {
+	refusal: "顾问模型拒答",
+	blocked: "顾问请求被服务商拦截",
+	quota: "顾问额度已用完，已暂停",
+	timeout: "顾问请求超时",
+	error: "顾问请求失败",
+	text: "顾问仅返回文字，未提交意见",
+};
 /**
  * Header prepended to the merged terminal-boundary delivery, sourced from
  * `prompts/advisor/boundary-guidance.md`. The reviewed work has already
@@ -337,8 +245,6 @@ interface AdvisorRetryFallbackState {
 	lastAppliedThinkingLevel: ThinkingLevel;
 	/** Whether the active fallback selector explicitly follows the primary's effort. */
 	autoThinking: boolean;
-	/** Set by a classifier refusal: no cooldown restore until a compaction or new conversation replaces the context. */
-	pinned: boolean;
 }
 
 interface ActiveAdvisor {
@@ -391,21 +297,9 @@ interface ActiveAdvisor {
 	 */
 	retryFallbackWalkTried: Set<string>;
 	/**
-	 * Consecutive provider-block waits (usage limit or timed rate limit), bounded
-	 * by retry.maxRetries. Reset on turn success, abandonment, and conversation
-	 * reset — never on exhaustion of a non-latching rate limit, so the runtime's
-	 * 3-strike drop can fire.
+	 * 同一批次内，按服务商提示等待临时限流解除的次数。
 	 */
 	providerWaitRetries: number;
-	/**
-	 * Credential switches spent on the current failing batch, bounded by one
-	 * traversal of `provider`'s account pool. A switch only predicts a free
-	 * sibling; when retries keep landing on the same capped account, the spent
-	 * budget hands recovery to model fallback, a bounded wait, or the quota
-	 * latch (issue #17472). A fallback to another provider starts that provider's
-	 * own budget. Reset with {@link providerWaitRetries}.
-	 */
-	credentialSwitches: { provider: string; count: number } | undefined;
 	signature: string;
 }
 /** First index whose provider usage may anchor the advisor's context estimate. */
@@ -1040,12 +934,8 @@ export class SessionAdvisors {
 		for (const advisor of this.#advisors) this.#refreshAdvisorProviderIdentity(advisor);
 	}
 
-	/**
-	 * Re-primes advisor transcript views after an in-conversation history rewrite.
-	 * `compacted` marks a rewrite that replaced history with a summary, which releases refusal pins.
-	 */
-	resetAllRuntimes(reason?: string, options?: { compacted?: boolean }): void {
-		this.#resetAllAdvisorRuntimes(reason, options?.compacted === true);
+	resetAllRuntimes(reason?: string): void {
+		this.#resetAllAdvisorRuntimes(reason);
 	}
 
 	/** Re-aligns advisor delivered prefixes after an in-place rewrite their contexts already cover. */
@@ -1194,7 +1084,6 @@ export class SessionAdvisors {
 			// conversation starts with a fresh retry allowance (issue #11947).
 			this.#resetRecoveryBudgets(a);
 			this.#resetFallbackWalk(a);
-			this.#releaseRefusalPin(a);
 			// Resets the emission guard and every tool-side note state together.
 			a.adviseTool.resetDeliveredNotes();
 			a.resetToolState?.();
@@ -1786,6 +1675,20 @@ export class SessionAdvisors {
 					? Promise.all([this.#advisorRecorderClosed, this.#advisorCostSnapshotBarrier])
 					: this.#advisorRecorderClosed,
 			);
+			let lastTextOnly = false;
+			const recordStatus = (reason: keyof typeof advisorStatusText) => {
+				lastTextOnly = reason === "text";
+				void this.#host
+					.sendCustomMessage({
+						customType: "advisor-status",
+						display: true,
+						excludeFromContext: true,
+						attribution: "agent",
+						content: slug ? `${advisorName}：${advisorStatusText[reason]}` : advisorStatusText[reason],
+						details: { advisor: advisorName, reason },
+					})
+					.catch(err => logger.debug("advisor status delivery failed", { err: String(err) }));
+			};
 			const runtime = new AdvisorRuntime(advisorAgentFacade, {
 				snapshotMessages: () => this.#host.agent.state.messages,
 				maintainContext: (incoming, signal) => this.#maintainAdvisorContext(advisorRef, incoming, signal),
@@ -1809,7 +1712,6 @@ export class SessionAdvisors {
 				},
 				withImageDescriptions: message => this.#host.imageDescriptions?.withDescriptions(message) ?? message,
 				includeReasoning: descriptor.config.includeReasoning,
-				getModelIdentity: () => formatModelString(advisorRef.agent.requireModel()),
 				beginAdvisorUpdate: inProgress => {
 					advisorRef.recorder.beginTurn();
 					// Flushes the deferred backlog on the in-progress→completed
@@ -1825,7 +1727,9 @@ export class SessionAdvisors {
 				},
 				onTurnError: (error, failedMessages, signal) =>
 					this.#recoverAdvisorTurn(advisorRef, error, failedMessages, signal),
-				onTurnSuccess: async () => {
+				onTurnSuccess: async textOnly => {
+					if (textOnly && !lastTextOnly) recordStatus("text");
+					lastTextOnly = textOnly;
 					// Commit the delivered batch so retries of a failed turn stay deduped
 					// while this successful turn's context is persisted once (issue #9553).
 					advisorRef.recorder.commitTurn();
@@ -1851,22 +1755,13 @@ export class SessionAdvisors {
 					// cannot hold the restore guard's mid-run check for a later review.
 					advisorRef.retryFallbackPendingSuccess = false;
 				},
-				notifyFailure: error => {
+				notifyFailure: (_error, reason) => {
 					this.#advisorStatuses.set(slug, { name: advisorName, status: "error" });
-					const message = error instanceof Error ? error.message : String(error);
-					this.#host.emitNotice(
-						"warning",
-						`Advisor${slug ? ` "${advisorName}"` : ""} unavailable for ${formatModelString(advisorAgent.requireModel())}: ${message}`,
-						"advisor",
-					);
+					recordStatus(reason);
 				},
 				notifyQuotaExhausted: () => {
 					this.#advisorStatuses.set(slug, { name: advisorName, status: "quota_exhausted" });
-					this.#host.emitNotice(
-						"warning",
-						`Advisor "${advisorName}" quota exhausted — paused until a credential is available or the advisor is reset.`,
-						"advisor",
-					);
+					recordStatus("quota");
 				},
 				watchQuotaRecovery: resume => this.#watchAdvisorQuotaRecovery(advisorRef, resume),
 				notifyIdle: () => {
@@ -1905,7 +1800,6 @@ export class SessionAdvisors {
 				retryFallbackPendingSuccess: false,
 				retryFallbackWalkTried: new Set(),
 				providerWaitRetries: 0,
-				credentialSwitches: undefined,
 				signature,
 			};
 			this.#refreshAdvisorProviderIdentity(advisorRef);
@@ -2137,14 +2031,13 @@ export class SessionAdvisors {
 	}
 
 	/** Re-prime every advisor's transcript view after an in-conversation history rewrite. */
-	#resetAllAdvisorRuntimes(reason: string | undefined, compacted: boolean): void {
+	#resetAllAdvisorRuntimes(reason: string | undefined): void {
 		for (const a of this.#advisors) {
 			a.runtime.reset(reason);
 			// Match the conversation-boundary re-prime: a reset must not carry a
 			// pending wait's provider-block budget into the reset conversation.
 			this.#resetRecoveryBudgets(a);
 			this.#resetFallbackWalk(a);
-			if (compacted) this.#releaseRefusalPin(a);
 		}
 	}
 
@@ -2254,15 +2147,10 @@ export class SessionAdvisors {
 		);
 	}
 
-	/** Release refusal pins so the next review may retry the configured primary. */
-	#releaseRefusalPin(advisor: ActiveAdvisor): void {
-		if (advisor.retryFallback) advisor.retryFallback.pinned = false;
-	}
-
 	/** Restore an advisor's configured primary once its fallback cooldown expires. */
 	async #maybeRestoreAdvisorRetryFallbackPrimary(advisor: ActiveAdvisor, signal: AbortSignal): Promise<void> {
 		const fallback = advisor.retryFallback;
-		if (!fallback || fallback.pinned || getRetryFallbackRevertPolicy(this.#host.settings) !== "cooldown-expiry") {
+		if (!fallback || getRetryFallbackRevertPolicy(this.#host.settings) !== "cooldown-expiry") {
 			return;
 		}
 
@@ -2312,10 +2200,7 @@ export class SessionAdvisors {
 		advisor.retryFallbackPendingSuccess = false;
 	}
 
-	/**
-	 * Apply the advisor's configured provider-failure fallback chain after
-	 * same-provider credential rotation has no usable sibling.
-	 */
+	/** 登记额度暂停，或在临时故障时按顾问自己的配置尝试回退。 */
 	async #recoverAdvisorTurn(
 		advisor: ActiveAdvisor,
 		error: unknown,
@@ -2352,33 +2237,12 @@ export class SessionAdvisors {
 			return false;
 		}
 
-		const accountPolicyDenial = AIError.is(errorId, AIError.Flag.AccountPolicy);
-		if (accountPolicyDenial) {
-			const rotation = await this.#host.modelRegistry.authStorage.limits.rotate(
-				currentModel.provider,
-				advisor.providerSessionId,
-				{
-					error: message,
-					modelId: currentModel.id,
-					signal,
-					credentialId: assistantFailure?.credentialId,
-				},
-			);
-			if (rotation.switched && this.#spendCredentialSwitch(advisor, currentModel.provider)) return true;
-		}
-
 		const retryAfterMs = extractProviderRetryHint(currentModel.provider, message, currentModel.baseUrl);
 		const usageLimit =
 			AIError.is(errorId, AIError.Flag.UsageLimit) ||
 			isUsageLimitOutcome(extractHttpStatusFromError(error), message);
-		let usageRetryAtMs: number | undefined;
-		let usageBlockedUntilMs: number | undefined;
-		let usageRequestedBlockedUntilMs: number | undefined;
-		let usageReportResetAtMs: number | undefined;
-		let usagePriorBlockedUntilMs: number | undefined;
-		let usagePriorBlockedUntilTimed: boolean | undefined;
 		if (usageLimit) {
-			const outcome = await this.#host.modelRegistry.authStorage.limits.markReached(
+			await this.#host.modelRegistry.authStorage.limits.markReached(
 				currentModel.provider,
 				advisor.providerSessionId,
 				{
@@ -2390,48 +2254,17 @@ export class SessionAdvisors {
 					signal,
 				},
 			);
-			if (outcome.switched && this.#spendCredentialSwitch(advisor, currentModel.provider)) return true;
-			usageRetryAtMs = outcome.retryAtMs;
-			usageBlockedUntilMs = outcome.blockedUntilMs;
-			usageRequestedBlockedUntilMs = outcome.requestedBlockedUntilMs;
-			usageReportResetAtMs = outcome.reportResetAtMs;
-			usagePriorBlockedUntilMs = outcome.priorBlockedUntilMs;
-			usagePriorBlockedUntilTimed = outcome.priorBlockedUntilTimed;
+			return false;
 		}
-		// A provider-timed transient rejection (Codex `turn_rate_limit_exceeded`
-		// "Codex is at capacity" with Retry-After) clears on its own: wait out the
-		// stated window like the primary retry loop instead of burning the
-		// runtime's three 1s retries and dropping the batch.
-		const timedRateLimit = !usageLimit && retryAfterMs !== undefined && AIError.is(errorId, AIError.Flag.Transient);
-		if (!assistantFailure && !accountPolicyDenial && !usageLimit && !timedRateLimit) return false;
-
+		if (!AIError.is(errorId, AIError.Flag.Transient) || !AIError.retriable(errorId)) return false;
 		const currentSelector = formatRetryFallbackSelector(currentModel, advisor.thinkingLevel);
-
 		const retrySettings = cfgRetry.get(this.#host.settings);
-		// A usage-limit or timed rate-limit error with no sibling credential and no
-		// usable model fallback is not automatically fatal: wait out the block and
-		// retry, mirroring the primary turn-recovery. Only a wait past
-		// retry.maxDelayMs / an exhausted budget falls through to the runtime.
 		const waitOrDecline = (): Promise<boolean> =>
-			usageLimit || timedRateLimit
-				? this.#waitOutAdvisorProviderBlock(
-						advisor,
-						retrySettings,
-						usageLimit,
-						{
-							retryAtMs: usageRetryAtMs,
-							blockedUntilMs: usageBlockedUntilMs,
-							requestedBlockedUntilMs: usageRequestedBlockedUntilMs,
-							retryAfterMs,
-							reportResetAtMs: usageReportResetAtMs,
-							priorBlockedUntilMs: usagePriorBlockedUntilMs,
-							priorBlockedUntilTimed: usagePriorBlockedUntilTimed,
-						},
-						signal,
-					)
+			retryAfterMs !== undefined
+				? this.#waitOutAdvisorProviderBlock(advisor, retrySettings, retryAfterMs, signal)
 				: Promise.resolve(false);
-		if (!retrySettings.enabled || !retrySettings.modelFallback) return waitOrDecline();
-		if (!retryFallbackAdmits(retrySettings.fallbackOn, usageLimit)) return waitOrDecline();
+		if (!assistantFailure || !retrySettings.enabled || !retrySettings.modelFallback) return waitOrDecline();
+		if (!retryFallbackAdmits(retrySettings.fallbackOn, false)) return waitOrDecline();
 		// Same two-key walk the main loop uses: the chain that owns this advisor's
 		// active fallback, then the chain the current model owns. Without the
 		// second key an advisor that lands on the last entry of one chain never
@@ -2446,13 +2279,7 @@ export class SessionAdvisors {
 			return waitOrDecline();
 		}
 
-		// A refusal by the advisor's primary judges this context, not the model's health:
-		// skip its cooldown and pin the switch. A refusing fallback gets the usual cooldown.
-		const primaryRefused =
-			assistantFailure !== undefined &&
-			isClassifierRefusal(assistantFailure) &&
-			(advisor.retryFallback === undefined || advisor.retryFallback.originalSelector === currentSelector);
-		if (!primaryRefused) this.#host.noteRetryFallbackCooldown(currentSelector, retryAfterMs, message);
+		this.#host.noteRetryFallbackCooldown(currentSelector, retryAfterMs, message);
 		// The request shape this hop leaves. Captured before any swap so the
 		// applied candidate's thinking level cannot leak into the key.
 		const leftKey = this.#advisorFallbackWalkKey(currentModel, advisor.thinkingLevel);
@@ -2497,7 +2324,6 @@ export class SessionAdvisors {
 				if (advisor.retryFallback) {
 					advisor.retryFallback.lastAppliedThinkingLevel = nextThinkingLevel;
 					advisor.retryFallback.autoThinking = selector.thinkingLevel === AUTO_THINKING;
-					advisor.retryFallback.pinned ||= primaryRefused;
 				} else {
 					advisor.retryFallback = {
 						role,
@@ -2505,7 +2331,6 @@ export class SessionAdvisors {
 						originalThinkingLevel,
 						lastAppliedThinkingLevel: nextThinkingLevel,
 						autoThinking: selector.thinkingLevel === AUTO_THINKING,
-						pinned: primaryRefused,
 					};
 				}
 				advisor.retryFallbackPendingSuccess = true;
@@ -2523,24 +2348,8 @@ export class SessionAdvisors {
 		return waitOrDecline();
 	}
 
-	/**
-	 * Spend one credential switch from the advisor's one-pool-traversal budget
-	 * (stored accounts minus the failing one), the bound the main agent puts on
-	 * account-policy rotation. Returns false once spent: the auth layer's
-	 * `switched` only says a sibling looks unblocked, not that the next request
-	 * will use it.
-	 */
-	#spendCredentialSwitch(advisor: ActiveAdvisor, provider: string): boolean {
-		const spent = advisor.credentialSwitches?.provider === provider ? advisor.credentialSwitches.count : 0;
-		if (spent >= this.#host.modelRegistry.authStorage.credentials.list(provider).length - 1) return false;
-		advisor.credentialSwitches = { provider, count: spent + 1 };
-		return true;
-	}
-
-	/** Start the next failing batch with fresh provider-wait and credential-switch budgets. */
 	#resetRecoveryBudgets(advisor: ActiveAdvisor): void {
 		advisor.providerWaitRetries = 0;
-		advisor.credentialSwitches = undefined;
 	}
 
 	/** Start the next batch with a fresh fallback walk; only a true batch end calls this. */
@@ -2613,51 +2422,17 @@ export class SessionAdvisors {
 		};
 	}
 
-	/**
-	 * Wait out a transient provider block (usage limit or timed rate limit) and
-	 * signal a retry, or decline. A declined usage limit latches
-	 * {@link AdvisorRuntime}'s quota state; a declined rate limit falls to the
-	 * runtime's generic 3-strike retry, so its spent budget is kept until the
-	 * batch succeeds or is abandoned. See {@link planAdvisorUsageLimitWait} for
-	 * the wait-vs-decline decision; the wait is abortable via `signal`
-	 * (reset/dispose/session transition).
-	 */
+	// 仅临时限流可按服务商给出的时间等待，额度耗尽直接暂停。
 	async #waitOutAdvisorProviderBlock(
 		advisor: ActiveAdvisor,
 		retry: { enabled: boolean; baseDelayMs: number; maxDelayMs: number; maxRetries: number },
-		latchesOnDecline: boolean,
-		timing: {
-			retryAtMs?: number;
-			blockedUntilMs?: number;
-			requestedBlockedUntilMs?: number;
-			retryAfterMs?: number;
-			reportResetAtMs?: number;
-			priorBlockedUntilMs?: number;
-			priorBlockedUntilTimed?: boolean;
-		},
+		retryAfterMs: number,
 		signal: AbortSignal,
 	): Promise<boolean> {
-		const waitMs = planAdvisorUsageLimitWait({
-			retryAtMs: timing.retryAtMs,
-			blockedUntilMs: timing.blockedUntilMs,
-			requestedBlockedUntilMs: timing.requestedBlockedUntilMs,
-			retryAfterMs: timing.retryAfterMs,
-			reportResetAtMs: timing.reportResetAtMs,
-			priorBlockedUntilMs: timing.priorBlockedUntilMs,
-			priorBlockedUntilTimed: timing.priorBlockedUntilTimed,
-			retry,
-			attempt: advisor.providerWaitRetries,
-			nowMs: Date.now(),
-		});
-		if (waitMs === undefined) {
-			// A wait past retry.maxDelayMs or an exhausted budget. A latching usage
-			// limit resets the counter so a fresh episode after a reset starts over.
-			// A rate limit keeps it spent: resetting would grant a new budget on the
-			// runtime's next retry and the batch would never be dropped.
-			if (latchesOnDecline) advisor.providerWaitRetries = 0;
-			return false;
-		}
+		if (!retry.enabled || advisor.providerWaitRetries >= retry.maxRetries) return false;
 		const attempt = advisor.providerWaitRetries + 1;
+		const waitMs = Math.max(retryAfterMs, calculateRetryBackoffDelayMs(retry.baseDelayMs, attempt));
+		if (retry.maxDelayMs > 0 && waitMs > retry.maxDelayMs) return false;
 		logger.debug("advisor waiting out provider block", {
 			advisor: advisor.name,
 			waitMs,
@@ -3088,7 +2863,6 @@ export class SessionAdvisors {
 		} satisfies AdvisorCompactionSummaryMessage;
 
 		agent.replaceMessages([summaryMessage, ...recentMessages, ...kept]);
-		this.#releaseRefusalPin(advisor);
 		return false;
 	}
 	/**

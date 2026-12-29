@@ -244,25 +244,25 @@ describe("Agent", () => {
 			label: "agent-authored steering as a parent steering message",
 			steers: () => [steering("agent")],
 			expected: ["pending parent steering message", "After the steering message is handled on the next step"],
-			unexpected: ["pending system advisory", "queued user message"],
+			unexpected: ["pending advisory", "queued user message"],
 		},
 		{
 			label: "user-attributed custom steering as a queued user message",
 			steers: () => [steering("user", "visible-user-steer"), createUserMessage("normal user steering")],
 			expected: ["queued user message"],
-			unexpected: ["pending system advisory"],
+			unexpected: ["pending advisory"],
 		},
 		{
 			label: "one-at-a-time steering from the next queued source (advisory first)",
 			steers: () => [steering("agent", "advisor"), steering("agent")],
-			expected: ["pending system advisory"],
-			unexpected: ["pending parent steering message"],
+			expected: ["pending advisory"],
+			unexpected: ["pending parent steering message", "pending system advisory"],
 		},
 		{
 			label: "one-at-a-time steering from the next queued source (parent first)",
 			steers: () => [steering("agent"), steering("agent", "advisor")],
 			expected: ["pending parent steering message"],
-			unexpected: ["pending system advisory"],
+			unexpected: ["pending advisory"],
 		},
 	])("classifies $label", async ({ steers, expected, unexpected }) => {
 		const executed: string[] = [];

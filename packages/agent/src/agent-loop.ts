@@ -4525,7 +4525,7 @@ function createSkippedToolResult(
 		reason = "pending parent steering message";
 		blocker = "steering message";
 	} else if (source === "system") {
-		reason = "pending system advisory";
+		reason = "pending advisory";
 		blocker = "advisory";
 	} else if (source === "irc") {
 		reason = "pending peer interrupt";

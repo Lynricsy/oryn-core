@@ -176,7 +176,7 @@ const planContext = (rule = PLAN_RULE) => custom("plan-mode-context", rule);
 
 const errorText = (error: unknown) => (error instanceof Error ? error.message : String(error));
 
-/** Primary turn carrying reasoning, so a refused batch can be resent with it stripped. */
+/** 拒答时即使包含推理也不应删减内容重发。 */
 const reasonedTurn = () =>
 	assistant([
 		{ type: "thinking", thinking: "private reasoning" },
@@ -232,18 +232,6 @@ function quotaAdvisor(failure: (call: number) => string | undefined, host: Parti
 		host: { notifyQuotaExhausted: () => quotaNotified++, ...host },
 	});
 	return { h, quotaNotified: () => quotaNotified };
-}
-
-/** onTurnError that records each error and answers with the scripted switch decisions. */
-function scriptedSwitches(...answers: Array<boolean | undefined>) {
-	const errors: unknown[] = [];
-	return {
-		errors,
-		onTurnError: async (error: unknown) => {
-			errors.push(error);
-			return answers[Math.min(errors.length, answers.length) - 1];
-		},
-	};
 }
 
 /** Hook body that parks until its recovery signal aborts, then throws the abort. */
@@ -997,8 +985,7 @@ describe("advisor", () => {
 			expect(h.sent()).not.toContain("superseded by a newer read");
 		});
 
-		it("omits primary thinking blocks when includeReasoning is false, including across model switches", async () => {
-			let model = "anthropic/claude-opus-5-5";
+		it("omits primary thinking blocks across reviews when includeReasoning is false", async () => {
 			const turn = (n: number) =>
 				assistant([
 					{ type: "thinking", thinking: `private reasoning ${n}` },
@@ -1006,10 +993,9 @@ describe("advisor", () => {
 				]);
 			const h = advisorHarness({
 				messages: ["verify the patch", turn(1)],
-				host: { includeReasoning: false, getModelIdentity: () => model },
+				host: { includeReasoning: false },
 			});
 			await h.review();
-			model = "google/gemini-3-pro";
 			await h.review(turn(2));
 			for (const n of [1, 2]) {
 				expect(h.sent(n - 1)).toContain(`observable output ${n}`);
@@ -2207,7 +2193,7 @@ describe("advisor", () => {
 			const h = advisorHarness({
 				retryDelayMs: 0,
 				prompt: (_input, h) => {
-					if (h.inputs.length === 1) throw new Error("fail");
+					if (h.inputs.length === 1) throw new Error("503 unavailable");
 				},
 			});
 			h.turn();
@@ -2227,16 +2213,16 @@ describe("advisor", () => {
 			const settled = (prompts: number, failures: number) =>
 				settleUntil(() => h.inputs.length === prompts && h.failures.length === failures && h.runtime.backlog === 0);
 			h.turn();
-			await settled(3, 1);
+			await settled(1, 1);
 			expect((h.failures[0] as Error).message).toContain("No endpoints available");
 			h.turn("bbb");
-			await settled(6, 1);
+			await settled(2, 1);
 			fail = false;
 			h.turn("ccc");
-			await settled(7, 1);
+			await settled(3, 1);
 			fail = true;
 			h.turn("ddd");
-			await settled(10, 2);
+			await settled(4, 2);
 		});
 
 		it("halts permanently on an invalid_request rejection until reset", async () => {
@@ -2249,9 +2235,9 @@ describe("advisor", () => {
 				},
 			});
 			h.turn();
-			await settleUntil(() => h.inputs.length === 3 && h.failures.length === 1 && h.runtime.halted);
+			await settleUntil(() => h.inputs.length === 1 && h.failures.length === 1 && h.runtime.halted);
 			h.turn("bbb");
-			expect(h.inputs).toHaveLength(3);
+			expect(h.inputs).toHaveLength(1);
 			// The catch-up gate must not park the primary on a runtime that never drains again.
 			await h.runtime.waitForCatchup(60_000, 0);
 			h.runtime.reset();
@@ -2471,14 +2457,14 @@ describe("advisor", () => {
 			const settled = (prompts: number, failures: number) =>
 				settleUntil(() => h.inputs.length === prompts && h.failures.length === failures && h.runtime.backlog === 0);
 			h.turn();
-			await settled(3, 1);
+			await settled(1, 1);
 			expect(errorText(h.failures[0])).toContain("No endpoints available");
 			fail = false;
 			h.turn("bbb");
-			await settled(4, 1);
+			await settled(2, 1);
 			fail = true;
 			h.turn("ccc");
-			await settled(7, 2);
+			await settled(3, 2);
 		});
 
 		it.each([
@@ -2504,93 +2490,13 @@ describe("advisor", () => {
 			expect(h.runtime.backlog).toBe(0);
 		});
 
-		describe("classifier refusals", () => {
-			it.each([
-				["a reasoning_extraction refusal", "reasoning_extraction", false, 0],
-				["a category-less refusal", undefined, false, 0],
-				["a persistent refusal", "reasoning_extraction", true, 1],
-			])("strips echoed thinking after %s and resends once", async (_label, category, persistent, failures) => {
-				const h = refusingAdvisor(h => persistent || h.inputs.length === 1, category, {
-					host: { onTurnError: undefined },
-				});
-				h.turn();
-				await settleUntil(() => h.failures.length === failures && h.runtime.backlog === 0);
-				expect(h.inputs).toHaveLength(2);
-				expect(h.sent(0)).toContain("private reasoning");
-				expect(h.sent(1)).not.toContain("private reasoning");
-				expect(h.sent(1)).toContain("answer");
-				expect(h.failures).toHaveLength(failures);
-			});
-
-			it.each([
-				["after the stripped resend also refuses", reasonedTurn(), 3],
-				["at once when the refused batch carried no reasoning", assistant("answer"), 2],
-			])("asks the host to switch models %s", async (_label, primary, prompts) => {
-				let refuses = true;
-				let fallbacks = 0;
-				const h = refusingAdvisor(() => refuses, "cyber", {
-					messages: [primary],
-					host: {
-						onTurnError: async () => {
-							fallbacks++;
-							refuses = false;
-							return true;
-						},
-					},
-				});
-				h.turn();
-				await settleUntil(() => h.runtime.backlog === 0);
-				expect(fallbacks).toBe(1);
-				expect(h.inputs).toHaveLength(prompts);
-				expect(h.failures).toEqual([]);
-			});
-
-			it("starts a fresh fallback cascade after the host declines to switch models", async () => {
-				let fallbacks = 0;
-				const h = refusingAdvisor(() => true, "cyber", {
-					host: {
-						onTurnError: async () => {
-							fallbacks++;
-							return false;
-						},
-					},
-				});
-				h.turn();
-				await settleUntil(() => h.failures.length === 1 && h.runtime.backlog === 0);
-				expect(h.inputs).toHaveLength(2);
-				expect(fallbacks).toBe(1);
-
-				h.turn(assistant("a later primary update"));
-				await settleUntil(() => fallbacks === 2 && h.runtime.backlog === 0);
-				expect(h.inputs).toHaveLength(3);
-				expect(h.failures).toHaveLength(1);
-			});
-
-			it("walks the whole fallback chain, and stops a cyclic chain once it revisits a model", async () => {
-				const chain = ["openai-codex/gpt-5.6-sol", "synthetic/hf:moonshotai/Kimi-K3", "fireworks/kimi-k3"];
-				const walk = async (next: (hop: number) => string | undefined) => {
-					let identity = "model/a";
-					const switched: string[] = [];
-					const h = refusingAdvisor(() => true, "cyber", {
-						host: {
-							getModelIdentity: () => identity,
-							onTurnError: async () => {
-								const model = next(switched.length);
-								if (!model) return false;
-								switched.push(model);
-								identity = model;
-								return true;
-							},
-						},
-					});
-					h.turn();
-					await settleUntil(() => h.failures.length === 1 && h.runtime.backlog === 0);
-					return switched;
-				};
-				expect(await walk(hop => chain[hop])).toEqual(chain);
-				// a -> b -> back to a, already tried this cascade: stop.
-				expect(await walk(hop => (hop % 2 ? "model/a" : "model/b"))).toEqual(["model/b", "model/a"]);
-			});
+		it.each(["reasoning_extraction", undefined])("does not resend a refused review (%s)", async category => {
+			const h = refusingAdvisor(() => true, category);
+			h.turn();
+			await settleUntil(() => h.runtime.backlog === 0);
+			expect(h.inputs).toHaveLength(1);
+			expect(h.turnErrors).toEqual([]);
+			expect(h.failures).toHaveLength(1);
 		});
 
 		it.each([
@@ -2609,7 +2515,7 @@ describe("advisor", () => {
 				rollback: false,
 				prompt: (_input, h) => {
 					events.push(`prompt:${h.inputs.length}`);
-					h.agent.state.error = h.inputs.length === 1 ? "provider failed" : undefined;
+					h.agent.state.error = h.inputs.length === 1 ? "503 unavailable" : undefined;
 				},
 				host: {
 					onTurnError: error => {
@@ -2620,7 +2526,7 @@ describe("advisor", () => {
 			});
 			h.turn();
 			await settleUntil(() => h.inputs.length >= 2 && h.runtime.backlog === 0);
-			expect(events).toEqual(["prompt:1", "hook:provider failed", "prompt:2"]);
+			expect(events).toEqual(["prompt:1", "hook:503 unavailable", "prompt:2"]);
 		});
 
 		it("calls onTurnError for each consecutive failure including the dropped third turn", async () => {
@@ -2631,7 +2537,7 @@ describe("advisor", () => {
 				rollback: false,
 				prompt: (_input, h) => {
 					events.push(`prompt:${h.inputs.length}`);
-					h.agent.state.error = `provider failed ${h.inputs.length}`;
+					h.agent.state.error = `503 unavailable ${h.inputs.length}`;
 				},
 				host: {
 					onTurnError: error => {
@@ -2647,12 +2553,12 @@ describe("advisor", () => {
 			await settleUntil(() => h.failures.length >= 1 && h.runtime.backlog === 0);
 			expect(events).toEqual([
 				"prompt:1",
-				"hook:provider failed 1",
+				"hook:503 unavailable 1",
 				"prompt:2",
-				"hook:provider failed 2",
+				"hook:503 unavailable 2",
 				"prompt:3",
-				"hook:provider failed 3",
-				"notify:provider failed 3",
+				"hook:503 unavailable 3",
+				"notify:503 unavailable 3",
 			]);
 		});
 
@@ -2665,7 +2571,7 @@ describe("advisor", () => {
 				prompt: (_input, h) => {
 					times.push(performance.now());
 					// The first failure carries a 150 ms hint (above the 40 ms base); the second has none.
-					h.agent.state.error = times.length === 1 ? "429 rate limited retry-after-ms=150" : "provider failed";
+					h.agent.state.error = times.length === 1 ? "503 overloaded retry-after-ms=150" : "503 overloaded";
 				},
 			});
 			h.turn();
@@ -2694,7 +2600,7 @@ describe("advisor", () => {
 			await settleUntil(() => h.failures.length >= 1 && h.runtime.backlog === 0);
 			expect(h.inputs).toHaveLength(1);
 			expect(h.rollbacks).toEqual([0]);
-			expect(h.turnErrors).toHaveLength(1);
+			expect(h.turnErrors).toHaveLength(0);
 		});
 
 		it("rolls advisor state back after each failed prompt so retries don't replay duplicate turns", async () => {
@@ -2917,7 +2823,7 @@ describe("advisor", () => {
 					messages: [],
 					retryDelayMs: undefined,
 					prompt: (_input, h) => {
-						if (h.inputs.length === 1 && kind === "error") throw new Error("provider failure");
+						if (h.inputs.length === 1 && kind === "error") throw new Error("503 unavailable");
 						if (h.inputs.length === 2) replacement.resolve();
 					},
 					host:
@@ -2948,7 +2854,7 @@ describe("advisor", () => {
 				messages: [],
 				retryDelayMs: 60_000,
 				prompt: () => {
-					throw new Error("provider failure");
+					throw new Error("503 unavailable");
 				},
 				host: {
 					onTurnError: () => {
@@ -2973,7 +2879,7 @@ describe("advisor", () => {
 			await settleUntil(() => h.runtime.quotaExhausted && quotaNotified() === 1);
 			expect(h.inputs).toHaveLength(1);
 			expect(h.failures).toEqual([]);
-			expect(h.runtime.backlog).toBeGreaterThan(0);
+			expect(h.runtime.backlog).toBe(0);
 			h.turn("second");
 			expect(h.inputs).toHaveLength(1);
 			// A quota-paused advisor can't make progress; the primary must not wait on it.
@@ -2987,28 +2893,10 @@ describe("advisor", () => {
 			expect(h.runtime.quotaExhausted).toBe(false);
 		});
 
-		it("retains the failed batch on quota error until reset, even across a session transition", async () => {
-			let fail = true;
-			const { h } = quotaAdvisor(() => (fail ? "insufficient_quota: rate limit exceeded" : undefined));
-			h.turn();
-			await settleUntil(() => h.runtime.quotaExhausted && h.inputs.length === 1);
-			expect(h.runtime.backlog).toBeGreaterThan(0);
-
-			await h.runtime.pauseForSessionTransition();
-			h.runtime.resumeAfterSessionTransition();
-			await Promise.resolve();
-			expect(h.inputs).toHaveLength(1);
-
-			fail = false;
-			h.runtime.reset();
-			h.turn();
-			await settleUntil(() => h.inputs.length === 2 && h.runtime.backlog === 0);
-			expect(h.sent()).toContain("quota-turn");
-		});
-
-		it("keeps a session transition paused when quota recovers, then drains the queued review", async () => {
+		it("额度恢复后不重放失败批次，切换会话期间也不重放", async () => {
 			const ready = Promise.withResolvers<() => void>();
-			const { h } = quotaAdvisor(call => (call === 1 ? QUOTA_ERROR : undefined), {
+			const { h, quotaNotified } = quotaAdvisor(call => (call === 1 ? QUOTA_ERROR : undefined), {
+				onTurnError: () => true,
 				watchQuotaRecovery: resume => {
 					ready.resolve(resume);
 					return () => {};
@@ -3016,106 +2904,16 @@ describe("advisor", () => {
 			});
 			h.turn();
 			const resume = await ready.promise;
+			expect(quotaNotified()).toBe(1);
+			expect(h.runtime.backlog).toBe(0);
 			await h.runtime.pauseForSessionTransition();
 			resume();
 			await Promise.resolve();
-			expect(h.inputs).toHaveLength(1);
-			expect(h.runtime.backlog).toBe(1);
-
 			h.runtime.resumeAfterSessionTransition();
-			expect(await h.runtime.waitForCatchup(1000, 1, undefined, { waitThroughRecovery: true })).toBe(true);
-			expect(h.inputs).toHaveLength(2);
-			expect(h.sent(1)).toContain("quota-turn");
-		});
-
-		it("renders the quota-requeued batch against the advisor regex values it was prepared under", async () => {
-			// Rendering after the seen-state clear would mint a friendly prefix that collides
-			// with a previously delivered replace-regex value.
-			const obfuscator = new SecretObfuscator([
-				{ type: "plain", content: "OTHERSECRET", friendlyName: "TOKABC123" },
-				{ type: "regex", content: "tok_[a-z0-9]+", mode: "replace" },
-			]);
-			const obfuscate = vi.spyOn(obfuscator, "obfuscate");
-			const { h } = quotaAdvisor(call => (call === 2 ? "insufficient_quota: rate limit exceeded" : undefined), {
-				obfuscator,
-			});
-			h.messages.splice(0, 1, user("first tok_abc123"));
-			await h.review();
-			obfuscate.mockClear();
-			h.turn("then OTHERSECRET");
-			await settleUntil(() => h.runtime.quotaExhausted && h.inputs.length === 2);
-
-			const rendered = obfuscate.mock.results.flatMap(result =>
-				result.type === "return" && typeof result.value === "string" ? [result.value] : [],
-			);
-			const requeued = rendered.findLast(text => obfuscator.deobfuscate(text).includes("then OTHERSECRET"));
-			expect(requeued).toBeDefined();
-			expect(requeued).not.toContain("OTHERSECRET");
-			expect(requeued).not.toContain("TOKABC123_");
-			expect(h.sent()).not.toContain("TOKABC123_");
-			h.runtime.dispose();
-		});
-
-		it.each([
-			["retries once on a switched sibling credential", [QUOTA_ERROR], [true], 2, 1],
-			[
-				"keeps rotating while another credential is available",
-				["429 Too Many Requests: quota exceeded", "429 Too Many Requests: quota exceeded"],
-				[true],
-				3,
-				2,
-			],
-			[
-				"takes the generic path when the switched retry hits a non-quota error",
-				[QUOTA_ERROR, "ECONNRESET: socket hang up"],
-				[true, undefined],
-				3,
-				2,
-			],
-		])("%s", async (_label, errors, answers, prompts, hookCalls) => {
-			const switches = scriptedSwitches(...answers);
-			const { h, quotaNotified } = quotaAdvisor(call => errors[call - 1], { onTurnError: switches.onTurnError });
-			h.turn();
-			await settleUntil(() => h.inputs.length === prompts && h.runtime.backlog === 0);
-			expect(switches.errors).toHaveLength(hookCalls);
-			expect(h.runtime.quotaExhausted).toBe(false);
-			expect(quotaNotified()).toBe(0);
-		});
-
-		it.each([
-			["when onTurnError finds no sibling", () => QUOTA_ERROR, [false], 1, 1],
-			[
-				"and marks the sibling when the switched retry hits a second quota error",
-				(call: number) => (call === 1 ? QUOTA_ERROR : "429 Too Many Requests: quota exceeded"),
-				[true, undefined],
-				2,
-				2,
-			],
-		])("pauses on quota %s", async (_label, failure, answers, prompts, hookCalls) => {
-			const switches = scriptedSwitches(...answers);
-			const { h, quotaNotified } = quotaAdvisor(failure, { onTurnError: switches.onTurnError });
-			h.turn();
-			await settleUntil(() => h.runtime.quotaExhausted && quotaNotified() === 1);
-			expect(h.inputs).toHaveLength(prompts);
-			expect(switches.errors).toHaveLength(hookCalls);
-		});
-
-		it("requeues when a switched retry produces no assistant response", async () => {
-			const switches = scriptedSwitches(true, false);
-			const h = advisorHarness({
-				messages: ["quota-turn"],
-				retryDelayMs: 0,
-				rollback: true,
-				prompt: (input, h) => {
-					if (h.inputs.length === 1) throw new Error("insufficient_quota");
-					if (h.inputs.length === 2) h.agent.state.messages.push(user(promptText(input)));
-				},
-				host: { onTurnError: switches.onTurnError },
-			});
-			h.turn();
-			await settleUntil(() => h.inputs.length >= 3 && h.runtime.backlog === 0);
-			expect(h.inputs).toHaveLength(3);
-			expect(switches.errors).toHaveLength(2);
+			expect(h.inputs).toHaveLength(1);
+			h.turn("fresh update");
+			await settleUntil(() => h.inputs.length === 2 && h.runtime.backlog === 0);
+			expect(h.sent(1)).toContain("fresh update");
 		});
 
 		it("drops stale quota handling when reset happens during onTurnError", async () => {
@@ -3154,7 +2952,7 @@ describe("advisor", () => {
 
 		it("aborts the active recovery hook when disposed", async () => {
 			const entered = Promise.withResolvers<AbortSignal>();
-			const { h } = quotaAdvisor(() => "provider failure", {
+			const { h } = quotaAdvisor(() => "503 unavailable", {
 				onTurnError: (_error, _failed, signal) => {
 					entered.resolve(signal);
 					return awaitAbort(signal);

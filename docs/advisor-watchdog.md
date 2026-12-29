@@ -49,7 +49,7 @@ Without an effort suffix, advisors request `medium`, clamped to the model's supp
 
 ### Backup reviewer
 
-When the advisor's model fails (outage, rate limit, unreachable endpoint), the advisor switches to the next model in its `retry.fallbackChains` entry and retries the same review. Key the chain on the `advisor` role, or on the advisor's exact model selector:
+顾问遇到临时服务故障时，可按 `retry.fallbackChains` 切换模型。按 `advisor` 角色或顾问的完整模型名配置：
 
 ```yaml
 modelRoles:
@@ -62,13 +62,11 @@ retry:
          - google-vertex/gemini-3-pro
 ```
 
-This follows the same rules as the primary's fallback: `retry.enabled` and `retry.modelFallback` must be on, candidates still cooling down, without credentials, or incompatible with native advisor history are skipped, and `retry.fallbackRevertPolicy: cooldown-expiry` returns the advisor to its primary model once the cooldown ends. Credential rotation is attempted before switching models, at most once per sibling account for a failing review. Short usage-limit blocks can instead be waited out within `retry.maxDelayMs` and the retry budget; longer/exhausted blocks pause the advisor.
-
-A classifier refusal by the advisor's primary model (for example Anthropic's `Refusal (cyber)`) is treated as a judgment of the reviewed content rather than a model failure: it puts no cooldown on that model and pins the advisor to its fallback. The pin lasts until a compaction (the session's or the advisor's own), a handoff, or a new conversation replaces that content; the next review then retries the primary under `retry.fallbackRevertPolicy`. A fallback model that refuses is skipped with the usual cooldown and does not pin, so a primary that only failed for another reason still returns once its cooldown ends.
+启用 `retry.enabled` 和 `retry.modelFallback` 后，顾问会跳过仍在冷却、没有凭据或无法回放当前历史的备用模型。`retry.fallbackRevertPolicy: cooldown-expiry` 让顾问在冷却期结束后回到原模型。拒答、服务商拦截或额度耗尽时，不换模型、不重发。
 
 `tier.advisor` controls service tier for all advisors. It defaults to `none` (standard processing); `inherit` follows the primary's live per-family tier, including `/fast` changes. Concrete values (`auto`, `default`, `flex`, `scale`, `priority`, `ultrafast`) are applied only when the advisor model's provider family supports them.
 
-`retry.fallbackOn` also decides which advisor failures may switch models: under `usage-limit` only a usage limit walks the chain, and any other failure stays on the advisor's own model with its usual retries before the review is dropped; under `except-usage-limit` a usage limit rotates credentials, waits, or pauses the advisor instead of switching.
+`retry.fallbackOn: usage-limit` 不允许临时故障切换模型，因此在这个设置下顾问不会使用备用模型。
 
 ### Default advisor settings
 
@@ -242,9 +240,9 @@ advisors:
      syncBacklog: strict
 ```
 
-Advisor failures do not permanently stall the primary. The host first attempts its credential/fallback recovery. Retriable failures are attempted up to three times before that backlog is dropped; three dropped-backlog cycles halt the runtime until an explicit reset, and a permanent request rejection can halt it after one cycle.
+顾问失败后，主模型不再等它。顾问的意见会注明来源，主模型可自行判断是否采纳。拒答、服务商拦截、额度耗尽、超时或其他失败会在对话中显示原因，不送入主模型。连续相同的原因只显示一次。顾问正常静默时不显示；只返回文字而未提交意见时，不推断为拒答。
 
-A quota/usage-limit failure that cannot recover through credential rotation, model fallback, or a bounded cooldown wait pauses the advisor and retains the failed batch. If a credential for the advisor's current provider and model becomes available, the advisor retries the batch without clearing its transcript. That can happen when a usable credential is added, an existing block is cleared, or a block with known provider timing expires. Unrelated credential changes and guessed backoff deadlines do not restart a paused advisor.
+额度耗尽时顾问暂停。可用凭据恢复后，顾问可以审阅新任务，不会自动重发失败的请求。临时故障可以重试；常规重试连续失败三次会放弃当批审阅。连续放弃三批或遇到永久性请求错误时，顾问可能停用，直到重置。
 
 A runtime reset or rebuild still clears the pause: compaction, dropping images, a shake, a session switch or new session, an `/advisor` rebuild, a configuration reload, or a restart. Tool-output pruning does not clear it. The primary's catch-up waiters (`advisor.syncBacklog`) are released as soon as an advisor is failing; only the headless shutdown drain waits through active recovery.
 

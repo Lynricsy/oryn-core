@@ -1293,7 +1293,7 @@ describe("agentLoop with AgentMessage", () => {
 				label: "queued advisor steering",
 				message: advisorMessage,
 				source: "system" as const,
-				wording: "Skipped due to pending system advisory",
+				wording: "Skipped due to pending advisory",
 			},
 		])(
 			"aborts a later interruptible call waiting on an earlier one for $label",

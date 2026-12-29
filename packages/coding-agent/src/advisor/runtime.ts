@@ -51,6 +51,8 @@ export interface AdvisorAgent {
 	readonly state: { messages: AgentMessage[]; error?: string };
 }
 
+type AdvisorFailure = "refusal" | "blocked" | "timeout" | "error";
+
 export interface AdvisorRuntimeHost {
 	/** Live primary transcript (use `agent.state.messages`). */
 	snapshotMessages(): AgentMessage[];
@@ -84,9 +86,7 @@ export interface AdvisorRuntimeHost {
 	 */
 	beginAdvisorUpdate?(inProgress: boolean): void;
 	/**
-	 * Called with the error of every failed advisor turn, before the retry sleep
-	 * or the dropped-after-3 path. Lets the host apply credential-level remedies
-	 * and configured model fallback that the advisor loop cannot perform itself.
+	 * 临时故障交给宿主尝试回退；额度耗尽只登记，不能重发。
 	 * Return `true` after switching models so the same clean batch is retried
 	 * immediately with a fresh failure budget. `failedMessages` contains the
 	 * failed prompt's appended turns before rollback. Errors thrown here are
@@ -98,17 +98,15 @@ export interface AdvisorRuntimeHost {
 		signal: AbortSignal,
 	): Promise<boolean | undefined> | boolean | undefined;
 	/** Called after a successful advisor turn so the host can finish fallback lifecycle reporting. */
-	onTurnSuccess?(): Promise<void> | void;
+	onTurnSuccess?(textOnly: boolean): Promise<void> | void;
 	/** Called when a failed batch is permanently dropped so replay-only state can be discarded. */
 	onTurnAbandoned?(): void;
 	/** Surface a non-recovering advisor failure to the host UI without adding model-visible context. */
-	notifyFailure?(error: unknown): void;
+	notifyFailure?(error: unknown, reason: AdvisorFailure): void;
 	/** Signal that the advisor paused on a quota/rate-limit after host-level recovery declined. */
 	notifyQuotaExhausted?(): void;
 	/** Watch for an available credential while quota-paused. Return the watcher cleanup. */
 	watchQuotaRecovery?(resume: () => void): () => void;
-	/** Stable identity for the live advisor model. Used to restore full transcript rendering after a model switch. */
-	getModelIdentity?(): string;
 	/** Called once the runtime finishes draining its review backlog (or
 	 *  hard-stops), so the host can repaint UI that reflects whether the
 	 *  advisor is still going to comment on the current yield. */
@@ -330,21 +328,10 @@ export class AdvisorRuntime {
 	#iterationAbort: AbortController | undefined;
 	#backlog = 0;
 	#consecutiveFailures = 0;
-	#failureNotified = false;
+	#failureNotified: AdvisorFailure | "quota" | false = false;
 	/** Consecutive quarantined turns since the last success/reset (issue #6661). */
 	#consecutiveQuarantines = 0;
-	/**
-	 * Model identities this refusal cascade has already tried. The cascade walks
-	 * the fallback chain to exhaustion — that is what the chain is for — but
-	 * visits each model at most once, so a chain whose keys point back at each
-	 * other (A→B, B→A) cannot ping-pong forever. Cleared when a successful or
-	 * terminal turn ends the cascade, or on reset, so a later refusal starts fresh.
-	 */
-	readonly #refusalModelsTried = new Set<string>();
-	readonly #configuredIncludeThinking: boolean;
-	/** Whether primary reasoning is included in advisor deltas for the current model. */
-	#includeThinking: boolean;
-	#modelIdentity: string | undefined;
+	readonly #includeThinking: boolean;
 	/** Completed 3-failure backlog-drop cycles since the last success/reset. */
 	#droppedBacklogs = 0;
 	/**
@@ -383,8 +370,7 @@ export class AdvisorRuntime {
 		private readonly host: AdvisorRuntimeHost,
 		private readonly retryDelayMs = 1000,
 	) {
-		this.#configuredIncludeThinking = host.includeReasoning !== false;
-		this.#includeThinking = this.#configuredIncludeThinking;
+		this.#includeThinking = host.includeReasoning !== false;
 	}
 
 	/**
@@ -408,7 +394,7 @@ export class AdvisorRuntime {
 		return this.#quotaExhausted;
 	}
 	get failureNotified(): boolean {
-		return this.#failureNotified;
+		return this.#failureNotified !== false && this.#failureNotified !== "quota";
 	}
 	/** True after the runtime hard-stopped on repeated or permanent failures. */
 	get halted(): boolean {
@@ -427,7 +413,10 @@ export class AdvisorRuntime {
 			this.disposed ||
 			this.#quotaExhausted ||
 			this.#halted ||
-			(this.#hasReviewed && !this.#busy && this.#backlog === 0 && this.#pending.length === 0)
+			((this.#hasReviewed || this.#failureNotified !== false) &&
+				!this.#busy &&
+				this.#backlog === 0 &&
+				this.#pending.length === 0)
 		);
 	}
 
@@ -796,7 +785,6 @@ export class AdvisorRuntime {
 		this.#failing = false;
 		this.#droppedBacklogs = 0;
 		this.#consecutiveQuarantines = 0;
-		this.#refusalModelsTried.clear();
 		this.#failureNotified = false;
 		this.#resetAdvisorContext(true, true, reason);
 	}
@@ -864,13 +852,6 @@ export class AdvisorRuntime {
 		// transcript so the replay does not resurrect pre-prune tool output.
 		this.#latestMessages = all;
 		logger.debug("advisor delivered prefix rebased", { reason, lastCount: this.#lastCount });
-	}
-
-	#syncModelIdentity(): void {
-		const identity = this.host.getModelIdentity?.();
-		if (identity === undefined || identity === this.#modelIdentity) return;
-		this.#modelIdentity = identity;
-		this.#includeThinking = this.#configuredIncludeThinking;
 	}
 
 	// Candidate 4 (multi-message split): render the Session update as MULTIPLE
@@ -1000,7 +981,9 @@ export class AdvisorRuntime {
 
 	#formatRawDelta(rawMessages: AgentMessage[], wip = false, updateSeenContext = true): string | null {
 		const delta = rawMessages
-			.filter(message => !(message.role === "custom" && message.customType === "advisor"))
+			.filter(
+				message => !(message.role === "custom" && (message.customType === "advisor" || message.excludeFromContext)),
+			)
 			.map(message =>
 				updateSeenContext ? this.#dedupContextMessage(message) : this.#dedupContextMessageReadOnly(message),
 			)
@@ -1381,7 +1364,9 @@ export class AdvisorRuntime {
 		// snapshot across coalescing re-prepares within one in-flight batch.
 		this.#seenContextInFlight ??= [...this.#seenContext];
 		return rawMessages
-			.filter(message => !(message.role === "custom" && message.customType === "advisor"))
+			.filter(
+				message => !(message.role === "custom" && (message.customType === "advisor" || message.excludeFromContext)),
+			)
 			.map(message => this.#dedupContextMessage(message))
 			.map(message => this.host.withImageDescriptions?.(message) ?? message);
 	}
@@ -1395,11 +1380,11 @@ export class AdvisorRuntime {
 		return undefined;
 	}
 
-	#notifyFailureOnce(error: unknown): void {
-		if (this.#failureNotified) return;
-		this.#failureNotified = true;
+	#notifyFailureOnce(error: unknown, reason: AdvisorFailure = "error"): void {
+		if (this.#failureNotified === reason) return;
+		this.#failureNotified = reason;
 		try {
-			this.host.notifyFailure?.(error);
+			this.host.notifyFailure?.(error, reason);
 		} catch (notifyErr) {
 			logger.warn("advisor failure notification failed", { err: String(notifyErr) });
 		}
@@ -1416,9 +1401,7 @@ export class AdvisorRuntime {
 		if (this.#busy || this.#sessionTransitionPaused) return;
 		this.#busy = true;
 		try {
-			this.#syncModelIdentity();
 			while (!this.disposed && !this.#sessionTransitionPaused && this.#pending.length) {
-				this.#syncModelIdentity();
 				let popped: PendingDelta[];
 				if (this.#pending[0]?.overflowRecovery) {
 					const recovery = this.#pending.shift();
@@ -1528,7 +1511,8 @@ export class AdvisorRuntime {
 					// completes the turn. Sessions can legitimately have nothing to advise
 					// on for any number of consecutive turns, so silence is never warned
 					// about (#5216 did, spamming "Advisor unavailable" at quiet models).
-					const turnError = getAdvisorTurnError(this.agent.state.messages.slice(reviewStart()));
+					const review = this.agent.state.messages.slice(reviewStart());
+					const turnError = getAdvisorTurnError(review);
 					if (turnError) throw turnError;
 					success = true;
 					this.#seenContextInFlight = undefined;
@@ -1538,10 +1522,14 @@ export class AdvisorRuntime {
 					this.#failureNotified = false;
 					this.#droppedBacklogs = 0;
 					this.#consecutiveQuarantines = 0;
-					this.#refusalModelsTried.clear();
 					if (this.host.onTurnSuccess) {
 						try {
-							await raceWithSignal(Promise.resolve(this.host.onTurnSuccess()), iterationAbort.signal);
+							// 纯文本可能是拒答，也可能只是说明。只报告可观察的事实，不按措辞猜测或过滤意见。
+							const textOnly =
+								review.some(
+									m => m.role === "assistant" && m.content.some(b => b.type === "text" && b.text.trim()),
+								) && !review.some(m => m.role === "toolResult" && m.toolName === "advise");
+							await raceWithSignal(Promise.resolve(this.host.onTurnSuccess(textOnly)), iterationAbort.signal);
 						} catch (hookErr) {
 							logger.debug("advisor onTurnSuccess hook failed", { err: String(hookErr) });
 						}
@@ -1574,109 +1562,41 @@ export class AdvisorRuntime {
 					const rawErrorId = AIError.classify(err);
 					const terminalFailureId =
 						terminalFailure === undefined ? undefined : AIError.classifyMessage(terminalFailure);
-					const classifierRefusal =
-						(terminalFailure !== undefined && isClassifierRefusal(terminalFailure)) ||
-						(!AIError.is(rawErrorId, AIError.Flag.AccountPolicy) &&
-							AIError.is(rawErrorId, AIError.Flag.ContentBlocked));
+					const failureId = terminalFailureId ?? rawErrorId;
+					const refusal = terminalFailure?.stopDetails?.type === "refusal";
+					const blocked =
+						terminalFailure?.stopDetails?.type === "sensitive" ||
+						AIError.is(failureId, AIError.Flag.ContentBlocked) ||
+						AIError.is(rawErrorId, AIError.Flag.ContentBlocked);
+					const quota = AIError.is(failureId, AIError.Flag.UsageLimit) || AIError.isUsageLimit(err);
 					const contextOverflow =
 						(terminalFailureId !== undefined && AIError.is(terminalFailureId, AIError.Flag.ContextOverflow)) ||
 						AIError.is(rawErrorId, AIError.Flag.ContextOverflow);
-					// A terminal provider failure that is neither retriable nor an
-					// overflow (e.g. a blocked prompt) will fail identically on every
-					// retry — classify it before rollback so the batch is dropped after
-					// one attempt instead of burning the 3-attempt budget (#5468).
-					const terminalFailureRetriable =
-						terminalFailureId === undefined ||
-						AIError.retriable(terminalFailureId) ||
-						AIError.is(terminalFailureId, AIError.Flag.ContextOverflow);
+					const retriable = AIError.is(failureId, AIError.Flag.Transient) && AIError.retriable(failureId);
 					this.#rollbackFailedTurn(failedStart);
 					logger.debug("advisor turn failed", { err: String(err) });
-					if (classifierRefusal) {
-						// Stripping only recovers when it changes what was sent: a batch
-						// without primary reasoning would be resent byte-for-byte and
-						// refused again, so it goes straight to the model fallback.
-						const strippingChangesBatch =
-							this.#includeThinking && this.#renderPreparedDelta(preparedMessages, wip, false) !== renderBatch();
-						this.#includeThinking = false;
-						if (strippingChangesBatch) {
-							// Do NOT advance #seenContext here: the requeued batch is
-							// re-deduped by #prepareBatch on the next drain, so a mutation
-							// now would double-fold first-time primary context into
-							// "(unchanged — still in effect)" on the retry.
-							const strippedBatch = this.#formatRawDelta(rawMessages, wip, false);
-							if (strippedBatch) {
-								this.#pending.unshift({
-									text: strippedBatch,
-									rawMessages,
-									renderRevision: this.#renderRevision,
-									turns: finalTurns,
-									wip,
-									overflowRecovery: recoveringOverflow || undefined,
-								});
-								logger.debug("advisor refusal recovered by stripping primary reasoning");
-								continue;
-							}
-						}
-						// A refusal that outlives the strip is this model's policy call, not
-						// a malformed request, so hand it to the host's model fallback before
-						// declaring the advisor dead. The cascade walks the chain to
-						// exhaustion (the host returns false once candidates run out); the
-						// tried-set only stops a cyclic chain from revisiting a model. The
-						// primary turn-recovery path already allows fallback on refusals.
-						const refusalModel = this.host.getModelIdentity?.() ?? this.#modelIdentity ?? "";
-						let refusalRecovered = false;
-						try {
-							if (!this.#refusalModelsTried.has(refusalModel)) {
-								this.#refusalModelsTried.add(refusalModel);
-								refusalRecovered =
-									(await raceWithSignal(
-										Promise.resolve(this.host.onTurnError?.(err, failedMessages, iterationAbort.signal)),
-										iterationAbort.signal,
-									)) === true;
-							} else {
-								logger.debug("advisor refusal chain exhausted", { model: refusalModel });
-							}
-						} catch (hookErr) {
-							logger.debug("advisor onTurnError hook failed after refusal", { err: String(hookErr) });
-						}
-						if (this.#epoch !== epoch) continue;
-						if (this.#sessionTransitionPaused) {
-							this.#pending.unshift(...popped);
-							continue;
-						}
-						if (refusalRecovered) {
-							this.#consecutiveFailures = 0;
-							this.#failureNotified = false;
-							this.#pending.unshift({
-								text: batch(),
-								rawMessages,
-								renderRevision: this.#renderRevision,
-								turns: finalTurns,
-								wip,
-								overflowRecovery: recoveringOverflow || undefined,
-							});
-							logger.debug("advisor refusal recovered by model fallback");
-							continue;
-						}
-						// The batch is terminal, so the next primary update is a new
-						// refusal cascade and must be allowed to try the chain again.
-						this.#refusalModelsTried.clear();
-						this.#notifyFailureOnce(err);
+					// 拒答和拦截到此为止：不删推理重发、不换模型，也不把错误正文当意见。
+					if (refusal || blocked) {
+						this.#notifyFailureOnce(err, refusal ? "refusal" : "blocked");
 						this.#notifyTurnAbandoned();
+						this.#consecutiveFailures = 0;
 						this.#clearSeenContext();
 						this.#backlog = Math.max(0, this.#backlog - finalTurns);
 						this.#notifyWaiters();
 						continue;
 					}
 					let recovered = false;
-					try {
-						recovered =
-							(await raceWithSignal(
-								Promise.resolve(this.host.onTurnError?.(err, failedMessages, iterationAbort.signal)),
-								iterationAbort.signal,
-							)) === true;
-					} catch (hookErr) {
-						logger.debug("advisor onTurnError hook failed", { err: String(hookErr) });
+					// 只有临时故障可进入回退链；额度错误仅通知宿主登记暂停。
+					if (retriable || quota) {
+						try {
+							recovered =
+								(await raceWithSignal(
+									Promise.resolve(this.host.onTurnError?.(err, failedMessages, iterationAbort.signal)),
+									iterationAbort.signal,
+								)) === true;
+						} catch (hookErr) {
+							logger.debug("advisor onTurnError hook failed", { err: String(hookErr) });
+						}
 					}
 					if (this.#sessionTransitionPaused) {
 						this.#pending.unshift(...popped);
@@ -1706,9 +1626,8 @@ export class AdvisorRuntime {
 					}
 					// Epoch guard after the async error hook.
 					if (this.#epoch !== epoch) continue;
-					if (recovered) {
+					if (recovered && retriable && !quota) {
 						this.#consecutiveFailures = 0;
-						this.#failureNotified = false;
 						this.#pending.unshift({
 							text: batch(),
 							rawMessages,
@@ -1719,23 +1638,13 @@ export class AdvisorRuntime {
 						});
 						continue;
 					}
-					if (AIError.isUsageLimit(err)) {
-						// Host recovery declined. Keep the failed review queued without
-						// spending more retries until a credential can serve it.
-						logger.warn("advisor quota exhausted", { err: String(err) });
+					if (quota) {
+						// 额度恢复只允许处理新任务，不重放失败的请求。
 						this.#quotaExhausted = true;
 						this.#consecutiveFailures = 0;
-						this.#failureNotified = false;
-						// Rollback restored the pre-turn dedup state. Preserve it and the
-						// advisor transcript for the retry, just as for immediate recovery.
-						this.#pending.unshift({
-							text: batch(),
-							rawMessages,
-							renderRevision: this.#renderRevision,
-							turns: finalTurns,
-							wip,
-							overflowRecovery: recoveringOverflow || undefined,
-						});
+						this.#notifyTurnAbandoned();
+						this.#backlog = Math.max(0, this.#backlog - finalTurns);
+						this.#clearSeenContext();
 						this.#wakeAllWaiters();
 						try {
 							this.#watchQuotaRecovery(epoch);
@@ -1743,15 +1652,17 @@ export class AdvisorRuntime {
 							logger.warn("advisor quota recovery watcher failed", { err: String(watchErr) });
 						}
 						try {
-							this.host.notifyQuotaExhausted?.();
+							if (this.#failureNotified !== "quota") this.host.notifyQuotaExhausted?.();
+							this.#failureNotified = "quota";
 						} catch (notifyErr) {
 							logger.warn("advisor quota notification failed", { err: String(notifyErr) });
 						}
 						break;
 					}
-					if (!terminalFailureRetriable) {
+					const reason = AIError.is(failureId, AIError.Flag.Timeout) ? "timeout" : "error";
+					if (!retriable && !contextOverflow) {
 						logger.warn("advisor terminal failure is non-retriable; dropping bounded batch");
-						this.#notifyFailureOnce(err);
+						this.#notifyFailureOnce(err, reason);
 						this.#notifyTurnAbandoned();
 						this.#consecutiveFailures = 0;
 						// The dropped batch may carry primary-context we never delivered; drop
@@ -1791,7 +1702,7 @@ export class AdvisorRuntime {
 						this.#consecutiveFailures++;
 						if (this.#consecutiveFailures >= 3) {
 							logger.warn("advisor failed consecutively 3 times; dropping backlog to prevent stall");
-							this.#notifyFailureOnce(err);
+							this.#notifyFailureOnce(err, reason);
 							this.#notifyTurnAbandoned();
 							this.#consecutiveFailures = 0;
 							// The dropped batch may carry primary-context we never delivered; drop
@@ -1834,11 +1745,7 @@ export class AdvisorRuntime {
 			this.#iterationAbort = undefined;
 			this.#busy = false;
 			this.#collecting = false;
-			// Notify on EVERY path that lands the runtime in the yielded state —
-			// not just an empty backlog. The quota branch requeues the failed
-			// batch (backlog/pending stay non-empty) yet `yielded` is true via
-			// the quota latch, and the eye must close without waiting for an
-			// unrelated repaint. Same for halt.
+			// 暂停和终止也要通知等待方，不能依赖下一次重绘。
 			if (!this.disposed && this.yielded) {
 				try {
 					this.host.notifyIdle?.();
@@ -1848,16 +1755,6 @@ export class AdvisorRuntime {
 			}
 		}
 	}
-}
-
-/** Mirrors turn recovery's refusal classification without treating account eligibility as a model refusal. */
-export function isClassifierRefusal(message: AssistantMessage): boolean {
-	if (message.stopReason !== "error") return false;
-	const id = AIError.classifyMessage(message);
-	if (AIError.is(id, AIError.Flag.AccountPolicy)) return false;
-	const stopType = message.stopDetails?.type;
-	if (stopType === "refusal" || stopType === "sensitive") return true;
-	return AIError.is(id, AIError.Flag.ContentBlocked);
 }
 
 /**

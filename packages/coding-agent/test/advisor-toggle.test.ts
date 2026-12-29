@@ -872,7 +872,7 @@ describe("AgentSession advisor toggle", () => {
 		return { live, mock, advisorAgent, quotaError, yielded: yielded.promise };
 	}
 
-	it("retries an advisor after a short authoritative usage-limit block", async () => {
+	it("does not retry a quota error even with a short authoritative reset time", async () => {
 		const { live, advisorAgent, quotaError, yielded } = quotaSession([{ content: ["primary complete"] }], {
 			"retry.enabled": true,
 			"retry.baseDelayMs": 0,
@@ -896,8 +896,8 @@ describe("AgentSession advisor toggle", () => {
 		await yielded;
 
 		expect(markUsageLimitReached).toHaveBeenCalledTimes(1);
-		expect(prompt).toHaveBeenCalledTimes(2);
-		expect(live.getAdvisorStatusOverview().advisors[0]).toMatchObject({ status: "running", yielded: true });
+		expect(prompt).toHaveBeenCalledTimes(1);
+		expect(live.getAdvisorStatusOverview().advisors[0]).toMatchObject({ status: "quota_exhausted", yielded: true });
 	});
 
 	it("marks structurally classified advisor usage limits", async () => {
@@ -920,12 +920,12 @@ describe("AgentSession advisor toggle", () => {
 		expect(markUsageLimitReached.mock.calls[0]?.[0]).toBe(model.provider);
 		const quotaStatus = live.getAdvisorStatusOverview().advisors[0];
 		expect(quotaStatus).toMatchObject({ yielded: true });
-		expect(quotaStatus?.backlog).toBeGreaterThan(0);
+		expect(quotaStatus?.backlog).toBe(0);
 		// A quota-paused runtime cannot accept work: the streaming mask must not reopen its eye.
 		live.agent.state.isStreaming = true;
 		expect(live.getAdvisorStatusOverview().advisors[0]?.yielded).toBe(true);
 		live.agent.state.isStreaming = false;
-		// Repaint contract: advisor_yielded fires even though the failed batch stays requeued.
+		// 额度暂停也要通知主线程顾问已结束本轮。
 		await yielded;
 
 		const adviseTool = advisorAgent.state.tools.find(tool => tool.name === "advise");
@@ -998,11 +998,11 @@ describe("AgentSession advisor toggle", () => {
 		yielded = nextAdvisorYield(live);
 		await live.prompt("Review queued by quota failure");
 		await yielded;
-		expect(live.getAdvisorStatusOverview().advisors[0]).toMatchObject({ status: "quota_exhausted", backlog: 1 });
+		expect(live.getAdvisorStatusOverview().advisors[0]).toMatchObject({ status: "quota_exhausted", backlog: 0 });
 		return { live, reviewer };
 	}
 
-	it("replays the failed advisor review with a new usable credential, not an unrelated or still-blocked change", async () => {
+	it("resumes for new work with a new usable credential, not an unrelated or still-blocked change", async () => {
 		const authPath = tempDir.join("quota-auth.db");
 		const auth = await AuthStorage.create(authPath);
 		const peer = await AuthStorage.create(authPath);
@@ -1021,12 +1021,16 @@ describe("AgentSession advisor toggle", () => {
 				blockedUntilMs: Date.now() + 24 * 60 * 60_000,
 			});
 			await auth.credentials.poll();
-			expect(live.getAdvisorStatusOverview().advisors[0]).toMatchObject({ status: "quota_exhausted", backlog: 1 });
+			expect(live.getAdvisorStatusOverview().advisors[0]).toMatchObject({ status: "quota_exhausted", backlog: 0 });
 			expect(reviewer.calls).toHaveLength(2);
 
 			const yielded = nextAdvisorYield(live);
 			await auth.credentials.upsert(provider, { type: "api_key", key: "new-key", source: "login" });
 			await yielded;
+			expect(reviewer.calls).toHaveLength(2);
+			const reviewed = nextAdvisorYield(live);
+			await live.prompt("New work after quota recovery");
+			await reviewed;
 			expect(await Promise.all(reviewer.calls.map(call => resolveApiKeyOnce(call.options?.apiKey)))).toEqual([
 				"old-key",
 				"old-key",
@@ -1034,7 +1038,7 @@ describe("AgentSession advisor toggle", () => {
 			]);
 			const resumed = JSON.stringify(reviewer.calls[2]?.context.messages);
 			expect(resumed).toContain("Prior advisor review");
-			expect(resumed).toContain("Review queued by quota failure");
+			expect(resumed).toContain("New work after quota recovery");
 			expect(resumed).not.toContain("monthly quota exhausted");
 			expect(live.getAdvisorStatusOverview().advisors[0]).toMatchObject({ status: "running", backlog: 0 });
 			await live.dispose();
@@ -1063,7 +1067,7 @@ describe("AgentSession advisor toggle", () => {
 		return { alarm: alarm.promise, cooldownMs, deadline: now + cooldownMs };
 	}
 
-	it("retries a latched review when its recorded usage block expires, without a credential change", async () => {
+	it("resumes after a timed quota block without replaying the failed review", async () => {
 		const auth = createInMemoryAuthStorage();
 		const { alarm, cooldownMs, deadline } = quotaClock();
 		try {
@@ -1072,13 +1076,12 @@ describe("AgentSession advisor toggle", () => {
 
 			const expire = await alarm;
 			setSystemTime(deadline - 1);
-			expect(live.getAdvisorStatusOverview().advisors[0]).toMatchObject({ status: "quota_exhausted", backlog: 1 });
+			expect(live.getAdvisorStatusOverview().advisors[0]).toMatchObject({ status: "quota_exhausted", backlog: 0 });
 			expect(reviewer.calls).toHaveLength(2);
 			setSystemTime(deadline);
 			expire();
 			await yielded;
-			expect(reviewer.calls).toHaveLength(3);
-			expect(await resolveApiKeyOnce(reviewer.calls[2]!.options?.apiKey)).toBe("old-key");
+			expect(reviewer.calls).toHaveLength(2);
 			expect(live.getAdvisorStatusOverview().advisors[0]).toMatchObject({ status: "running", backlog: 0 });
 			await live.dispose();
 		} finally {

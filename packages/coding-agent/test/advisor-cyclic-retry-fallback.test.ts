@@ -8,11 +8,15 @@ import { FLASH, MINI, SONNET, sel, turn, useRetryFallbackHarness } from "./helpe
 const h = useRetryFallbackHarness();
 afterEach(() => vi.restoreAllMocks());
 
-/** Resolves on the first advisor failure notice (the dropped-after-3-strikes signal). */
+/** 等待顾问用尽临时错误重试次数后写入的展示记录。 */
 function advisorGaveUp(session: { subscribe(listener: (event: AgentSessionEvent) => void): void }) {
 	const { promise, resolve } = Promise.withResolvers<AgentSessionEvent>();
 	session.subscribe(event => {
-		if (event.type === "notice" && event.source === "advisor" && event.message.includes("unavailable")) {
+		if (
+			event.type === "message_end" &&
+			event.message.role === "custom" &&
+			event.message.customType === "advisor-status"
+		) {
 			resolve(event);
 		}
 	});
@@ -59,14 +63,7 @@ it("drops a failing advisor batch whose fallback chains point back at each other
 	expect(requests).toEqual([SONNET, MINI, MINI, MINI, MINI]);
 }, 20_000);
 
-/**
- * Contract: a fallback hop that recovers by credential rotation keeps the
- * rest of its chain reachable. When the primary's cooldown expires mid-batch
- * the drain-time restore must not put the already-tried primary back, and the
- * runtime's error recovery must still run so the chain can advance to the
- * entry after the fallback instead of dropping the batch.
- */
-it("still reaches later chain entries after a credential switch on the fallback", async () => {
+it("额度耗尽时即使配置了备用账号和循环回退链也不重发", async () => {
 	let now = Date.now();
 	vi.spyOn(Date, "now").mockImplementation(() => now);
 	mockSchedulerWaitWithClock();
@@ -78,8 +75,6 @@ it("still reaches later chain entries after a credential switch on the fallback"
 		{ type: "api_key", key: "anthropic-key-2" },
 	]);
 	const { session } = h.fallback({
-		// Advisor chain: primary -> MINI -> FLASH. MINI's own chain names the
-		// primary back, but the chain walk must still reach FLASH.
 		chains: { advisor: [MINI, FLASH], [MINI]: [SONNET] },
 		roles: { advisor: SONNET },
 		settings: {
@@ -94,21 +89,11 @@ it("still reaches later chain entries after a credential switch on the fallback"
 				requests.push(sel(model));
 				// Let the failed model's 1ms cooldown expire before the retry.
 				now += 1_000;
-				if (sel(model) === FLASH) {
-					advisorMock.push({ content: ["advisor ok"] });
-				} else {
-					advisorMock.push({
-						throw: "429 account rate limit exceeded retry-after-ms=1",
-					});
-				}
+				advisorMock.push({ throw: "429 insufficient_quota: quota exceeded" });
 				return advisorMock.stream(model, context, options);
 			},
 		},
 	});
-	// The fallback's usage-limit mark reports a free sibling account, so
-	// recovery rotates credentials instead of waiting out the block.
-	// `retryAtMs` makes the sibling switch observable: without it the
-	// rotation falls through to the chain walk, not a credential retry.
 	vi.spyOn(hAuth.limits, "markReached").mockImplementation(async () => ({
 		switched: true,
 		blockedUntilMs: now + 1_000,
@@ -116,15 +101,9 @@ it("still reaches later chain entries after a credential switch on the fallback"
 		retryAtMs: now + 1_000,
 	}));
 	session.setAdvisorEnabled(true);
-	const fellBack = new Promise<void>(resolve => {
-		session.subscribe(event => {
-			if (event.type === "retry_fallback_succeeded") resolve();
-		});
-	});
-	const turnPromise = turn(session, "trigger the fallback then credential switch");
-	await withTimeout(fellBack, 15_000, "advisor never fell back to the remaining chain entry");
-	await turnPromise;
-	// The credential switch retries the primary once before the chain advances
-	// to MINI and then FLASH; the primary is never restored mid-batch.
-	expect(requests).toEqual([SONNET, SONNET, MINI, FLASH]);
+	const paused = advisorGaveUp(session);
+	await turn(session, "Review one color");
+	await withTimeout(paused, 2000, "advisor never paused");
+	expect(requests).toEqual([SONNET]);
+	expect(session.getAdvisorStatusOverview().advisors[0]?.status).toBe("quota_exhausted");
 }, 20_000);
