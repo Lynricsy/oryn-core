@@ -2515,6 +2515,8 @@ export async function rebindRpcSessionCwd(
 
 /** Startup options for {@link runRpcMode}. */
 export interface RpcModeOptions {
+	/** 只有助手电脑的无会话执行器由外层 computer_bash 负责询问。 */
+	orynComputerExecutor?: boolean;
 	/** `--mode rpc-ui`: route tool UI (e.g. ask) over the protocol, independently of headless extensions. */
 	setToolUIContext?: (uiContext: ExtensionUIContext, hasUI: boolean) => void;
 	/** `--no-ui`: extensions run with `hasUI=false` and no UI frames; tool UI and host-issued login are unaffected. */
@@ -2763,7 +2765,7 @@ export async function runRpcMode(session: AgentSession, options: RpcModeOptions 
 	const wordPredictor = new RpcWordPredictor();
 	const btw = new RpcBtwController(session, output);
 	const composerPredictor = new OrynComposerPredictor(session, output);
-	const orynToolExec = new OrynToolExecutor(session, output);
+	const orynToolExec = new OrynToolExecutor(session, output, options.orynComputerExecutor === true);
 	const orynCommandDedupe = new OrynCommandDedupe();
 	const orynSubagentSteers = new OrynSubagentSteers();
 	const composerPrediction = new RpcComposerPrediction(session, output);

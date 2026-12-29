@@ -2752,6 +2752,11 @@ export async function runRootCommand(
 			logger.endTiming();
 			await runRpcMode(session, {
 				setToolUIContext: mode === "rpc-ui" ? setToolUIContext : undefined,
+				// orbd 只给专属电脑执行器传这个覆盖层。工作线程是 rpc-ui，不从 RPC 请求里认委托。
+				orynComputerExecutor:
+					mode === "rpc" &&
+					parsedArgs.noSession === true &&
+					parsedArgs.config?.includes(path.join(home, ".oryn", "core", "computer.yml")) === true,
 				headless: parsedArgs.noUi === true,
 				subagentEventBus,
 				mcpManager,

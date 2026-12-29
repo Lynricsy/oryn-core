@@ -208,6 +208,7 @@ function deletesRemoteBranch(argv: readonly string[], i: number): boolean {
 	}
 	if (argv[i++] !== "push") return false;
 	let deleting = false;
+	let syncRefs = false;
 	let emptySource = false;
 	let options = true;
 	let remote = false;
@@ -218,6 +219,7 @@ function deletesRemoteBranch(argv: readonly string[], i: number): boolean {
 			if (arg === "--") options = false;
 			if (arg === "--dry-run" || /^-[qvufdn]*n/.test(arg)) return false;
 			if (arg === "--delete" || /^-[qvuf]*d/.test(arg)) deleting = true;
+			if (arg === "--prune" || arg === "--mirror") syncRefs = true;
 			if (arg === "--repo" || arg.startsWith("--repo=")) remote = true;
 			if (["-o", "--push-option", "--repo", "--receive-pack", "--exec"].includes(arg)) i++;
 		} else if (!remote) {
@@ -227,7 +229,7 @@ function deletesRemoteBranch(argv: readonly string[], i: number): boolean {
 			if (/^\+?:(?!refs\/tags\/).+/.test(arg)) emptySource = true;
 		}
 	}
-	return (deleting && branch) || emptySource;
+	return syncRefs || (deleting && branch) || emptySource;
 }
 
 // gh api 允许方法写在路径前后。只认分支引用和 Release 本身，不包括标签、附件或回应。
@@ -280,12 +282,32 @@ function criticalGithubArgv(argv: readonly string[], includeBranches: boolean): 
 	if (argv[i] === "-R" || argv[i] === "--repo") i += 2;
 	else if (argv[i]?.startsWith("--repo=")) i++;
 	if (group === "release") return argv[i] === "delete";
-	return (
-		includeBranches &&
-		group === "pr" &&
-		(argv[i] === "merge" || argv[i] === "close") &&
-		(argv.includes("--delete-branch", i + 1) || argv.includes("-d", i + 1))
-	);
+	if (!includeBranches || group !== "pr" || (argv[i] !== "merge" && argv[i] !== "close")) return false;
+	for (i++; i < argv.length; i++) {
+		const arg = argv[i]!;
+		if (arg === "--") break;
+		if (
+			[
+				"-R",
+				"--repo",
+				"-t",
+				"--subject",
+				"-b",
+				"--body",
+				"-F",
+				"--body-file",
+				"-c",
+				"--comment",
+				"--author-email",
+				"--match-head-commit",
+			].includes(arg)
+		) {
+			i++;
+			continue;
+		}
+		if (arg === "--delete-branch" || arg === "--delete-branch=true" || /^-[smrd]*d[smrd]*$/.test(arg)) return true;
+	}
+	return false;
 }
 
 function criticalGithubCommand(
@@ -1082,7 +1104,17 @@ export class BashTool implements AgentTool<BashToolSchema, BashToolDetails> {
 		}
 		// 电脑执行器没有 UI，宿主侧的 computer_bash 已经问过。只跳过这项新增询问，保留现有拒绝规则。
 		const delegated = ctx && computerBashCommand in ctx && ctx[computerBashCommand] === command;
-		if (!delegated && criticalGithubCommand(command, analysis, false)) return githubDeletePrompt;
+		if (!delegated && criticalGithubCommand(command, analysis, false)) {
+			if ((this.session.taskDepth ?? 0) > 0 && !this.session.hasUI) {
+				return {
+					tier: "exec",
+					policy: "deny",
+					reason:
+						"Deleting a GitHub Release requires approval. This subagent has no approval UI; ask the parent to run the command for the owner to review.",
+				};
+			}
+			return githubDeletePrompt;
+		}
 		const prompted =
 			authorityDecision.kind === "prompt" ? authorityDecision : decision.kind === "prompt" ? decision : undefined;
 		if (prompted) {

@@ -36,10 +36,20 @@ class CliRpc {
 	#waiters: Array<{ match: (frame: Frame) => boolean; resolve: (frame: Frame) => void }> = [];
 	#nextId = 0;
 
-	constructor(root: string) {
+	constructor(root: string, overlay?: string) {
 		const home = path.join(root, "home");
 		this.#child = Bun.spawn(
-			[process.execPath, CLI, "--mode", "rpc", "--no-session", "--no-title", "--no-extensions", "--no-lsp"],
+			[
+				process.execPath,
+				CLI,
+				"--mode",
+				"rpc",
+				"--no-session",
+				"--no-title",
+				"--no-extensions",
+				"--no-lsp",
+				...(overlay ? ["--config", overlay] : []),
+			],
 			{
 				cwd: path.join(root, "work"),
 				env: {
@@ -200,10 +210,26 @@ describe("oryn tool exec over RPC without a model", () => {
 			const gh = path.join(work, "gh");
 			await Bun.write(gh, '#!/bin/sh\nprintf "%s\\n" "$*" >> received\n');
 			await fs.chmod(gh, 0o755);
-			const result = await rpc.call("release-delete", "bash", { command: "./gh release delete sample -y" });
-			expect(result.isError).toBeUndefined();
-			expect(await Bun.file(path.join(work, "received")).text()).toBe("release delete sample -y\n");
+			const args = { command: "./gh release delete sample -y" };
+			const pending = rpc.call("ordinary-rpc", "bash", args);
+			const dialog = await rpc.waitFor(frame => frame.type === "extension_ui_request" && frame.approval === true);
+			expect(dialog.title).toContain("Critical pattern detected");
+			await rpc.send({ type: "oryn_tool_cancel", callId: "ordinary-rpc" });
+			expect((await pending).isError).toBe(true);
+			expect(await Bun.file(path.join(work, "received")).exists()).toBe(false);
+			const overlay = path.join(root, "home", ".oryn", "core", "computer.yml");
+			await Bun.write(overlay, "astGrep: { enabled: true }\n");
+			const computer = new CliRpc(root, overlay);
+			try {
+				await computer.waitFor(frame => frame.type === "ready", 30_000);
+				const result = await computer.call("release-delete", "bash", args);
+				expect(result.isError).toBeUndefined();
+				expect(await Bun.file(path.join(work, "received")).text()).toBe("release delete sample -y\n");
+			} finally {
+				await computer.stop();
+			}
 		},
+		45_000,
 	);
 
 	test("a running bash streams throttled oryn_tool_update frames", async () => {

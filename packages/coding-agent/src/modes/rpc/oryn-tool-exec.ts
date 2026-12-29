@@ -98,7 +98,11 @@ export class OrynToolExecutor {
 	readonly #emit: (frame: OrynToolUpdateFrame) => void;
 	readonly #inflight = new Map<string, AbortController>();
 
-	constructor(session: ExecSession, emit: (frame: OrynToolUpdateFrame) => void) {
+	constructor(
+		session: ExecSession,
+		emit: (frame: OrynToolUpdateFrame) => void,
+		readonly computerExecutor: boolean,
+	) {
 		this.#session = session;
 		this.#emit = emit;
 	}
@@ -142,7 +146,7 @@ export class OrynToolExecutor {
 		);
 		try {
 			const context: AgentToolContext & { [computerBashCommand]?: string } = this.#context(controller);
-			if (tool.name === "bash" && isRecord(args) && typeof args.command === "string") {
+			if (this.computerExecutor && tool.name === "bash" && isRecord(args) && typeof args.command === "string") {
 				context[computerBashCommand] = args.command;
 			}
 			const result = await tool.execute(callId, args, controller.signal, partial => updates.push(partial), context);

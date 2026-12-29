@@ -40,14 +40,16 @@ function tool(
 	return { name, approval, formatApprovalDetails };
 }
 
-function bashToolFor(settings: Settings, resolvedShell = "/bin/bash"): BashTool {
+function bashToolFor(settings: Settings, resolvedShell = "/bin/bash", taskDepth = 0): BashTool {
 	spyOn(settings, "getShellConfig").mockReturnValue({
 		shell: resolvedShell,
 		args: ["-c"],
 		env: {},
 		prefix: undefined,
 	});
-	return new BashTool({ settings } as unknown as ConstructorParameters<typeof BashTool>[0]);
+	return new BashTool({ settings, taskDepth, hasUI: taskDepth === 0 } as unknown as ConstructorParameters<
+		typeof BashTool
+	>[0]);
 }
 
 function createBashTool(settingsOverrides: Overrides = {}, resolvedShell?: string): BashTool {
@@ -375,6 +377,12 @@ describe("bash critical patterns", () => {
 		"git status && 'git' push origin :topic",
 		"pwd; git push origin +:topic",
 		"gh pr merge 15 --merge --delete-branch",
+		"gh pr merge 15 -sd",
+		"gh pr merge 15 -md",
+		"gh pr merge 15 '-rd'",
+		"gh pr merge -ds 15",
+		"git push --prune origin 'refs/heads/*:refs/heads/*'",
+		"git push origin --mirror",
 		"gh pr close -d 15",
 		"gh api -X DELETE 'repos/{owner}/{repo}/git/refs/heads/a/b'",
 		"gh api --method=DELETE repos/a/b/git/refs/heads%2Ftopic",
@@ -419,6 +427,14 @@ describe("bash critical patterns", () => {
 		}
 	});
 
+	it("refuses a headless child release deletion and directs it back to the parent", () => {
+		const child = bashToolFor(Settings.isolated({}), "/bin/bash", 1);
+		const resolved = resolveApproval(child, { command: "gh release delete v1" }, "yolo");
+		expect(resolved.policy).toBe("deny");
+		expect(denyError(resolved, "bash").message).toContain("parent");
+		expect(resolveApproval(child, { command: "git push -d origin feature" }, "yolo").policy).toBe("allow");
+	});
+
 	it("preserves explicit bash deny rules and overrides a matching allow for releases only", () => {
 		const args = { command: "gh release delete v1 -y" };
 		expect(resolveApproval(createBashTool(patterns(["gh *", "deny"])), args, "yolo").policy).toBe("deny");
@@ -434,6 +450,10 @@ describe("bash critical patterns", () => {
 		'git push origin "HEAD:$branch"',
 		"git push origin :",
 		"git push --dry-run --delete origin topic",
+		"git push --prune origin --dry-run",
+		"git push -n --mirror origin",
+		"gh pr merge 15 -s -t 'notes: -md'",
+		"gh pr merge 15 -s --delete-branch=false",
 		"git push origin :refs/tags/v1",
 		"git push --delete origin refs/tags/v1",
 		"git push -o 'note=--delete' origin main",
