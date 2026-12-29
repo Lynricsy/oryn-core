@@ -360,7 +360,7 @@ export async function buildRpcPrDraft(
 		{
 			apiKey: resolved.apiKey,
 			maxTokens: 1500,
-			thinkingProbeSignal: session.sessionManager.thinkingProbeSignal,
+			thinkingProbeScope: session.sessionManager.thinkingProbeScope,
 			reasoning: toReasoningEffort(resolved.thinkingLevel),
 			onThinkingProbeUsage: journalCompletion(session.sessionManager, {
 				purpose: "thinking-probe",

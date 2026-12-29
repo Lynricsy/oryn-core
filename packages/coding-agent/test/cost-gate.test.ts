@@ -548,9 +548,9 @@ describe("cost gate in a running session", () => {
 			const session = await createSession();
 			const output = captureOutput();
 
-			expect(await runPrintMode(session, { mode: "text", initialMessage: "first" })).toBe(
-				PRINT_MODE_COST_CAP_EXIT_CODE,
-			);
+			// 打印模式返回前会销毁会话。先用普通回合留下超额拒绝，再让打印模式复用仍有效的会话。
+			await prompt(session, "first");
+			expect(session.costCapRefusal?.spent).toBe(1.2);
 			cfgSessionMaxCost.override(session.settings, 10);
 			expect(await runPrintMode(session, { mode: "text", initialMessage: "second" })).toBe(0);
 			expect(output.stdout.join("")).toContain("Answer");

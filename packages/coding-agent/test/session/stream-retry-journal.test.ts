@@ -1,5 +1,6 @@
 import { afterEach, expect, it, vi } from "bun:test";
 import * as path from "node:path";
+import { streamSimple } from "@oh-my-pi/pi-ai/stream";
 import { buildModel } from "@oh-my-pi/pi-catalog/build";
 import { Effort } from "@oh-my-pi/pi-catalog/effort";
 import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
@@ -7,8 +8,10 @@ import { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { createAgentSession } from "@oh-my-pi/pi-coding-agent/sdk";
 import { AuthStorage } from "@oh-my-pi/pi-coding-agent/session/auth-storage";
-import { TempDir } from "@oh-my-pi/pi-utils";
-import { asGlobalFetch } from "../helpers/fetch-mock";
+import { journalCompletion } from "@oh-my-pi/pi-coding-agent/session/model-usage-journal";
+import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
+import { TempDir, untilAborted } from "@oh-my-pi/pi-utils";
+import { asGlobalFetch, mockFetch } from "../helpers/fetch-mock";
 import { bareSessionOptions } from "../helpers/session-dirs-3";
 
 /** A Copilot Messages SSE reply: `text` (empty for an empty completion) billed `nano` nano-AIU. */
@@ -40,11 +43,8 @@ function copilotReply(text: string, nano: number): Response {
 
 afterEach(() => vi.restoreAllMocks());
 
-it("records thinking probes as separate usage without replaying their messages in the conversation", async () => {
-	using dir = TempDir.createSync("omp-thinking-journal-");
-	const authStorage = await AuthStorage.create(dir.join("auth.db"));
-	authStorage.keys.setRuntime("probe-relay", "test");
-	const model = buildModel({
+function relayModel() {
+	return buildModel({
 		id: "unlisted-model",
 		name: "Unlisted",
 		provider: "probe-relay",
@@ -55,17 +55,169 @@ it("records thinking probes as separate usage without replaying their messages i
 		maxTokens: 4096,
 		cost: { input: 1, output: 2, cacheRead: 0, cacheWrite: 0 },
 	});
+}
+
+function relayReply(probe: boolean): Response {
+	const chunk = {
+		choices: [{ index: 0, delta: { content: probe ? "391" : "done" }, finish_reason: "stop" }],
+		usage: { prompt_tokens: probe ? 22 : 101, completion_tokens: probe ? 13 : 3 },
+	};
+	return new Response(`data: ${JSON.stringify(chunk)}\n\ndata: [DONE]\n\n`, {
+		headers: { "content-type": "text/event-stream" },
+	});
+}
+
+it("uses a fresh probe subscription when a journal outlives cancellation, without moving its billing owner", async () => {
+	using dir = TempDir.createSync("omp-journal-cancel-");
+	const manager = SessionManager.inMemory();
+	const parentId = manager.appendMessage({ role: "user", content: "first", timestamp: 1 });
+	const journal = journalCompletion(manager, { purpose: "memory" });
+	const options = {
+		...journal?.probe,
+		apiKey: "test",
+		thinkingCapabilityDbPath: dir.join("models.db"),
+		reasoning: Effort.High,
+		fetch: mockFetch((_input, init) => relayReply(String(init?.body).includes("17 times 23"))),
+	};
+	manager.cancelThinkingProbes();
+	manager.appendMessage({ role: "user", content: "next", timestamp: 2 });
+	const result = await streamSimple(relayModel(), { messages: [] }, options).result();
+	expect(result.stopReason).toBe("stop");
+	journal?.(result);
+	const rows = manager.getEntries().flatMap(entry => (entry.type === "model_usage" ? [entry] : []));
+	expect(rows.filter(row => row.purpose === "thinking-probe").map(row => row.parentId)).toEqual(
+		Array(7).fill(parentId),
+	);
+	expect(manager.getUsageStatistics().totalTokens).toBe(349);
+});
+
+it("keeps the formal request usable during probe cooldown even with options prepared before cancellation", async () => {
+	using dir = TempDir.createSync("omp-journal-cooldown-");
+	const manager = SessionManager.inMemory();
+	const journal = journalCompletion(manager, { purpose: "memory" });
+	let probes = 0;
+	const options = {
+		...journal?.probe,
+		apiKey: "test",
+		thinkingCapabilityDbPath: dir.join("models.db"),
+		reasoning: Effort.High,
+		fetch: mockFetch((_input, init) => {
+			if (!String(init?.body).includes("17 times 23")) return relayReply(false);
+			probes++;
+			return Response.json({ error: { message: "rate limited" } }, { status: 429 });
+		}),
+	};
+	const model = relayModel();
+	await streamSimple(model, { messages: [] }, options).result();
+	manager.cancelThinkingProbes();
+	const second = await streamSimple(model, { messages: [] }, options).result();
+	expect(second.content).toMatchObject([{ type: "text", text: "done" }]);
+	expect(probes).toBe(7);
+});
+
+it.each(["close", "seal", "replace"] as const)(
+	"rejects a stale journal after %s without sending its prompt",
+	async action => {
+		using dir = TempDir.createSync("omp-journal-stale-");
+		const manager = SessionManager.inMemory();
+		const journal = journalCompletion(manager, { purpose: "memory" });
+		if (action === "replace") await manager.newSession();
+		else if (action === "seal") manager.seal();
+		else await manager.close();
+		let sent = 0;
+		const request = streamSimple(
+			relayModel(),
+			{ messages: [] },
+			{
+				...journal?.probe,
+				apiKey: "test",
+				thinkingCapabilityDbPath: dir.join("models.db"),
+				reasoning: Effort.High,
+				fetch: mockFetch(() => {
+					sent++;
+					return relayReply(false);
+				}),
+			},
+		);
+		await expect(request.result()).rejects.toThrow();
+		expect(sent).toBe(0);
+	},
+);
+
+it("stopping a main turn closes its probes and an immediate new turn can learn without cooldown", async () => {
+	using dir = TempDir.createSync("omp-stop-probe-");
+	const authStorage = await AuthStorage.create(dir.join("auth.db"));
+	authStorage.keys.setRuntime("probe-relay", "test");
+	const started = Promise.withResolvers<void>();
+	const formal = Promise.withResolvers<AbortSignal>();
+	const gate = Promise.withResolvers<void>();
+	const blocked: AbortSignal[] = [];
+	let next = false;
+	let delivered = 0;
+	vi.spyOn(globalThis, "fetch").mockImplementation(
+		asGlobalFetch(async (input, init) => {
+			if (!String(input).endsWith("/chat/completions")) return new Response(null, { status: 404 });
+			const probe = String(init?.body).includes("17 times 23");
+			if (!next && init?.signal) {
+				if (probe) {
+					blocked.push(init.signal);
+					if (blocked.length === 7) started.resolve();
+				} else {
+					formal.resolve(init.signal);
+				}
+				await untilAborted(init.signal, gate.promise);
+			}
+			if (!probe) delivered++;
+			return relayReply(probe);
+		}),
+	);
+	const { session } = await createAgentSession({
+		...bareSessionOptions(dir.path()),
+		authStorage,
+		modelRegistry: new ModelRegistry(authStorage, dir.join("models.yml")),
+		settings: Settings.isolated({ "compaction.enabled": false }),
+		model: relayModel(),
+		thinkingLevel: Effort.High,
+		cacheWarming: "off",
+		// 首次派发前的异步准备使用真实事件循环，只推进探测的前台等待时钟。
+		onFirstChatDispatch: () => vi.useFakeTimers(),
+	});
+	try {
+		const first = session.prompt("first");
+		await started.promise;
+		vi.advanceTimersByTime(10_000);
+		const active = await formal.promise;
+		vi.useRealTimers();
+		expect(blocked.every(signal => !signal.aborted)).toBe(true);
+		await session.abort();
+		await first;
+		expect(active.aborted).toBe(true);
+		expect(blocked.every(signal => signal.aborted)).toBe(true);
+		expect(delivered).toBe(0);
+		next = true;
+		await session.prompt("next");
+		expect(delivered).toBe(1);
+		const entries = session.sessionManager.getEntries();
+		expect(entries.filter(entry => entry.type === "model_usage" && entry.purpose === "thinking-probe")).toHaveLength(
+			7,
+		);
+	} finally {
+		vi.useRealTimers();
+		gate.resolve();
+		await session.dispose();
+		authStorage.close();
+	}
+});
+
+it("records thinking probes as separate usage without replaying their messages in the conversation", async () => {
+	using dir = TempDir.createSync("omp-thinking-journal-");
+	const authStorage = await AuthStorage.create(dir.join("auth.db"));
+	authStorage.keys.setRuntime("probe-relay", "test");
+	const model = relayModel();
 	vi.spyOn(globalThis, "fetch").mockImplementation(
 		asGlobalFetch((input, init) => {
 			if (!String(input).endsWith("/chat/completions")) return new Response(null, { status: 404 });
-			const probe = String(init?.body).includes("17 times 23");
-			const chunk = {
-				choices: [{ index: 0, delta: { content: probe ? "391" : "done" }, finish_reason: "stop" }],
-				usage: { prompt_tokens: probe ? 22 : 101, completion_tokens: probe ? 13 : 3 },
-			};
-			return new Response(`data: ${JSON.stringify(chunk)}\n\ndata: [DONE]\n\n`, {
-				headers: { "content-type": "text/event-stream" },
-			});
+			return relayReply(String(init?.body).includes("17 times 23"));
 		}),
 	);
 	const { session } = await createAgentSession({

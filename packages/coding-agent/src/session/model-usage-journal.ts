@@ -22,7 +22,7 @@ import type { SessionManager } from "./session-manager";
 
 /** Session journal surface that records off-transcript model calls; journal-only managers omit it. */
 export type ModelUsageLedger = Pick<SessionManager, "appendModelUsage" | "getSessionId" | "getLeafId"> &
-	Partial<Pick<SessionManager, "thinkingProbeSignal">>;
+	Partial<Pick<SessionManager, "thinkingProbeScope">>;
 
 /** Whether `manager` can journal model usage (full session managers can; advisor-local journals cannot). */
 export function isModelUsageLedger(manager: Partial<ModelUsageLedger> | undefined): manager is ModelUsageLedger {
@@ -71,7 +71,7 @@ export interface CompletionJournalOptions {
 export interface CompletionJournal {
 	(message: AssistantMessage, prompt?: string): void;
 	/** 与发起请求共用归属快照，但单独计量，不保存探测内容。 */
-	probe?: Pick<SimpleStreamOptions, "onThinkingProbeUsage" | "thinkingProbeSignal">;
+	probe?: Pick<SimpleStreamOptions, "onThinkingProbeUsage" | "thinkingProbeScope">;
 }
 
 /**
@@ -112,7 +112,7 @@ export function journalCompletion(
 	};
 	return Object.assign(record, {
 		probe: {
-			thinkingProbeSignal: manager.thinkingProbeSignal,
+			thinkingProbeScope: manager.thinkingProbeScope,
 			onThinkingProbeUsage: (message: AssistantMessage) => record(message, undefined, true),
 		},
 	});

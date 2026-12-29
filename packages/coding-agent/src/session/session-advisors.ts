@@ -1590,7 +1590,7 @@ export class SessionAdvisors {
 				const options = {
 					...this.#host.observeProviderLatches(streamOptions ?? {}),
 					onThinkingProbeUsage: this.#advisorProbeJournal(advisorRef),
-					thinkingProbeSignal: this.#advisorProbeSignal(advisorRef),
+					thinkingProbeScope: this.#advisorProbeScope(advisorRef),
 					preferWebsockets: streamOptions?.preferWebsockets ?? this.#host.preferWebsockets(requestModel),
 					cursorRole: streamOptions?.cursorRole ?? ("main" as const),
 				};
@@ -2227,9 +2227,14 @@ export class SessionAdvisors {
 		this.#advisorYieldQueueUnsubscribe = undefined;
 	}
 
-	#advisorProbeSignal(advisor: ActiveAdvisor): AbortSignal {
-		const owner = this.#host.sessionManager.thinkingProbeSignal;
-		return owner ? AbortSignal.any([owner, advisor.probes.signal]) : advisor.probes.signal;
+	#advisorProbeScope(advisor: ActiveAdvisor): SimpleStreamOptions["thinkingProbeScope"] {
+		const owner = this.#host.sessionManager.thinkingProbeScope;
+		return {
+			closed: AbortSignal.any([owner.closed, advisor.probes.signal]),
+			get signal() {
+				return owner.signal;
+			},
+		};
 	}
 
 	#advisorProbeJournal(advisor: ActiveAdvisor): (message: AssistantMessage) => void {
@@ -3080,7 +3085,7 @@ export class SessionAdvisors {
 							const message = await completeSimple(requestModel, requestContext, {
 								...requestOptions,
 								onThinkingProbeUsage: this.#advisorProbeJournal(advisor),
-								thinkingProbeSignal: this.#advisorProbeSignal(advisor),
+								thinkingProbeScope: this.#advisorProbeScope(advisor),
 							});
 							journal?.(message);
 							return message;

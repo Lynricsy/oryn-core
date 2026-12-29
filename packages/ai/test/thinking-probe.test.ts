@@ -407,7 +407,10 @@ describe("thinking probe deadlines", () => {
 		vi.useFakeTimers();
 		try {
 			const a = test.run(undefined, { disableReasoning: true, signal: first.signal });
-			const b = test.run(undefined, { disableReasoning: true, thinkingProbeSignal: second.signal });
+			const b = test.run(undefined, {
+				disableReasoning: true,
+				thinkingProbeScope: { signal: second.signal, closed: new AbortController().signal },
+			});
 			await started.promise;
 			vi.advanceTimersByTime(10_000);
 			await scheduler.yield();

@@ -1126,8 +1126,13 @@ export type ReasoningSummary = "auto" | "concise" | "detailed";
 export interface SimpleStreamOptions extends Omit<StreamOptions, "apiKey"> {
 	/** 仅发起探测的调用方接收每次有用量的探测结果，不并入正式回复。 */
 	onThinkingProbeUsage?: (message: AssistantMessage) => void;
-	/** 后台探测的会话生命周期；正式请求结束时，所属会话仍可取消探测。 */
-	thinkingProbeSignal?: AbortSignal;
+	/** 归属在创建请求时确定；仅在实际订阅探测时读取本轮的 signal。 */
+	thinkingProbeScope?: {
+		/** 停止当前探测，不取消正式请求。 */
+		readonly signal: AbortSignal;
+		/** 会话关闭或切走后，旧请求不再允许发出。 */
+		readonly closed: AbortSignal;
+	};
 	/**
 	 * API key for the request: either a static bearer string, or an
 	 * {@link ApiKeyResolver} that mints/rotates the key across the central

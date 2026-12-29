@@ -9,6 +9,7 @@ import type {
 	Message,
 	MessageAttribution,
 	ServiceTierByFamily,
+	SimpleStreamOptions,
 	TextContent,
 	Usage,
 } from "@oh-my-pi/pi-ai";
@@ -1309,6 +1310,23 @@ export class ForkSourceNotFoundError extends Error {
 	}
 }
 
+/** 一个会话持有一个作用域。日志保留作用域而非某次探测的信号。 */
+class SessionThinkingProbes {
+	readonly owner = new AbortController();
+	readonly closed = this.owner.signal;
+	#current?: AbortController;
+
+	get signal(): AbortSignal {
+		return (this.#current ??= new AbortController()).signal;
+	}
+
+	cancel(): void {
+		const current = this.#current;
+		this.#current = undefined;
+		current?.abort();
+	}
+}
+
 /**
  * Stores and navigates an append-only conversation journal.
  *
@@ -1354,7 +1372,7 @@ export class SessionManager {
 	#recapJournalPath: string | undefined;
 
 	#sessionId = "";
-	#thinkingProbes?: AbortController;
+	#thinkingProbes?: SessionThinkingProbes;
 	/** Ids this conversation had before {@link #moveOffSessionFile} gave it a new one; see {@link continuesSession}. */
 	#movedOffSessionIds: string[] = [];
 	/**
@@ -2799,6 +2817,7 @@ export class SessionManager {
 			this.#storage.ensureDirSync(this.#sessionDir);
 			this.#rememberSessionStorageDir(this.#sessionDir);
 		}
+		this.#replaceThinkingProbeScope();
 		this.#sessionId = options?.sessionId ?? mintSessionId();
 		this.#movedOffSessionIds = [];
 		this.#taskSiblingCandidate = undefined;
@@ -2865,7 +2884,10 @@ export class SessionManager {
 		this.#header = header;
 		this.#entries = entries;
 		this.#cold = undefined;
-		if (header.id !== this.#sessionId) this.#movedOffSessionIds = [];
+		if (header.id !== this.#sessionId) {
+			this.#replaceThinkingProbeScope();
+			this.#movedOffSessionIds = [];
+		}
 		this.#sessionId = header.id;
 		this.#sessionName = header.title;
 		this.#titleSource = header.titleSource;
@@ -3518,6 +3540,7 @@ export class SessionManager {
 		this.#verbatimEntryLines = this.#currentFileEntryLines(oldSessionFile);
 
 		const timestamp = nowIso();
+		this.#replaceThinkingProbeScope();
 		this.#sessionId = mintSessionId();
 		this.#movedOffSessionIds = [];
 		this.#taskSiblingCandidate = undefined;
@@ -4104,7 +4127,7 @@ export class SessionManager {
 	/** Flush, then close the append writer. */
 	async close(): Promise<void> {
 		using _writer = this.#moveWriter.enter();
-		this.cancelThinkingProbes();
+		this.closeThinkingProbes();
 		if (!this.#persist) return;
 		// Closing gives up this process's ownership claims, those that switches in flight hold
 		// included; a later write reclaims the session.
@@ -4180,7 +4203,7 @@ export class SessionManager {
 	seal(): void {
 		if (this.#released) return;
 		this.#released = true;
-		this.cancelThinkingProbes();
+		this.closeThinkingProbes();
 		this.#diskEpoch++;
 	}
 
@@ -4430,14 +4453,20 @@ export class SessionManager {
 		return this.#sessionId;
 	}
 
-	/** 正常回合结束后仍可接收用量；取消、切换或关闭会话时终止旧订阅。 */
-	get thinkingProbeSignal(): AbortSignal {
-		if (this.#released) return AbortSignal.abort();
-		return (this.#thinkingProbes ??= new AbortController()).signal;
+	get thinkingProbeScope(): NonNullable<SimpleStreamOptions["thinkingProbeScope"]> {
+		return (this.#thinkingProbes ??= new SessionThinkingProbes());
 	}
 
 	cancelThinkingProbes(): void {
-		this.#thinkingProbes?.abort();
+		this.#thinkingProbes?.cancel();
+	}
+
+	closeThinkingProbes(): void {
+		(this.#thinkingProbes ??= new SessionThinkingProbes()).owner.abort();
+	}
+
+	#replaceThinkingProbeScope(): void {
+		this.#thinkingProbes?.owner.abort();
 		this.#thinkingProbes = undefined;
 	}
 
@@ -5692,6 +5721,7 @@ export class SessionManager {
 		if (samplingChange && !keptIds.has(samplingChange.id)) {
 			this.#entries.push({ ...samplingChange, parentId, activeLeafId: parentId });
 		}
+		this.#replaceThinkingProbeScope();
 		this.#sessionId = newSessionId;
 		this.#movedOffSessionIds = [];
 		this.#taskSiblingCandidate = undefined;

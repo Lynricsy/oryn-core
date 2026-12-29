@@ -16,7 +16,7 @@ import {
 	type ThinkingProbeFormat,
 	writeThinkingCapability,
 } from "@oh-my-pi/pi-catalog/thinking-capability";
-import { $env, logger, postmortem, untilAborted, withTimeout } from "@oh-my-pi/pi-utils";
+import { $env, logger, postmortem, withTimeout } from "@oh-my-pi/pi-utils";
 import { LRUCache } from "@oh-my-pi/pi-utils/lru";
 import * as AIError from "./error";
 import prompt from "./prompts/thinking-probe.md" with { type: "text" };
@@ -59,6 +59,7 @@ interface ProbeFlight {
 	controller: AbortController;
 	ready: Promise<ThinkingCapability>;
 	done: Promise<ThinkingCapability>;
+	snapshot: () => ThinkingCapability;
 	waiters: number;
 }
 
@@ -468,11 +469,13 @@ async function shareProbe(
 	limit: number | undefined,
 	start: (shared: ProbeOptions) => Promise<ThinkingCapability>,
 ): Promise<ThinkingCapability> {
-	const signal =
-		options.thinkingProbeSignal && options.signal
-			? AbortSignal.any([options.signal, options.thinkingProbeSignal])
-			: (options.thinkingProbeSignal ?? options.signal);
-	signal?.throwIfAborted();
+	const scope = options.thinkingProbeScope;
+	options.signal?.throwIfAborted();
+	scope?.closed.throwIfAborted();
+	const signal = scope
+		? AbortSignal.any(options.signal ? [options.signal, scope.signal, scope.closed] : [scope.signal, scope.closed])
+		: options.signal;
+	if (signal?.aborted) return {};
 	let flight = flights.get(key);
 	if (!flight || flight.controller.signal.aborted) {
 		const controller = new AbortController();
@@ -489,19 +492,28 @@ async function shareProbe(
 			if (flights.get(key)?.controller === controller) flights.delete(key);
 		});
 		const elapsed = new Error("Thinking probe wait elapsed");
+		const snapshot = () => shared.snapshot?.() ?? {};
 		const ready = withTimeout(done, FOREGROUND_WAIT_MS, elapsed).catch(error => {
 			if (error !== elapsed) throw error;
-			return shared.snapshot?.() ?? {};
+			return snapshot();
 		});
-		flight = { controller, ready, done, waiters: 0 };
+		flight = { controller, ready, done, snapshot, waiters: 0 };
 		flights.set(key, flight);
 	}
 	// 十秒只放行正式请求，不释放后台订阅。最后一个调用方中断时才取消共用的探测。
 	flight.waiters++;
-	const subscription = untilAborted(signal, flight.done).finally(() => {
+	if (!signal) return flight.ready;
+	const detached = Promise.withResolvers<ThinkingCapability>();
+	const leave = () => {
+		// 同步移除订阅：紧接着的新请求不能加入已经没人使用的旧探测。
 		if (--flight.waiters === 0) flight.controller.abort();
-	});
-	return Promise.race([flight.ready, subscription]);
+		// 调用方自己停止或所属会话失效由 dispatchLearned 把关。仅探测被取消时照常发请求。
+		detached.resolve(flight.snapshot());
+	};
+	signal.addEventListener("abort", leave, { once: true });
+	const cleanup = () => signal.removeEventListener("abort", leave);
+	void flight.done.then(cleanup, cleanup);
+	return Promise.race([flight.ready, detached.promise]);
 }
 
 async function learnEnable<TApi extends Api>(
@@ -579,7 +591,7 @@ function dispatchLearned<TApi extends Api>(
 		try {
 			const learned = await learning();
 			options.signal?.throwIfAborted();
-			options.thinkingProbeSignal?.throwIfAborted();
+			options.thinkingProbeScope?.closed.throwIfAborted();
 			const inner = run(learned, context, {
 				...options,
 				reasoning: options.disableReasoning
@@ -612,6 +624,12 @@ export function withProbedThinking<TApi extends Api>(
 	run: RunRequest<TApi>,
 	limit?: number,
 ): AssistantMessageEventStream {
+	const closed = options.thinkingProbeScope?.closed;
+	if (closed?.aborted) {
+		const stream = new AssistantMessageEventStream();
+		stream.fail(closed.reason);
+		return stream;
+	}
 	const thinking = model.thinking;
 	if (!thinking || model.transport === "pi-native") return run(model, context, options);
 	const dbPath = options.thinkingCapabilityDbPath;
