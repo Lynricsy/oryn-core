@@ -52,7 +52,9 @@ You are responsible for the code, regardless of who or what generated it.
 
 ## Pull request requirements
 
-Every pull request body **MUST include at least one sentence written by you, in
+向 `Lynricsy/oryn-core` 提 PR 时，正文须说明改了什么、为什么。由 agent 编写的须如实注明，无须贡献者另写一句。下文的本人撰写要求仅适用于向上游 omp 投稿。
+
+For upstream omp, every pull request body **MUST include at least one sentence written by you, in
 your own words**, explaining what changed and why. A generated summary, pasted
 agent transcript, or checklist alone does not satisfy this requirement.
 
@@ -97,5 +99,5 @@ of it—not the volume of generated code. Respond to review feedback yourself,
 and only apply suggestions you have checked.
 
 Pull requests may be closed when they skip required prior discussion, lack the
-human-written explanation, contain unreviewed agent output, or mix unrelated
+required explanation (human-written for upstream omp), contain unreviewed agent output, or mix unrelated
 changes.
