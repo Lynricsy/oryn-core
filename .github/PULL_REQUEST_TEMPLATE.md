@@ -1,6 +1,6 @@
 ## What
 
-<!-- Brief description of the change. Include at least one sentence in your own words explaining what changed and why, as required by CONTRIBUTING.md. -->
+<!-- 说明改动。向 Lynricsy/oryn-core 提交时，由 agent 编写的须在正文注明，无须本人另写一句。向上游 omp 投稿请遵守上游要求。 -->
 
 ## Why
 

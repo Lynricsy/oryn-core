@@ -2,6 +2,8 @@
 
 本仓库是 [Oryn](https://github.com/Lynricsy/Oryn) 的 agent 内核（Oryn Core），运行在 orb 内。它 fork 自 omp（oh-my-pi，MIT），是一个普通仓库（不是 GitHub fork），默认分支 `oryn`。
 
+向本分叉提 PR 时须说明改动和原因，由 agent 编写的在正文如实注明，无须贡献者另写一句；向上游 omp 投稿仍按上游要求执行。
+
 ## 远端
 
 | 远端 | 地址 | 含义 |
