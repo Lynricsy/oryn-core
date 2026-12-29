@@ -15,9 +15,10 @@ import {
 	requiresApproval,
 	resolveApproval,
 	resolveApprovalFromContext,
+	sessionApprovalScope,
 	truncateForPrompt,
 } from "@oh-my-pi/pi-coding-agent/tools/approval";
-import { BashTool } from "@oh-my-pi/pi-coding-agent/tools/bash";
+import { BashTool, computerBashApproval } from "@oh-my-pi/pi-coding-agent/tools/bash";
 import { WriteTool } from "@oh-my-pi/pi-coding-agent/tools/write";
 import * as natives from "@oh-my-pi/pi-natives";
 import { Settings } from "../../src/config/settings";
@@ -39,14 +40,16 @@ function tool(
 	return { name, approval, formatApprovalDetails };
 }
 
-function bashToolFor(settings: Settings, resolvedShell = "/bin/bash"): BashTool {
+function bashToolFor(settings: Settings, resolvedShell = "/bin/bash", taskDepth = 0): BashTool {
 	spyOn(settings, "getShellConfig").mockReturnValue({
 		shell: resolvedShell,
 		args: ["-c"],
 		env: {},
 		prefix: undefined,
 	});
-	return new BashTool({ settings } as unknown as ConstructorParameters<typeof BashTool>[0]);
+	return new BashTool({ settings, taskDepth, hasUI: taskDepth === 0 } as unknown as ConstructorParameters<
+		typeof BashTool
+	>[0]);
 }
 
 function createBashTool(settingsOverrides: Overrides = {}, resolvedShell?: string): BashTool {
@@ -363,6 +366,118 @@ describe("sloppy edit approval", () => {
 });
 
 describe("bash critical patterns", () => {
+	it.each([
+		"git push --delete origin feature",
+		"git -C 'work dir' push origin -d topic",
+		"git -c color.ui=false push origin ':refs/heads/fix/a'",
+		'git push origin ":$branch"',
+		`echo ready && git push origin :"\${branch}"`,
+		'gh api -X DELETE "repos/$owner/$repo/git/refs/heads/$branch"',
+		"env CI=1 git push -qd origin one two",
+		"git status && 'git' push origin :topic",
+		"pwd; git push origin +:topic",
+		"gh pr merge 15 --merge --delete-branch",
+		"gh pr merge 15 -sd",
+		"gh pr merge 15 -md",
+		"gh pr merge 15 '-rd'",
+		"gh pr merge -ds 15",
+		"git push --prune origin 'refs/heads/*:refs/heads/*'",
+		"git push origin --mirror",
+		"gh pr close -d 15",
+		"gh api -X DELETE 'repos/{owner}/{repo}/git/refs/heads/a/b'",
+		"gh api --method=DELETE repos/a/b/git/refs/heads%2Ftopic",
+		"gh api graphql -f 'query=mutation {deleteRef(input:{refId:\"x\"}){clientMutationId}}'",
+	])("only escalates branch deletion on the assistant computer: %s", command => {
+		const args = { command };
+		const bash = createBashTool();
+		expect(resolveApproval(tool("computer_bash", computerBashApproval), args, "yolo")).toMatchObject({
+			policy: "prompt",
+			source: "tool",
+			reason: CRITICAL.reason,
+		});
+		expect(resolveApproval(bash, args, "yolo").policy).toBe("allow");
+		for (const mode of ["write", "always-ask", "always-ask-cached"] as const) {
+			expect(resolveApproval(bash, args, mode)).toMatchObject({ policy: "prompt", source: "mode" });
+			expect(resolveApproval(bash, args, mode, { bash: "allow" }).policy).toBe("allow");
+		}
+	});
+
+	it.each([
+		"gh release delete v1 --yes",
+		"gh release --repo team/project delete v1",
+		"GH_REPO=team/project gh release delete v1",
+		'echo "$(gh release delete v1)"',
+		"gh api -X=DELETE repos/team/project/releases/11",
+		"gh -R org/repo release delete 'v1.0' -y",
+		"gh api /repos/a/b/releases/123 --method DELETE",
+		'gh api -XDELETE "/repos/a/b/releases/$id"',
+		"curl -sS -X DELETE https://api.github.com/repos/a/b/releases/42",
+		"git push --delete origin fix && gh release delete v1",
+		"gh release delete v1; git push origin :fix",
+		"gh pr merge --delete-branch && 'gh' 'release' 'delete' v1",
+		"gh api graphql -f 'query=mutation {deleteRelease(input:{releaseId:\"x\"}){clientMutationId}}'",
+	])("release deletion always needs a per-call approval: %s", command => {
+		for (const subject of [createBashTool(), tool("computer_bash", computerBashApproval)]) {
+			for (const mode of ["yolo", "write", "always-ask-cached"] as const) {
+				const decision = resolveApproval(subject, { command }, mode, { [subject.name]: "allow" });
+				expect(decision).toMatchObject({ policy: "prompt", source: "tool", reason: CRITICAL.reason });
+				expect(sessionApprovalScope(decision, subject.name)).toBeUndefined();
+				expect(resolveApproval(subject, { command }, mode, { [subject.name]: "deny" }).policy).toBe("deny");
+			}
+		}
+	});
+
+	it("refuses a headless child release deletion and directs it back to the parent", () => {
+		const child = bashToolFor(Settings.isolated({}), "/bin/bash", 1);
+		const resolved = resolveApproval(child, { command: "gh release delete v1" }, "yolo");
+		expect(resolved.policy).toBe("deny");
+		expect(denyError(resolved, "bash").message).toContain("parent");
+		expect(resolveApproval(child, { command: "git push -d origin feature" }, "yolo").policy).toBe("allow");
+	});
+
+	it("preserves explicit bash deny rules and overrides a matching allow for releases only", () => {
+		const args = { command: "gh release delete v1 -y" };
+		expect(resolveApproval(createBashTool(patterns(["gh *", "deny"])), args, "yolo").policy).toBe("deny");
+		const bash = createBashTool(patterns(["gh *", "allow"]));
+		expect(resolveApproval(bash, args, "yolo").policy).toBe("prompt");
+		expect(resolveApproval(bash, { command: "gh pr merge --delete-branch" }, "write").policy).toBe("allow");
+	});
+
+	it.each([
+		"git branch -D feature",
+		"git branch -dr origin/topic",
+		"git push origin HEAD:refs/heads/topic",
+		'git push origin "HEAD:$branch"',
+		"git push origin :",
+		"git push --dry-run --delete origin topic",
+		"git push --prune origin --dry-run",
+		"git push -n --mirror origin",
+		"gh pr merge 15 -s -t 'notes: -md'",
+		"gh pr merge 15 -s --delete-branch=false",
+		"git push origin :refs/tags/v1",
+		"git push --delete origin refs/tags/v1",
+		"git push -o 'note=--delete' origin main",
+		"gh release delete-asset v1 file",
+		"gh release view delete",
+		"gh release create v1 --notes 'gh release delete v1'",
+		"gh release edit v1 --title delete",
+		"gh release view v1",
+		"printf 'example: gh release delete v1'",
+		"echo 'example; gh release delete v1'; echo done",
+		"cat <<'END'\ngh release delete v1\nEND",
+		"gh api repos/a/b/releases/1",
+		"gh api -X DELETE repos/a/b/releases/assets/1",
+		"gh api -X DELETE repos/a/b/git/refs/tags/v1",
+		"gh api repos/a/b/releases/1 -f 'body=-X DELETE'",
+		"echo 'git push origin :demo'; echo 'gh release delete v1'",
+		"git status # gh release delete v1",
+		"curl -X DELETE https://example.org/repos/a/b/releases/1",
+	])("does not escalate unrelated or local operations: %s", command => {
+		for (const subject of [createBashTool(), tool("computer_bash", computerBashApproval)]) {
+			expect(resolveApproval(subject, { command }, "yolo").policy).toBe("allow");
+		}
+	});
+
 	it.each([
 		["recursive root removal", ["rm -rf /", "sudo rm -rf /important", "rm -rf -- /"]],
 		["reordered rm flags", ["rm --recursive --force /", "rm --force --recursive /", "rm -v -rf /"]],

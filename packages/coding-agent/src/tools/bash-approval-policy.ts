@@ -254,7 +254,7 @@ const DENO_VALUE_OPTS = new Set([
 	"--env-file",
 ]);
 const FIND_EXEC_FLAGS = new Set(["-exec", "-execdir", "-ok", "-okdir"]);
-const GIT_GLOBAL_VALUE_OPTS = new Set([
+export const GIT_GLOBAL_VALUE_OPTS = new Set([
 	"-C",
 	"--git-dir",
 	"--work-tree",
@@ -310,7 +310,7 @@ export function bashApprovalDialect(shell: string | undefined): "bash" | "zsh" |
 	return ZSH_SHELL_RE.test(shell) ? "zsh" : "bash";
 }
 
-function commandBasename(executable: string): string {
+export function commandBasename(executable: string): string {
 	const base = executable.slice(Math.max(executable.lastIndexOf("/"), executable.lastIndexOf("\\")) + 1);
 	return base.replace(/\.exe$/i, "");
 }
@@ -388,7 +388,7 @@ function scanOptionFlags(
 	return false;
 }
 
-function unwrapLauncherIndex(argv: readonly string[], globIndices?: ReadonlySet<number>): number | "reject" {
+export function unwrapLauncherIndex(argv: readonly string[], globIndices?: ReadonlySet<number>): number | "reject" {
 	let offset = 0;
 	for (let depth = 0; depth < 8 && offset < argv.length; depth++) {
 		if (globIndices?.has(offset)) return "reject";
