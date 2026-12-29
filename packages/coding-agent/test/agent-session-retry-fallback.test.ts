@@ -188,7 +188,7 @@ function untilEvent(session: AgentSession, match: (event: AgentSessionEvent) => 
 }
 
 const isAdvisorUnavailable = (event: AgentSessionEvent) =>
-	event.type === "message_end" && event.message.role === "custom" && event.message.customType === "advisor-status";
+	event.type === "notice" && event.source === "advisor" && event.message.includes("unavailable");
 const isFallbackSucceeded = (event: AgentSessionEvent) => event.type === "retry_fallback_succeeded";
 
 type AdvisorSetup = Pick<FallbackSetup, "model" | "chains" | "settings" | "roles" | "respond" | "session">;
@@ -207,10 +207,12 @@ function advisorRun(h: RetryFallbackHarness, setup: AdvisorSetup) {
 	return { ...run, advisor };
 }
 
-const ADVISOR_BUSY_1S = "503 Service Unavailable retry-after-ms=1000";
+/** A quota failure whose reset hint cools the advisor's primary for about a second. */
+const ADVISOR_QUOTA_1S =
+	"Devin stream error failed_precondition: Your daily usage quota has been exhausted. Your quota will reset after 1s.";
 
 /**
- * An advisor on sonnet that falls back to flash on {@link ADVISOR_BUSY_1S}, answering through `flash`;
+ * An advisor on sonnet that falls back to flash on {@link ADVISOR_QUOTA_1S}, answering through `flash`;
  * its `read` tool moves a frozen clock by its `ms` argument.
  */
 function readLoopAdvisorRun(h: RetryFallbackHarness, flash: Reply[]) {
@@ -219,7 +221,7 @@ function readLoopAdvisorRun(h: RetryFallbackHarness, flash: Reply[]) {
 	const run = advisorRun(h, {
 		chains: { advisor: [FLASH] },
 		roles: { advisor: ADVISOR_HIGH },
-		respond: { [SONNET]: [{ throw: ADVISOR_BUSY_1S }], [FLASH]: flash },
+		respond: { [SONNET]: [{ throw: ADVISOR_QUOTA_1S }], [FLASH]: flash },
 		session: { advisorTools: fixedAdvisorTools(tool) },
 	});
 	return { ...run, moves };
@@ -1487,10 +1489,12 @@ describe("AgentSession retry fallback", () => {
 
 	it("keeps advisor fallback recovery on its role chain when another role shares its model", async () => {
 		vi.spyOn(h.authStorage.limits, "markReached").mockResolvedValue({ switched: false });
+		const quota =
+			"Devin stream error failed_precondition: Your daily usage quota has been exhausted. Your quota will reset after 1s.";
 		const { session, advisor, events } = advisorRun(h, {
 			chains: { commit: [GPT4O], advisor: [FLASH] },
 			roles: { commit: `${SONNET}:medium`, advisor: ADVISOR_HIGH },
-			respond: { [SONNET]: [{ throw: ADVISOR_BUSY_1S }] },
+			respond: { [SONNET]: [{ throw: quota }] },
 		});
 		const recovered = untilEvent(session, isFallbackSucceeded);
 
@@ -1502,11 +1506,13 @@ describe("AgentSession retry fallback", () => {
 
 		expect(advisor.requested).toEqual([SONNET, FLASH]);
 		expect(sel(session.getAdvisorAgent()!.requireModel())).toBe(FLASH);
-		expect(events("retry_fallback_applied")).toEqual([applied(ADVISOR_HIGH, FLASH, "advisor", ADVISOR_BUSY_1S)]);
+		expect(events("retry_fallback_applied")).toEqual([
+			applied(ADVISOR_HIGH, FLASH, "advisor", "daily usage quota has been exhausted"),
+		]);
 		expect(events("retry_fallback_succeeded")).toEqual([
 			{ type: "retry_fallback_succeeded", model: `${FLASH}:high`, role: "advisor" },
 		]);
-		expect(events("message_end").filter(isAdvisorUnavailable)).toEqual([]);
+		expect(events("notice").filter(isAdvisorUnavailable)).toEqual([]);
 
 		const getApiKey = vi.spyOn(h.registry, "getApiKey");
 		vi.spyOn(Date, "now").mockReturnValue(Date.now() + 2_000);
@@ -1563,7 +1569,7 @@ describe("AgentSession retry fallback", () => {
 			chains: { advisor: [HAIKU] },
 			roles: { advisor: SONNET },
 			respond: (model, { attempt }) => {
-				if (sel(model) === SONNET && attempt === 0) return { throw: ADVISOR_BUSY_1S };
+				if (sel(model) === SONNET && attempt === 0) return { throw: ADVISOR_QUOTA_1S };
 				if (sel(model) === HAIKU && attempt === 1) {
 					advance(2_000);
 					return { content: ["Still reviewing"], stopDetails: { type: "pause_turn" } };
@@ -1596,7 +1602,7 @@ describe("AgentSession retry fallback", () => {
 			};
 			const chain = [bundled(SONNET), wrongApi, wrongAnthropicApi, compatible];
 			const { session, advisor } = nativeReplayAdvisorRun(h, policy, primary, chain, {
-				[sel(primary)]: { throw: "503 Service Unavailable retry-after-ms=60000" },
+				[sel(primary)]: { throw: "rate limit exceeded retry-after-ms=60000" },
 			});
 			const recovered = untilEvent(session, isFallbackSucceeded);
 			const advisorAgent = session.getAdvisorAgent()!;
@@ -1619,7 +1625,7 @@ describe("AgentSession retry fallback", () => {
 			const primary = policy === "model-disabled" ? remoteCompactionDisabled(primaryBase) : primaryBase;
 			const fallback = bundled("openai/gpt-5");
 			const { session, advisor } = nativeReplayAdvisorRun(h, policy, primary, [fallback], {
-				[sel(primary)]: [{ throw: ADVISOR_BUSY_1S }],
+				[sel(primary)]: [{ throw: "rate limit exceeded retry-after-ms=1000" }],
 			});
 			const recovered = untilEvent(session, isFallbackSucceeded);
 
@@ -1639,12 +1645,13 @@ describe("AgentSession retry fallback", () => {
 	);
 
 	it.each([
-		{ outcome: "does not retry an advisor media-budget 413 with no token excess", input: 5_000 },
+		{ outcome: "switches an advisor off a dual-classified media-budget 413 with no token excess", input: 5_000 },
 		{
 			outcome: "keeps a usage-backed media-budget overflow from switching the advisor",
 			input: (bundled(SONNET).contextWindow ?? 200_000) + 100_000,
 		},
 	])("$outcome", async ({ input }) => {
+		const switches = input === 5_000;
 		const { session, advisor, events } = advisorRun(h, {
 			chains: { advisor: [FLASH] },
 			roles: { commit: MINI, advisor: ADVISOR_HIGH },
@@ -1656,13 +1663,14 @@ describe("AgentSession retry fallback", () => {
 				},
 			},
 		});
-		const settled = untilEvent(session, isAdvisorUnavailable);
+		const settled = untilEvent(session, switches ? isFallbackSucceeded : isAdvisorUnavailable);
 
 		await turn(session, "Complete one primary turn");
 		await settled;
 
-		expect(advisor.requested).toEqual([SONNET]);
-		expect(events("retry_fallback_applied")).toEqual([]);
+		expect(advisor.requested).toEqual(switches ? [SONNET, FLASH] : [SONNET]);
+		expect(sel(session.getAdvisorAgent()!.requireModel())).toBe(switches ? FLASH : SONNET);
+		if (switches) expect(events("notice").filter(isAdvisorUnavailable)).toEqual([]);
 	});
 
 	it("retries an advisor's transient error on its own model under retry.fallbackOn usage-limit", async () => {
@@ -1740,9 +1748,9 @@ describe("AgentSession retry fallback", () => {
 		await turn(session, "Complete one primary turn");
 		await settled.promise;
 
-		// 额度耗尽即暂停，即使有其他账号也不重发本轮。
-		expect(requests).toBe(1);
-		expect(markReached).toHaveBeenCalledTimes(1);
+		// One request plus one switch per sibling account, then the quota pause.
+		expect(requests).toBe(3);
+		expect(markReached).toHaveBeenCalledTimes(3);
 		expect(session.getAdvisorStatusOverview().advisors[0]).toMatchObject({
 			status: "quota_exhausted",
 			yielded: true,

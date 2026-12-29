@@ -10,10 +10,19 @@ import { createTestRegistry, disposeTestSessions, harnessDir, onDispose, sonnet 
 
 afterEach(disposeTestSessions);
 
-function start(handler: MockResponse, responses: MockResponse[] = [], sessionManager = SessionManager.inMemory()) {
+function start(
+	handler: MockResponse,
+	responses: MockResponse[] = [],
+	sessionManager = SessionManager.inMemory(),
+	fallback = false,
+) {
 	const primary = createMockModel({ handler: { content: ["蓝色"] } });
 	const advisor = createMockModel({ handler, responses });
-	const settings = Settings.isolated({ "advisor.syncBacklog": "strict", "compaction.enabled": false });
+	const settings = Settings.isolated({
+		"advisor.syncBacklog": "strict",
+		"compaction.enabled": false,
+		"retry.fallbackChains": fallback ? { advisor: ["anthropic/claude-opus-4-5"] } : {},
+	});
 	settings.setModelRole("advisor", "anthropic/claude-sonnet-4-5");
 	const session = new AgentSession({
 		agent: new Agent({
@@ -41,7 +50,7 @@ function start(handler: MockResponse, responses: MockResponse[] = [], sessionMan
 	}
 	const cards = () =>
 		sessionManager.getBranch().filter(e => e.type === "custom_message" && e.customType === "advisor-status");
-	return { turn, primary, advisor, cards, sessionManager };
+	return { turn, primary, advisor, cards, sessionManager, session };
 }
 
 it("保留顾问 blocker 的原话和级别，模型收到的是标注来源的非指令消息", async () => {
@@ -93,7 +102,15 @@ it("只有文字的答复不推断拒答原因，正文不进入主模型", asyn
 const blocked: MockResponse = { stopReason: "error", errorMessage: "400 content_filter: blocked by content policy" };
 const silent: MockResponse = { content: [] };
 it.each<[string, MockResponse, number]>([
-	["refusal", { stopReason: "error", stopDetails: { type: "refusal" }, errorMessage: "Declined" }, 1],
+	[
+		"refusal",
+		{
+			stopReason: "error",
+			stopDetails: { type: "refusal", category: "cyber" },
+			errorMessage: "Refusal (cyber): Declined",
+		},
+		1,
+	],
 	["blocked", blocked, 1],
 	["quota", { stopReason: "error", errorMessage: "429 insufficient_quota: quota exceeded" }, 1],
 	["timeout", { stopReason: "error", errorMessage: "Request timed out" }, 3],
@@ -105,13 +122,60 @@ it.each<[string, MockResponse, number]>([
 		await turn();
 		expect(primary.calls).toHaveLength(1);
 		expect(advisor.calls).toHaveLength(calls);
-		expect(cards()).toMatchObject([{ display: true, excludeFromContext: true, details: { reason } }]);
+		expect(cards()).toMatchObject([
+			{
+				display: true,
+				excludeFromContext: true,
+				content: expect.stringContaining(reason === "refusal" ? "Refusal (cyber)" : response.errorMessage!),
+				details: { advisor: "default", reason, model: "anthropic/claude-sonnet-4-5" },
+			},
+		]);
 		const replay = convertToLlm(sessionManager.buildSessionContext().messages);
 		expect(replay.map(m => m.role)).toEqual(["user", "assistant"]);
-		expect(JSON.stringify(sessionManager.getBranch())).not.toContain(response.errorMessage!);
 	},
 	10_000,
 );
+
+it("恢复成功不记录失败，即使第一条请求被拒绝", async () => {
+	const { turn, cards, advisor } = start(silent, [blocked], SessionManager.inMemory(), true);
+	await turn();
+	expect(advisor.calls).toHaveLength(2);
+	expect(cards()).toEqual([]);
+});
+
+it("只记录服务商短原因，不保存秘密、后续行或长响应", async () => {
+	const secret = "ghp_" + "abc123".repeat(7);
+	const { turn, cards } = start({
+		stopReason: "error",
+		errorMessage: `400 invalid input ${secret} ${"x".repeat(500)}\nmore details`,
+	});
+	await turn();
+	const card = cards()[0];
+	if (card?.type !== "custom_message") throw new Error("Missing advisor status");
+	expect(card.content).toContain("invalid input");
+	expect(String(card.content).length).toBeLessThan(300);
+	expect(JSON.stringify(card)).not.toContain(secret);
+	expect(JSON.stringify(card)).not.toContain("more details");
+});
+
+it("strict 在顾问失败后放行主线程，不等正在进行的恢复", async () => {
+	const { session, advisor } = start(silent, [{ stopReason: "error", errorMessage: "503 unavailable" }]);
+	const gate = Promise.withResolvers<void>();
+	const entered = Promise.withResolvers<void>();
+	advisor.push(async () => {
+		entered.resolve();
+		await gate.promise;
+		return silent;
+	});
+	try {
+		const primary = session.prompt("选一种颜色");
+		await entered.promise;
+		await primary;
+		expect(session.getAdvisorStatusOverview().advisors[0]?.yielded).toBe(false);
+	} finally {
+		gate.resolve();
+	}
+});
 
 it("空 stop 不显示，同因连续失败合并，原因改变或成功后再失败重新显示", async () => {
 	const { turn, cards, primary } = start(blocked, [

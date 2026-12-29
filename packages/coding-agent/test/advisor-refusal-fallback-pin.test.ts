@@ -14,7 +14,11 @@ import { EventBus } from "@oh-my-pi/pi-coding-agent/utils/event-bus";
 import { TempDir } from "@oh-my-pi/pi-utils";
 import { createInMemoryAuthStorage } from "./helpers/agent-session-setup";
 
-describe("顾问拒答不走回退链", () => {
+// A classifier refusal judges the advisor's context, not the model's health.
+// The advisor must stay on its fallback instead of returning to the refusing
+// model after every cooldown, and may retry it once a compaction has replaced
+// the history that triggered the refusal.
+describe("advisor classifier-refusal fallback", () => {
 	const PAST_COOLDOWN_MS = 10 * 60_000;
 	let tempDir: TempDir;
 	let authStorage: AuthStorage;
@@ -126,36 +130,54 @@ describe("顾问拒答不走回退链", () => {
 		});
 		vi.spyOn(modelRegistry.authStorage.limits, "markReached").mockResolvedValue({ switched: false });
 		const s = session;
-		const settled = Promise.withResolvers<void>();
+		const fellBack = Promise.withResolvers<void>();
 		s.subscribe(event => {
-			if (event.type === "advisor_yielded") settled.resolve();
+			if (event.type === "retry_fallback_succeeded") fellBack.resolve();
 		});
 		expect(s.setAdvisorEnabled(true)).toBe(true);
 		const review = async (prompt: string) => {
 			await s.prompt(prompt);
 			await s.waitForIdle();
-			expect(await s.waitForAdvisorCatchup(5000, { waitThroughRecovery: true })).toBe(true);
+			expect(await s.waitForAdvisorCatchup(5000)).toBe(true);
 		};
 		await s.prompt("first turn triggers the fallback");
 		await s.waitForIdle();
-		await settled.promise;
+		await fellBack.promise;
 		return { s, advisorRequests, review, controls };
 	}
 
-	it("首选顾问拒答不会改用备用模型，压缩后新任务仍能审阅", async () => {
+	it.each([
+		["refusal", false],
+		["refusal", true],
+		["overloaded", false],
+		["overloaded", true],
+	] as const)("handles cooldown after %s (fallback also refuses=%s)", async (failure, fallbackRefuses) => {
+		const { s, advisorRequests, review } = await startSession(failure, { fallbackRefuses });
+		const fallback = fallbackRefuses ? secondFallback : advisorFallback;
+		expect(advisorRequests).toContain(advisorPrimary.id);
+		expect(advisorRequests).toContain(advisorFallback.id);
+		expect(s.getAdvisorAgent()?.requireModel().id).toBe(fallback.id);
+
+		const start = advisorRequests.length;
+		vi.spyOn(Date, "now").mockReturnValue(Date.now() + PAST_COOLDOWN_MS);
+		await review("turn after the cooldown window");
+		const expected = failure === "refusal" ? fallback.id : advisorPrimary.id;
+		expect(advisorRequests.slice(start)).toEqual([expected]);
+		expect(s.getAdvisorAgent()?.requireModel().id).toBe(expected);
+	});
+
+	it("retries the refusing primary after the session compacts", async () => {
 		const { s, advisorRequests, review, controls } = await startSession("refusal");
-		expect(advisorRequests).toEqual([advisorPrimary.id]);
+		const refusals = advisorRequests.filter(id => id === advisorPrimary.id).length;
+
+		await review("turn before compaction stays on the fallback");
+		expect(advisorRequests.filter(id => id === advisorPrimary.id)).toHaveLength(refusals);
+
 		await s.compact();
 		controls.primaryRefuses = false;
 		await review("turn after compaction");
-		expect(advisorRequests).toEqual([advisorPrimary.id, advisorPrimary.id]);
-	});
 
-	it.each([true, false])("临时故障可回退，备用模型拒答时不再换模型（%s）", async fallbackRefuses => {
-		const { advisorRequests, review } = await startSession("overloaded", { fallbackRefuses });
-		expect(advisorRequests).toEqual([advisorPrimary.id, advisorFallback.id]);
-		vi.spyOn(Date, "now").mockReturnValue(Date.now() + PAST_COOLDOWN_MS);
-		await review("turn after the cooldown window");
-		expect(advisorRequests.at(-1)).toBe(advisorPrimary.id);
+		expect(advisorRequests.filter(id => id === advisorPrimary.id)).toHaveLength(refusals + 1);
+		expect(s.getAdvisorAgent()?.requireModel().id).toBe(advisorPrimary.id);
 	});
 });

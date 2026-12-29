@@ -7,7 +7,7 @@
 - `/reload-plugins` is replaced by `/reload keep`, which reloads the same sources without breaking the prompt cache.
 ### Fixed
 
-- 顾问拒答、被拦截、超时或额度耗尽时，对话会显示原因。连续相同的失败只提示一次，拒答、拦截和额度耗尽不再重试。
+- Advisor failures and text-only reviews now leave a display-only record without sending the error or reply to the primary model.
 
 ## [19.8.15] - 2026-12-27
 

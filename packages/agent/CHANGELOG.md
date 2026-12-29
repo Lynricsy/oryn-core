@@ -4,7 +4,7 @@
 
 ### Fixed
 
-- 顾问的意见现在标明来自另一个模型，不再作为开发者指令发送。
+- Advisor feedback is now labeled as another model's opinion rather than sent as a developer instruction.
 
 ## [19.8.15] - 2026-12-27
 
