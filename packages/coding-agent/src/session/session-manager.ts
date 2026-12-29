@@ -4928,7 +4928,11 @@ export class SessionManager {
 		usage: ModelUsageRecord,
 		owner: { sessionId: string; parentId: string | null },
 	): string | undefined {
-		if (this.#sessionId !== owner.sessionId || (owner.parentId !== null && !this.#index.has(owner.parentId))) {
+		if (
+			this.#released ||
+			this.#sessionId !== owner.sessionId ||
+			(owner.parentId !== null && !this.#index.has(owner.parentId))
+		) {
 			return undefined;
 		}
 		const activeLeafId = this.#index.leafId();

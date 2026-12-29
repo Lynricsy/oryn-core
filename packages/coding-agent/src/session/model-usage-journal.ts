@@ -88,9 +88,14 @@ export function journalCompletion(
 ): CompletionJournal | undefined {
 	if (!isModelUsageLedger(manager)) return undefined;
 	const owner = { sessionId: manager.getSessionId(), parentId: manager.getLeafId() };
+	const probeScope = manager.thinkingProbeScope;
 	const record = (message: AssistantMessage, prompt?: string, probe = false): void => {
 		try {
-			manager.appendModelUsage(
+			if (probe && probeScope?.closed.aborted) {
+				logger.debug("思考探测用量归属已失效", { purpose: options.purpose });
+				return;
+			}
+			const entryId = manager.appendModelUsage(
 				{
 					purpose: probe ? "thinking-probe" : options.purpose,
 					role: options.role,
@@ -106,13 +111,16 @@ export function journalCompletion(
 				},
 				owner,
 			);
+			if (probe && entryId === undefined) {
+				logger.debug("思考探测用量归属已失效", { purpose: options.purpose });
+			}
 		} catch (error) {
 			logger.debug("model usage journal failed", { purpose: options.purpose, error: String(error) });
 		}
 	};
 	return Object.assign(record, {
 		probe: {
-			thinkingProbeScope: manager.thinkingProbeScope,
+			thinkingProbeScope: probeScope,
 			onThinkingProbeUsage: (message: AssistantMessage) => record(message, undefined, true),
 		},
 	});

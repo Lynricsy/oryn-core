@@ -471,7 +471,10 @@ async function shareProbe(
 ): Promise<ThinkingCapability> {
 	const scope = options.thinkingProbeScope;
 	options.signal?.throwIfAborted();
-	scope?.closed.throwIfAborted();
+	// A closed session may still have side-channel work in flight. Do not start
+	// another probe, but let the caller send its formal request with the normal
+	// options.signal.
+	if (scope?.closed.aborted) return {};
 	const signal = scope
 		? AbortSignal.any(options.signal ? [options.signal, scope.signal, scope.closed] : [scope.signal, scope.closed])
 		: options.signal;
@@ -591,7 +594,6 @@ function dispatchLearned<TApi extends Api>(
 		try {
 			const learned = await learning();
 			options.signal?.throwIfAborted();
-			options.thinkingProbeScope?.closed.throwIfAborted();
 			const inner = run(learned, context, {
 				...options,
 				reasoning: options.disableReasoning
@@ -624,12 +626,6 @@ export function withProbedThinking<TApi extends Api>(
 	run: RunRequest<TApi>,
 	limit?: number,
 ): AssistantMessageEventStream {
-	const closed = options.thinkingProbeScope?.closed;
-	if (closed?.aborted) {
-		const stream = new AssistantMessageEventStream();
-		stream.fail(closed.reason);
-		return stream;
-	}
 	const thinking = model.thinking;
 	if (!thinking || model.transport === "pi-native") return run(model, context, options);
 	const dbPath = options.thinkingCapabilityDbPath;

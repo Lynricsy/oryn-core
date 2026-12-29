@@ -67,6 +67,19 @@ function relayReply(probe: boolean): Response {
 	});
 }
 
+function formalOnlyModel() {
+	return {
+		...relayModel(),
+		reasoning: true,
+		thinking: {
+			mode: "effort" as const,
+			efforts: [Effort.Low, Effort.Medium, Effort.High],
+			unverified: false,
+			dialectUnverified: false,
+		},
+	};
+}
+
 it("uses a fresh probe subscription when a journal outlives cancellation, without moving its billing owner", async () => {
 	using dir = TempDir.createSync("omp-journal-cancel-");
 	const manager = SessionManager.inMemory();
@@ -116,7 +129,7 @@ it("keeps the formal request usable during probe cooldown even with options prep
 });
 
 it.each(["close", "seal", "replace"] as const)(
-	"rejects a stale journal after %s without sending its prompt",
+	"sends a stale journal's formal request after %s without probing",
 	async action => {
 		using dir = TempDir.createSync("omp-journal-stale-");
 		const manager = SessionManager.inMemory();
@@ -124,8 +137,9 @@ it.each(["close", "seal", "replace"] as const)(
 		if (action === "replace") await manager.newSession();
 		else if (action === "seal") manager.seal();
 		else await manager.close();
-		let sent = 0;
-		const request = streamSimple(
+		let probes = 0;
+		let formal = 0;
+		const result = await streamSimple(
 			relayModel(),
 			{ messages: [] },
 			{
@@ -133,16 +147,116 @@ it.each(["close", "seal", "replace"] as const)(
 				apiKey: "test",
 				thinkingCapabilityDbPath: dir.join("models.db"),
 				reasoning: Effort.High,
-				fetch: mockFetch(() => {
-					sent++;
-					return relayReply(false);
+				fetch: mockFetch((_input, init) => {
+					if (String(init?.body).includes("17 times 23")) probes++;
+					else formal++;
+					return relayReply(String(init?.body).includes("17 times 23"));
 				}),
 			},
-		);
-		await expect(request.result()).rejects.toThrow();
-		expect(sent).toBe(0);
+		).result();
+		journal?.(result);
+		expect(result.stopReason).toBe("stop");
+		expect(probes).toBe(0);
+		expect(formal).toBe(1);
+		if (action === "replace") {
+			expect(manager.getUsageStatistics().totalTokens).toBe(0);
+		}
 	},
 );
+
+it("sends a closed session's unknown model formally and stops its running probe", async () => {
+	using dir = TempDir.createSync("omp-journal-closed-unknown-");
+	const manager = SessionManager.inMemory();
+	const journal = journalCompletion(manager, { purpose: "memory" });
+	const started = Promise.withResolvers<void>();
+	const gate = Promise.withResolvers<void>();
+	const probeSignals: AbortSignal[] = [];
+	let probes = 0;
+	let formal = 0;
+	const request = streamSimple(
+		relayModel(),
+		{ messages: [] },
+		{
+			...journal?.probe,
+			apiKey: "test",
+			thinkingCapabilityDbPath: dir.join("models.db"),
+			reasoning: Effort.High,
+			fetch: mockFetch(async (_input, init) => {
+				const probe = String(init?.body).includes("17 times 23");
+				if (probe) {
+					probes++;
+					if (init?.signal) {
+						probeSignals.push(init.signal);
+						if (probeSignals.length === 7) started.resolve();
+						await untilAborted(init.signal, gate.promise);
+					}
+				} else formal++;
+				return relayReply(probe);
+			}),
+		},
+	);
+	try {
+		await started.promise;
+		await manager.close();
+		const result = await request.result();
+		expect(result.stopReason).toBe("stop");
+		expect(probes).toBe(7);
+		expect(formal).toBe(1);
+		expect(probeSignals.every(signal => signal.aborted)).toBe(true);
+	} finally {
+		gate.resolve();
+	}
+});
+
+it.each(["close", "seal", "replace"] as const)("sends a known model's formal request after %s", async action => {
+	const manager = SessionManager.inMemory();
+	const journal = journalCompletion(manager, { purpose: "memory:extract" });
+	if (action === "replace") await manager.newSession();
+	else if (action === "seal") manager.seal();
+	else await manager.close();
+	let formal = 0;
+	const result = await streamSimple(
+		formalOnlyModel(),
+		{ messages: [] },
+		{
+			...journal?.probe,
+			apiKey: "test",
+			fetch: mockFetch(() => {
+				formal++;
+				return relayReply(false);
+			}),
+		},
+	).result();
+	expect(result.stopReason).toBe("stop");
+	expect(formal).toBe(1);
+});
+
+it("finishes an extraction side request after the session changes", async () => {
+	const manager = SessionManager.inMemory();
+	const journal = journalCompletion(manager, { purpose: "sharpshooter:extract" });
+	const started = Promise.withResolvers<void>();
+	const gate = Promise.withResolvers<void>();
+	const request = streamSimple(
+		formalOnlyModel(),
+		{ messages: [] },
+		{
+			...journal?.probe,
+			apiKey: "test",
+			fetch: mockFetch(async () => {
+				started.resolve();
+				await gate.promise;
+				return relayReply(false);
+			}),
+		},
+	).result();
+	await started.promise;
+	await manager.newSession();
+	gate.resolve();
+	const result = await request;
+	journal?.(result);
+	expect(result.stopReason).toBe("stop");
+	expect(manager.getUsageStatistics().totalTokens).toBe(0);
+});
 
 it("stopping a main turn closes its probes and an immediate new turn can learn without cooldown", async () => {
 	using dir = TempDir.createSync("omp-stop-probe-");
