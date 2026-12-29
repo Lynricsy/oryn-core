@@ -8,7 +8,7 @@
 
 ### Added
 
-- Advisor failures and text-only reviews now leave a display-only record without sending the error or reply to the primary model.
+- Advisor failures keep the existing notice and save a hidden session record instead of showing a second card. Text-only reviews are recorded silently. Neither record enters the primary model's context.
 
 ### Fixed
 ## [19.8.15] - 2026-12-27

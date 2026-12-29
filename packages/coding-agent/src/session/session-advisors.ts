@@ -1824,7 +1824,7 @@ export class SessionAdvisors {
 					.sendCustomMessage({
 						customType: "advisor-status",
 						content,
-						display: true,
+						display: false,
 						excludeFromContext: true,
 						attribution: "agent",
 						details: { advisor: advisorName, reason, model },

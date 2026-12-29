@@ -101,10 +101,15 @@ it("旧会话重开并从顾问卡分支后，下一次请求仍保留原文且�
 });
 
 it("只有文字的答复不推断拒答原因，正文不进入主模型", async () => {
-	const { turn, cards, primary } = start({ content: ["我不能评价配色"] });
+	const { turn, cards, primary, session } = start({ content: ["我不能评价配色"] });
+	const notices: string[] = [];
+	session.subscribe(event => {
+		if (event.type === "notice" && event.source === "advisor") notices.push(event.message);
+	});
 	await turn();
 	await turn();
-	expect(cards()).toMatchObject([{ details: { reason: "text" }, excludeFromContext: true }]);
+	expect(notices).toEqual([]);
+	expect(cards()).toMatchObject([{ display: false, details: { reason: "text" }, excludeFromContext: true }]);
 	expect(JSON.stringify(primary.calls[1]?.context.messages)).not.toContain("我不能评价配色");
 });
 
@@ -208,7 +213,7 @@ it.each(["stream", "tool"] as const)(
 		});
 		try {
 			const rows = saved.getBranch().filter(e => e.type === "custom_message" && e.customType === "advisor-status");
-			expect(rows).toMatchObject([{ excludeFromContext: true, display: true, details: { reason: "blocked" } }]);
+			expect(rows).toMatchObject([{ excludeFromContext: true, display: false, details: { reason: "blocked" } }]);
 		} finally {
 			await saved.close();
 		}
@@ -230,15 +235,20 @@ it.each<[string, MockResponse, number]>([
 	["timeout", { stopReason: "error", errorMessage: "Request timed out" }, 3],
 	["error", { stopReason: "error", errorMessage: "400 invalid argument" }, 1],
 ])(
-	"%s：失败只展示，不能触发主模型续跑或污染恢复的上下文",
+	"%s：失败仅提示一次并隐藏存档，不触发续跑或污染恢复的上下文",
 	async (reason, response, calls) => {
-		const { turn, primary, advisor, cards, sessionManager } = start(response);
+		const { turn, primary, advisor, cards, sessionManager, session } = start(response);
+		const notices: string[] = [];
+		session.subscribe(event => {
+			if (event.type === "notice" && event.source === "advisor") notices.push(event.message);
+		});
 		await turn();
 		expect(primary.calls).toHaveLength(1);
 		expect(advisor.calls).toHaveLength(calls);
+		expect(notices).toHaveLength(1);
 		expect(cards()).toMatchObject([
 			{
-				display: true,
+				display: false,
 				excludeFromContext: true,
 				content: expect.stringContaining(reason === "refusal" ? "Refusal (cyber)" : response.errorMessage!),
 				details: { advisor: "default", reason, model: "anthropic/claude-sonnet-4-5" },
