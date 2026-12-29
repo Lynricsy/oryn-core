@@ -364,6 +364,56 @@ describe("sloppy edit approval", () => {
 
 describe("bash critical patterns", () => {
 	it.each([
+		"git push --delete origin feature",
+		"git -C 'work dir' push origin -d topic",
+		"git -c color.ui=false push origin ':refs/heads/fix/a'",
+		'git push origin ":$branch"',
+		`echo ready && git push origin :"\${branch}"`,
+		'gh api -X DELETE "repos/$owner/$repo/git/refs/heads/$branch"',
+		"env CI=1 git push -qd origin one two",
+		"git status && 'git' push origin :topic",
+		"pwd; git push origin +:topic",
+		"gh release delete v1 --yes",
+		"gh release --repo team/project delete v1",
+		"gh api -X=DELETE repos/team/project/releases/11",
+		"gh -R org/repo release delete 'v1.0' -y",
+		"gh pr merge 15 --merge --delete-branch",
+		"gh pr close -d 15",
+		"gh api -X DELETE 'repos/{owner}/{repo}/git/refs/heads/a/b'",
+		"gh api /repos/a/b/releases/123 --method DELETE",
+		"gh api --method=DELETE repos/a/b/git/refs/heads%2Ftopic",
+		'gh api -XDELETE "/repos/a/b/releases/$id"',
+		"gh api graphql -f 'query=mutation {deleteRef(input:{refId:\"x\"}){clientMutationId}}'",
+		"curl -sS -X DELETE https://api.github.com/repos/a/b/releases/42",
+	])("requires critical approval for remote deletion: %s", command => {
+		expect(bashApproval(command)).toEqual(CRITICAL);
+		expect(resolveApproval(createBashTool(), { command }, "write", { bash: "allow" }).policy).toBe("prompt");
+	});
+
+	it.each([
+		"git branch -D feature",
+		"git branch -dr origin/topic",
+		"git push origin HEAD:refs/heads/topic",
+		'git push origin "HEAD:$branch"',
+		"git push origin :",
+		"git push --dry-run --delete origin topic",
+		"git push origin :refs/tags/v1",
+		"git push --delete origin refs/tags/v1",
+		"git push -o 'note=--delete' origin main",
+		"gh release delete-asset v1 file",
+		"gh release view delete",
+		"gh api repos/a/b/releases/1",
+		"gh api -X DELETE repos/a/b/releases/assets/1",
+		"gh api -X DELETE repos/a/b/git/refs/tags/v1",
+		"gh api repos/a/b/releases/1 -f 'body=-X DELETE'",
+		"echo 'git push origin :demo'; echo 'gh release delete v1'",
+		"git status # gh release delete v1",
+		"curl -X DELETE https://example.org/repos/a/b/releases/1",
+	])("does not escalate unrelated or local operations: %s", command => {
+		expect(bashApproval(command)).not.toEqual(CRITICAL);
+	});
+
+	it.each([
 		["recursive root removal", ["rm -rf /", "sudo rm -rf /important", "rm -rf -- /"]],
 		["reordered rm flags", ["rm --recursive --force /", "rm --force --recursive /", "rm -v -rf /"]],
 		["extra rm flags", ["rm -rf --no-preserve-root /", "rm --no-preserve-root -rf /", "rm -rf -v /", "rm -rf -i /"]],

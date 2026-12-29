@@ -8,6 +8,7 @@ import type {
 	RpcHostToolUpdate,
 } from "@oh-my-pi/pi-coding-agent/modes/rpc/rpc-types";
 import { toolReadsSkillUris } from "@oh-my-pi/pi-coding-agent/system-prompt";
+import { formatApprovalPrompt, resolveApproval } from "@oh-my-pi/pi-coding-agent/tools/approval";
 import { startFakeRpcServer } from "./helpers/ucodingagen23";
 
 const emptyParameters = { type: "object", properties: {}, additionalProperties: false } as const;
@@ -26,6 +27,24 @@ function hostBridge() {
 }
 
 describe("RpcHostToolBridge", () => {
+	it("asks before the bot forwards a remote deletion to its computer, without escalating local deletes", () => {
+		const [computer, other] = hostBridge().bridge.setTools(
+			["computer_bash", "host_sum"].map(name => ({ name, description: name, parameters: emptyParameters })),
+		);
+		for (const command of ["git push origin :topic", "gh release delete v2 -y"]) {
+			const args = { command };
+			const decision = resolveApproval(computer!, args, "write");
+			expect(resolveApproval(computer!, args, "yolo").policy).toBe("allow");
+			expect(decision.policy).toBe("prompt");
+			expect(formatApprovalPrompt(computer!, args, decision.reason)).toContain("Reason: Critical pattern detected");
+			expect(formatApprovalPrompt(computer!, args, decision.reason)).toContain(command);
+			expect(resolveApproval(computer!, args, "write", { computer_bash: "allow" }).policy).toBe("prompt");
+			expect(resolveApproval(computer!, args, "yolo", { computer_bash: "deny" }).policy).toBe("deny");
+			expect(resolveApproval(other!, args, "yolo").policy).toBe("allow");
+		}
+		expect(resolveApproval(computer!, { command: "git branch -D local" }, "yolo").policy).toBe("allow");
+	});
+
 	it("forwards host tool updates and results to the pending execution", async () => {
 		const { bridge, frames, callId } = hostBridge();
 		const [tool] = bridge.setTools([

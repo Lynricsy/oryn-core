@@ -6,6 +6,9 @@
 
 - `/reload-plugins` is replaced by `/reload keep`, which reloads the same sources without breaking the prompt cache.
 ### Fixed
+
+- 删除远端 Git 分支或 GitHub Release 的常用命令现在会触发高风险审批；删除本地分支不受影响。
+
 ## [19.8.15] - 2026-12-27
 
 ### Added

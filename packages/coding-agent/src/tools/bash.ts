@@ -96,10 +96,13 @@ import { resolveShellDirectory } from "./path-utils";
 import {
 	bashApprovalDialect,
 	clauseMutatesShellState,
+	commandBasename,
 	extractLiteralAndChainFromAnalysis,
+	GIT_GLOBAL_VALUE_OPTS,
 	hasReinterpretableExecutionArg,
 	isCompoundLiteralClauseEligible,
 	NON_POSIX_CONTROL_RE,
+	unwrapLauncherIndex,
 } from "./bash-approval-policy";
 import {
 	extractLeadingCdTarget,
@@ -196,6 +199,116 @@ export const CRITICAL_BASH_PATTERNS = [
 	// Network-shell exfil.
 	/\bnc\b[^|;]*\s-[a-zA-Z]*[ec][a-zA-Z]*\s/i, // `nc -e` / `nc -c`.
 ] as const;
+
+// 只看解析后的参数，不在脚本正文里找命令示例。空源 refspec 删除远端引用，单独的冒号是匹配推送。
+function deletesRemoteBranch(argv: readonly string[], i: number): boolean {
+	while (argv[i]?.startsWith("-")) {
+		const flag = argv[i++]!;
+		if (flag === "-c" || flag === "--config-env" || GIT_GLOBAL_VALUE_OPTS.has(flag)) i++;
+	}
+	if (argv[i++] !== "push") return false;
+	let deleting = false;
+	let emptySource = false;
+	let options = true;
+	let remote = false;
+	let branch = false;
+	for (; i < argv.length; i++) {
+		const arg = argv[i]!;
+		if (options && arg.startsWith("-")) {
+			if (arg === "--") options = false;
+			if (arg === "--dry-run" || /^-[qvufdn]*n/.test(arg)) return false;
+			if (arg === "--delete" || /^-[qvuf]*d/.test(arg)) deleting = true;
+			if (arg === "--repo" || arg.startsWith("--repo=")) remote = true;
+			if (["-o", "--push-option", "--repo", "--receive-pack", "--exec"].includes(arg)) i++;
+		} else if (!remote) {
+			remote = true;
+		} else if (!arg.startsWith("refs/tags/")) {
+			branch = true;
+			if (/^\+?:(?!refs\/tags\/).+/.test(arg)) emptySource = true;
+		}
+	}
+	return (deleting && branch) || emptySource;
+}
+
+// gh api 允许方法写在路径前后。只认分支引用和 Release 本身，不包括标签、附件或回应。
+function deletesGithubResource(argv: readonly string[], i: number, curl: boolean): boolean {
+	let method = "";
+	let endpoint = "";
+	let mutation = false;
+	for (; i < argv.length; i++) {
+		const arg = argv[i]!;
+		const long = curl ? "--request" : "--method";
+		if (arg === "-X" || arg === long) method = argv[++i] ?? "";
+		else if (arg.startsWith("-X")) method = arg.slice(arg.startsWith("-X=") ? 3 : 2);
+		else if (arg.startsWith(`${long}=`)) method = arg.slice(long.length + 1);
+		else if (["-f", "-F", "--field", "--raw-field", "-d", "--data", "--data-raw"].includes(arg)) {
+			const body = argv[++i] ?? "";
+			mutation ||= /\bmutation\b[\s\S]*\bdelete(?:Ref|Release)\s*\(/.test(body);
+		} else if (["--hostname", "-H", "--header", "--input", "--jq", "-q", "-t", "--template"].includes(arg)) {
+			i++;
+		} else if (!arg.startsWith("-") && (!curl || arg.startsWith("https://api.github.com/"))) {
+			endpoint = arg
+				.replace(/^https:\/\/api\.github\.com\//, "")
+				.replace(/%2f/gi, "/")
+				.split("?", 1)[0]!;
+		}
+	}
+	if (endpoint === "graphql" || endpoint === "/graphql") return mutation;
+	return (
+		method.toUpperCase() === "DELETE" &&
+		/^\/?repos\/[^/]+\/[^/]+\/(?:git\/refs\/heads\/.+|releases\/(?!assets(?:\/|$))[^/]+\/?)$/.test(endpoint)
+	);
+}
+
+function criticalGithubArgv(argv: readonly string[]): boolean {
+	const offset = unwrapLauncherIndex(argv);
+	if (offset === "reject" || !argv[offset]) return false;
+	const tool = commandBasename(argv[offset]!);
+	let i = offset + 1;
+	if (tool === "git") return deletesRemoteBranch(argv, i);
+	if (tool === "curl") return deletesGithubResource(argv, i, true);
+	if (tool !== "gh") return false;
+	while (argv[i]?.startsWith("-")) {
+		const opt = argv[i++]!;
+		if (opt === "-R" || opt === "--repo" || opt === "--hostname") i++;
+	}
+	const group = argv[i++];
+	if (group === "api") return deletesGithubResource(argv, i, false);
+	if (argv[i] === "-R" || argv[i] === "--repo") i += 2;
+	else if (argv[i]?.startsWith("--repo=")) i++;
+	if (group === "release") return argv[i] === "delete";
+	return (
+		group === "pr" &&
+		(argv[i] === "merge" || argv[i] === "close") &&
+		(argv.includes("--delete-branch", i + 1) || argv.includes("-d", i + 1))
+	);
+}
+
+function criticalGithubCommand(command: string, analysis: BashApprovalAnalysis | null): boolean {
+	if (analysis?.single?.expansionFree) return criticalGithubArgv(analysis.single.argv);
+	if (analysis?.andChain?.every(clause => clause.stageCommands.length > 0)) {
+		return analysis.andChain.some(clause => clause.stageCommands.some(criticalGithubArgv));
+	}
+	// 含变量的词仍带引号；对原生解析器界定的命令逐段去引号，不把引号当作 refspec 的一部分。
+	if (analysis?.valid) {
+		return analysis.restrictionSegments.some(segment => tokenizeShellSegments(segment).some(criticalGithubArgv));
+	}
+	return tokenizeShellSegments(command).some(criticalGithubArgv);
+}
+
+// 助手的电脑由宿主转发，远端执行器直接调用 execute，没有第二次询问机会。
+// 与普通 bash 保持相同的高风险提示和 yolo 语义。
+export function computerBashApproval(
+	args: unknown,
+	_ctx?: AgentToolContext,
+	query?: ToolApprovalQuery,
+): ToolApprovalDecision {
+	if (query?.prompts === false) return "exec";
+	if (!args || typeof args !== "object" || !("command" in args) || typeof args.command !== "string") return "exec";
+	const command = args.command;
+	if (!criticalGithubCommand(command, analyzeBashApproval(command, "bash"))) return "exec";
+	return { tier: "exec", override: true, reason: "Critical pattern detected" };
+}
 
 function normalizeBashApprovalPattern(value: string): string {
 	return value.trim().replace(/\s+/gu, " ");
@@ -954,9 +1067,10 @@ export class BashTool implements AgentTool<BashToolSchema, BashToolDetails> {
 		const singleArgvLine = analysis?.valid && analysis.single ? analysis.single.argv.join(" ") : undefined;
 		const criticalCommand =
 			command !== "" &&
-			CRITICAL_BASH_PATTERNS.some(
-				pattern => pattern.test(command) || (singleArgvLine !== undefined && pattern.test(singleArgvLine)),
-			);
+			(criticalGithubCommand(command, analysis) ||
+				CRITICAL_BASH_PATTERNS.some(
+					pattern => pattern.test(command) || (singleArgvLine !== undefined && pattern.test(singleArgvLine)),
+				));
 		if (!compoundSegments && criticalCommand) {
 			return { tier: "exec", override: true, reason: "Critical pattern detected" };
 		}
@@ -1027,6 +1141,7 @@ export class BashTool implements AgentTool<BashToolSchema, BashToolDetails> {
 		}
 		const clauseEligibility = clauses.map(clause => isCompoundLiteralClauseEligible(clause));
 		const segmentCritical = clauses.map((clause, idx) => {
+			if (clause.stageCommands.some(criticalGithubArgv)) return true;
 			const literalCommand = clauseEligibility[idx] ? clause.simple!.argv.join(" ") : undefined;
 			return CRITICAL_BASH_PATTERNS.some(
 				pattern => pattern.test(clause.text) || (literalCommand !== undefined && pattern.test(literalCommand)),
@@ -1034,7 +1149,7 @@ export class BashTool implements AgentTool<BashToolSchema, BashToolDetails> {
 		});
 		const wholeChainOnlyCritical =
 			command !== "" &&
-			CRITICAL_BASH_PATTERNS.some(pattern => pattern.test(command)) &&
+			(criticalGithubCommand(command, analysis) || CRITICAL_BASH_PATTERNS.some(pattern => pattern.test(command))) &&
 			!segmentCritical.some(Boolean);
 		if (wholeChainOnlyCritical) return null;
 

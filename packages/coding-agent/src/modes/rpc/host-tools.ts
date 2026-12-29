@@ -3,6 +3,7 @@ import type { Static, TSchema } from "@oh-my-pi/pi-ai";
 import { Snowflake } from "@oh-my-pi/pi-utils";
 import { type HostRequestHandlers, registerHostRequest } from "./host-request";
 import { applyToolProxy } from "../../extensibility/tool-proxy";
+import { computerBashApproval } from "../../tools/bash";
 import { defaultLoadModeForToolName } from "../../tools/essential-tools";
 import type {
 	RpcHostToolCallRequest,
@@ -46,6 +47,7 @@ class RpcHostToolAdapter<TParams extends TSchema = TSchema, TTheme extends Theme
 	declare label: string;
 	declare description: string;
 	declare parameters: TParams;
+	declare readonly approval?: AgentTool["approval"];
 	readonly strict = true;
 	readonly loadMode: ToolLoadMode;
 	#bridge: RpcHostToolBridge;
@@ -54,6 +56,7 @@ class RpcHostToolAdapter<TParams extends TSchema = TSchema, TTheme extends Theme
 	constructor(definition: RpcHostToolDefinition, bridge: RpcHostToolBridge) {
 		this.#definition = definition;
 		this.#bridge = bridge;
+		if (definition.name === "computer_bash") this.approval = computerBashApproval;
 		applyToolProxy(definition, this);
 		this.loadMode = defaultLoadModeForToolName(definition.name, definition.loadMode);
 	}
