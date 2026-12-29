@@ -34,7 +34,11 @@ describe("RpcHostToolBridge", () => {
 		for (const command of ["git push origin :topic", "gh release delete v2 -y"]) {
 			const args = { command };
 			const decision = resolveApproval(computer!, args, "write");
-			expect(resolveApproval(computer!, args, "yolo").policy).toBe("allow");
+			expect(resolveApproval(computer!, args, "yolo")).toMatchObject({
+				policy: "prompt",
+				source: "tool",
+				reason: "Critical pattern detected",
+			});
 			expect(decision.policy).toBe("prompt");
 			expect(formatApprovalPrompt(computer!, args, decision.reason)).toContain("Reason: Critical pattern detected");
 			expect(formatApprovalPrompt(computer!, args, decision.reason)).toContain(command);

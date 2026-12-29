@@ -23,6 +23,7 @@ import { toolWireSchema } from "@oh-my-pi/pi-ai/utils/schema";
 import { isRecord } from "@oh-my-pi/pi-utils";
 import { INTENT_FIELD } from "@oh-my-pi/pi-wire";
 import type { AgentSession } from "../../session/agent-session";
+import { computerBashCommand } from "../../tools/bash";
 import { schemaDeclaresIntentField } from "../../utils/tool-schema";
 
 /**
@@ -140,13 +141,11 @@ export class OrynToolExecutor {
 			this.#emit({ type: "oryn_tool_update", callId, partialResult: toCallResult(partial) }),
 		);
 		try {
-			const result = await tool.execute(
-				callId,
-				args,
-				controller.signal,
-				partial => updates.push(partial),
-				this.#context(controller),
-			);
+			const context: AgentToolContext & { [computerBashCommand]?: string } = this.#context(controller);
+			if (tool.name === "bash" && isRecord(args) && typeof args.command === "string") {
+				context[computerBashCommand] = args.command;
+			}
+			const result = await tool.execute(callId, args, controller.signal, partial => updates.push(partial), context);
 			return { result: toCallResult(result) };
 		} catch (err) {
 			const text = err instanceof Error ? err.message : String(err);

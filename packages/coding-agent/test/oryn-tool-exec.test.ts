@@ -194,6 +194,18 @@ describe("oryn tool exec over RPC without a model", () => {
 		expect(await Bun.file(file).text()).toBe("alpha\ngamma\n");
 	});
 
+	test.skipIf(process.platform === "win32")(
+		"computer bash executes a forwarded release deletion once without a second dialog",
+		async () => {
+			const gh = path.join(work, "gh");
+			await Bun.write(gh, '#!/bin/sh\nprintf "%s\\n" "$*" >> received\n');
+			await fs.chmod(gh, 0o755);
+			const result = await rpc.call("release-delete", "bash", { command: "./gh release delete sample -y" });
+			expect(result.isError).toBeUndefined();
+			expect(await Bun.file(path.join(work, "received")).text()).toBe("release delete sample -y\n");
+		},
+	);
+
 	test("a running bash streams throttled oryn_tool_update frames", async () => {
 		const result = await rpc.call("bash-stream", "bash", {
 			command: "for i in 1 2 3 4 5 6; do echo tick$i; sleep 0.3; done",
