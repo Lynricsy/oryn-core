@@ -93,6 +93,7 @@ const OPTION_TIERS = {
 	providerSessionState: "server",
 	thinkingCapabilityDbPath: "server",
 	onThinkingProbeUsage: "server",
+	thinkingProbeSignal: "server",
 	meterThinkingProbe: "server",
 	providerRetryWait: "server",
 	onDiscardedAttempt: "server",

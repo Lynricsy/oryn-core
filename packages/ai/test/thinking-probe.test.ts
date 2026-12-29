@@ -1,5 +1,6 @@
 import { buildModel } from "@oh-my-pi/pi-catalog/build";
-import { describe, expect, it, spyOn } from "bun:test";
+import { describe, expect, it, spyOn, vi } from "bun:test";
+import { scheduler } from "node:timers/promises";
 import { streamSimple } from "@oh-my-pi/pi-ai/stream";
 import type { Api, AssistantMessage, Context, Model, SimpleStreamOptions } from "@oh-my-pi/pi-ai/types";
 import { Effort, STANDARD_EFFORTS } from "@oh-my-pi/pi-catalog/effort";
@@ -269,6 +270,163 @@ describe("unknown-dialect thinking off switch", () => {
 			enable: { format: "openai", efforts: [Effort.Low, Effort.High, Effort.Max] },
 			disable: { mode: "chat-template-thinking-false" },
 		});
+	});
+});
+
+describe("thinking probe deadlines", () => {
+	it("does not let probes occupy the last slot needed for the released request", async () => {
+		await using temp = await TempDir.create("thinking-probe-");
+		const started = Promise.withResolvers<void>();
+		const release = Promise.withResolvers<void>();
+		const test = probe(temp, async (body, signal) => {
+			if (isCapabilityProbe(body)) {
+				started.resolve();
+				await untilAborted(signal, release.promise);
+			}
+			return chatSuccess();
+		});
+		vi.useFakeTimers();
+		try {
+			const result = test.run(Effort.High, { maxInFlightRequests: { "thinking-probe-test": 2 } });
+			await started.promise;
+			vi.advanceTimersByTime(10_000);
+			await scheduler.yield();
+			expect(test.requests.filter(body => !isCapabilityProbe(body))).toHaveLength(1);
+			expect((await result).stopReason).toBe("stop");
+			expect(test.probes()).toHaveLength(1);
+		} finally {
+			release.resolve();
+			await scheduler.yield();
+			vi.useRealTimers();
+		}
+	});
+
+	it("does not start another burst when a rate-limited endpoint switches between on and off", async () => {
+		await using temp = await TempDir.create("thinking-probe-");
+		const test = harness(
+			temp,
+			body => (isCapabilityProbe(body) ? transientFailure() : chatSuccess()),
+			deepseekModel(),
+		);
+		await test.off();
+		const requests = test.requests.length;
+		await test.run(Effort.High);
+		expect(test.requests).toHaveLength(requests + 1);
+		expect(test.sent().reasoning_effort).toBe("high");
+	});
+
+	it("dispatches at ten seconds without repeating rejected tiers and learns the late result for the next turn", async () => {
+		await using temp = await TempDir.create("thinking-probe-");
+		const started = Promise.withResolvers<void>();
+		const release = Promise.withResolvers<void>();
+		const billed: number[] = [];
+		const test = probe(temp, async (body, signal) => {
+			if (!isCapabilityProbe(body)) return chatSuccess();
+			if (body.reasoning_effort === "max") return rejection();
+			if (body.reasoning_effort === "low") {
+				started.resolve();
+				await untilAborted(signal, release.promise);
+				return chatSuccess(1);
+			}
+			return transientFailure();
+		});
+		vi.useFakeTimers();
+		try {
+			const result = test.run(Effort.Max, {
+				onThinkingProbeUsage: message => billed.push(message.usage.totalTokens),
+			});
+			await started.promise;
+			await scheduler.yield();
+			vi.advanceTimersByTime(9_999);
+			expect(test.requests.filter(body => !isCapabilityProbe(body))).toEqual([]);
+			vi.advanceTimersByTime(1);
+			await scheduler.yield();
+			expect(test.requests.filter(body => !isCapabilityProbe(body))).toHaveLength(1);
+			expect((await result).stopReason).toBe("stop");
+			expect(test.sent().reasoning_effort).toBe("xhigh");
+			expect(test.saved()).toBeUndefined();
+			release.resolve();
+			await scheduler.yield();
+			expect(billed).toEqual([13]);
+			expect(test.saved()?.efforts).toEqual([Effort.Low]);
+			await test.run(Effort.Max);
+			expect(test.sent().reasoning_effort).toBe("low");
+			expect(test.probes()).toHaveLength(7);
+		} finally {
+			release.resolve();
+			vi.useRealTimers();
+		}
+	});
+
+	it.each(["enable", "disable"] as const)(
+		"backs off inconclusive %s probes, but learns again after ten minutes",
+		async direction => {
+			await using temp = await TempDir.create("thinking-probe-");
+			const test = harness(
+				temp,
+				body => (isCapabilityProbe(body) ? transientFailure() : chatSuccess()),
+				deepseekModel(),
+			);
+			const run = () => (direction === "enable" ? test.run(Effort.High) : test.off());
+			const start = performance.now();
+			using time = spyOn(performance, "now").mockReturnValue(start);
+			await run();
+			const count = test.probes().length;
+			expect(count).toBeGreaterThan(0);
+			const sent = test.sent();
+			time.mockReturnValue(start + 599_999);
+			await run();
+			expect(test.probes()).toHaveLength(count);
+			expect(test.sent().reasoning_effort).toBe(sent.reasoning_effort);
+			expect(test.stored()).toBeUndefined();
+			time.mockReturnValue(start + 600_001);
+			await run();
+			expect(test.probes()).toHaveLength(count * 2);
+		},
+	);
+
+	it("keeps a shared off probe after release until its last session leaves, then allows an immediate retry", async () => {
+		await using temp = await TempDir.create("thinking-probe-");
+		const started = Promise.withResolvers<void>();
+		const gate = Promise.withResolvers<void>();
+		const signals: AbortSignal[] = [];
+		const test = harness(
+			temp,
+			async (body, signal) => {
+				if (isCapabilityProbe(body) && signal) {
+					signals.push(signal);
+					started.resolve();
+					await untilAborted(signal, gate.promise);
+				}
+				return chatSuccess();
+			},
+			deepseekModel(),
+		);
+		const first = new AbortController();
+		const second = new AbortController();
+		vi.useFakeTimers();
+		try {
+			const a = test.run(undefined, { disableReasoning: true, signal: first.signal });
+			const b = test.run(undefined, { disableReasoning: true, thinkingProbeSignal: second.signal });
+			await started.promise;
+			vi.advanceTimersByTime(10_000);
+			await scheduler.yield();
+			expect(test.requests.filter(body => !isCapabilityProbe(body))).toHaveLength(2);
+			await Promise.all([a, b]);
+			first.abort();
+			await scheduler.yield();
+			expect(signals.some(signal => signal.aborted)).toBe(false);
+			second.abort();
+			await scheduler.yield();
+			expect(signals.every(signal => signal.aborted)).toBe(true);
+			expect(test.stored()).toBeUndefined();
+			gate.resolve();
+			await test.off();
+			expect(test.stored()?.disable?.mode).toBeDefined();
+		} finally {
+			gate.resolve();
+			vi.useRealTimers();
+		}
 	});
 });
 

@@ -111,7 +111,7 @@ export class SpeechEnhancer {
 							sessionId,
 							maxTokens: ANSWER_MAX_TOKENS,
 							disableReasoning: true,
-							onThinkingProbeUsage: journal?.probe,
+							...journal?.probe,
 							metadata,
 							signal: signal ? AbortSignal.any([signal, timeout]) : timeout,
 							oneOff: true,

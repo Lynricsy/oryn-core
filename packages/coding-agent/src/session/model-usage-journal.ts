@@ -14,14 +14,15 @@
  * journal?.(message, userPrompt);
  * ```
  */
-import type { AssistantMessage } from "@oh-my-pi/pi-ai";
+import type { AssistantMessage, SimpleStreamOptions } from "@oh-my-pi/pi-ai";
 import { logger } from "@oh-my-pi/pi-utils";
 import { extractTextContent } from "../commit/utils";
 import type { CompletionRecord } from "./session-entries";
 import type { SessionManager } from "./session-manager";
 
 /** Session journal surface that records off-transcript model calls; journal-only managers omit it. */
-export type ModelUsageLedger = Pick<SessionManager, "appendModelUsage" | "getSessionId" | "getLeafId">;
+export type ModelUsageLedger = Pick<SessionManager, "appendModelUsage" | "getSessionId" | "getLeafId"> &
+	Partial<Pick<SessionManager, "thinkingProbeSignal">>;
 
 /** Whether `manager` can journal model usage (full session managers can; advisor-local journals cannot). */
 export function isModelUsageLedger(manager: Partial<ModelUsageLedger> | undefined): manager is ModelUsageLedger {
@@ -70,7 +71,7 @@ export interface CompletionJournalOptions {
 export interface CompletionJournal {
 	(message: AssistantMessage, prompt?: string): void;
 	/** 与发起请求共用归属快照，但单独计量，不保存探测内容。 */
-	probe?: (message: AssistantMessage) => void;
+	probe?: Pick<SimpleStreamOptions, "onThinkingProbeUsage" | "thinkingProbeSignal">;
 }
 
 /**
@@ -109,5 +110,10 @@ export function journalCompletion(
 			logger.debug("model usage journal failed", { purpose: options.purpose, error: String(error) });
 		}
 	};
-	return Object.assign(record, { probe: (message: AssistantMessage) => record(message, undefined, true) });
+	return Object.assign(record, {
+		probe: {
+			thinkingProbeSignal: manager.thinkingProbeSignal,
+			onThinkingProbeUsage: (message: AssistantMessage) => record(message, undefined, true),
+		},
+	});
 }

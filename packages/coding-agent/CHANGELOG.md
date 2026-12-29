@@ -10,6 +10,10 @@
 
 - Advisor failures keep the existing notice and save a hidden session record instead of showing a second card. Text-only reviews are recorded silently. Neither record enters the primary model's context.
 
+### Changed
+
+- 首次使用自定义模型时，思考能力探测最多等待 10 秒；中断或关闭会话会停止它在后台的探测。
+
 ### Fixed
 
 - 删除 GitHub Release 的常用命令即使在自动批准模式下也会先询问。助手和 Bot 在自己的电脑上删除远端分支时也会询问，工作线程清理分支照旧。

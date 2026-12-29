@@ -350,6 +350,7 @@ interface ActiveAdvisor {
 	adviseTool: AdviseTool;
 	recorder: Recorder.AdvisorTranscriptRecorder;
 	recorderClosed: Promise<void>;
+	probes: AbortController;
 	agentUnsubscribe?: () => void;
 	/** Drops this advisor's tool state when its conversation restarts. */
 	resetToolState: (() => void) | undefined;
@@ -917,6 +918,7 @@ export class SessionAdvisors {
 		for (const advisor of this.#advisors) {
 			advisor.agentUnsubscribe?.();
 			advisor.agentUnsubscribe = undefined;
+			advisor.probes.abort();
 			advisor.recorderClosed = advisor.recorder.close();
 			closes.push(advisor.recorderClosed);
 		}
@@ -1588,6 +1590,7 @@ export class SessionAdvisors {
 				const options = {
 					...this.#host.observeProviderLatches(streamOptions ?? {}),
 					onThinkingProbeUsage: this.#advisorProbeJournal(advisorRef),
+					thinkingProbeSignal: this.#advisorProbeSignal(advisorRef),
 					preferWebsockets: streamOptions?.preferWebsockets ?? this.#host.preferWebsockets(requestModel),
 					cursorRole: streamOptions?.cursorRole ?? ("main" as const),
 				};
@@ -1940,6 +1943,7 @@ export class SessionAdvisors {
 				releaseToolState: slate?.release,
 				recorder,
 				recorderClosed: Promise.resolve(),
+				probes: new AbortController(),
 				model: advisorModel,
 				thinkingLevel: advisorThinkingLevel,
 				autoThinking: advisorAutoThinking,
@@ -2208,6 +2212,7 @@ export class SessionAdvisors {
 		for (const a of this.#advisors) {
 			a.agentUnsubscribe?.();
 			a.agentUnsubscribe = undefined;
+			a.probes.abort();
 			a.runtime.dispose();
 			// Torn down for good: a rebuild builds a fresh slate.
 			a.releaseToolState?.();
@@ -2220,6 +2225,11 @@ export class SessionAdvisors {
 		this.#advisors = [];
 		this.#advisorYieldQueueUnsubscribe?.();
 		this.#advisorYieldQueueUnsubscribe = undefined;
+	}
+
+	#advisorProbeSignal(advisor: ActiveAdvisor): AbortSignal {
+		const owner = this.#host.sessionManager.thinkingProbeSignal;
+		return owner ? AbortSignal.any([owner, advisor.probes.signal]) : advisor.probes.signal;
 	}
 
 	#advisorProbeJournal(advisor: ActiveAdvisor): (message: AssistantMessage) => void {
@@ -2246,6 +2256,7 @@ export class SessionAdvisors {
 	 *  Idempotent-by-replacement: callers detach the prior feed first. Kept separate
 	 *  so the re-prime path can mute the feed across an abort-driven reset. */
 	#attachAdvisorRecorderFeed(advisor: ActiveAdvisor): void {
+		if (advisor.probes.signal.aborted) advisor.probes = new AbortController();
 		advisor.agentUnsubscribe = advisor.agent.subscribe(event => {
 			if (event.type !== "message_end") return;
 			if (event.message.role === "assistant") this.#recordAdvisorCost(advisor, event.message);
@@ -3069,6 +3080,7 @@ export class SessionAdvisors {
 							const message = await completeSimple(requestModel, requestContext, {
 								...requestOptions,
 								onThinkingProbeUsage: this.#advisorProbeJournal(advisor),
+								thinkingProbeSignal: this.#advisorProbeSignal(advisor),
 							});
 							journal?.(message);
 							return message;

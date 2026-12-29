@@ -421,7 +421,7 @@ async function resolveApplier(session: ToolSession, signal?: AbortSignal): Promi
 						maxTokens: ceiling,
 						reasoning,
 						disableReasoning: reasoning === undefined,
-						onThinkingProbeUsage: journal?.probe,
+						...journal?.probe,
 						signal: combined,
 					},
 				);

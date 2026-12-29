@@ -1354,6 +1354,7 @@ export class SessionManager {
 	#recapJournalPath: string | undefined;
 
 	#sessionId = "";
+	#thinkingProbes?: AbortController;
 	/** Ids this conversation had before {@link #moveOffSessionFile} gave it a new one; see {@link continuesSession}. */
 	#movedOffSessionIds: string[] = [];
 	/**
@@ -4103,6 +4104,7 @@ export class SessionManager {
 	/** Flush, then close the append writer. */
 	async close(): Promise<void> {
 		using _writer = this.#moveWriter.enter();
+		this.cancelThinkingProbes();
 		if (!this.#persist) return;
 		// Closing gives up this process's ownership claims, those that switches in flight hold
 		// included; a later write reclaims the session.
@@ -4178,6 +4180,7 @@ export class SessionManager {
 	seal(): void {
 		if (this.#released) return;
 		this.#released = true;
+		this.cancelThinkingProbes();
 		this.#diskEpoch++;
 	}
 
@@ -4425,6 +4428,17 @@ export class SessionManager {
 
 	getSessionId(): string {
 		return this.#sessionId;
+	}
+
+	/** 正常回合结束后仍可接收用量；取消、切换或关闭会话时终止旧订阅。 */
+	get thinkingProbeSignal(): AbortSignal {
+		if (this.#released) return AbortSignal.abort();
+		return (this.#thinkingProbes ??= new AbortController()).signal;
+	}
+
+	cancelThinkingProbes(): void {
+		this.#thinkingProbes?.abort();
+		this.#thinkingProbes = undefined;
 	}
 
 	/**

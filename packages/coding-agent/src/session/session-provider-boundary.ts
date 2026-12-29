@@ -254,6 +254,7 @@ export class SessionProviderBoundary {
 				: undefined;
 		const preparedOptions: SimpleStreamOptions = {
 			...options,
+			thinkingProbeSignal: options.thinkingProbeSignal ?? this.#host.sessionManager.thinkingProbeSignal,
 			onThinkingProbeUsage:
 				options.onThinkingProbeUsage ??
 				journalCompletion(this.#host.sessionManager, { purpose: "thinking-probe", usageOnly: true }),

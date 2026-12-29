@@ -24,6 +24,7 @@ import { collectOnlineTinyCandidates, expandOnlineTinyModelFallbacks } from "../
 import type { Settings } from "../config/settings";
 import titleMarkerInstruction from "../prompts/system/title-marker-instruction.md" with { type: "text" };
 import titleSystemPrompt from "../prompts/system/title-system.md" with { type: "text" };
+import type { CompletionJournal } from "../session/model-usage-journal";
 import { cfgRetryModelFallback } from "../session/settings";
 import { isLowSignalTitleInput, isNoTitleSentinel, normalizeGeneratedTitle } from "../tiny/text";
 import { tinyTitleClient } from "../tiny/title-client";
@@ -216,7 +217,7 @@ function getTitleModels(registry: ModelRegistry, settings: Settings, currentMode
  */
 export interface TitleUsageReporter {
 	(message: AssistantMessage, prompt: string): void;
-	probe?: (message: AssistantMessage) => void;
+	probe?: CompletionJournal["probe"];
 }
 
 /** Hand one title attempt to the caller's ledger. Best-effort: accounting never fails a title. */
@@ -466,7 +467,7 @@ async function generateTitleOnlineWithModels(
 							sessionId,
 							maxTokens,
 							disableReasoning: true,
-							onThinkingProbeUsage: onUsage?.probe,
+							...onUsage?.probe,
 							// Greedy decode: titling is extraction, not generation. Backends that
 							// default temperature high (e.g. Ollama's 0.8) otherwise garble names
 							// from the message ("hashline" → "HasHroshi"). Providers whose models

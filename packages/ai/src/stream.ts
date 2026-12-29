@@ -1140,7 +1140,11 @@ function streamSimpleRequest<TApi extends Api>(
 			if (model.api !== "openai-codex-responses") standardEffort(requestOptions.reasoning);
 		}
 	}
-	return withProbedThinking(model, context, requestOptions, streamSimpleDispatch);
+	const limit =
+		model.thinking?.unverified || model.thinking?.dialectUnverified
+			? resolveProviderInFlightLimit(model.provider, authPolicyFor(model.provider)?.maxInFlight, requestOptions)
+			: undefined;
+	return withProbedThinking(model, context, requestOptions, streamSimpleDispatch, limit);
 }
 
 function streamSimpleDispatch<TApi extends Api>(

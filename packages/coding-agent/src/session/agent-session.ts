@@ -7577,6 +7577,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 
 	/** Cancel scheduled continuations; `reason` labels a continuation already running, as `agent.abort(reason)` does. */
 	async #cancelPostPromptTasks(reason?: string): Promise<void> {
+		this.sessionManager.cancelThinkingProbes();
 		this.#postPromptTasksAbortController.abort(reason);
 		this.#postPromptTasksAbortController = new AbortController();
 		this.#ttsr.resolveResume();
@@ -9194,6 +9195,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	beginDispose(): void {
 		this.#independentMoveWriter.assertWritable();
 		this.#isDisposed = true;
+		this.sessionManager.cancelThinkingProbes();
 		this.#wakeInFlightDrainWaiters();
 		this.#wakeQueueDrainWaiters();
 		for (const dispose of this.#disposers.splice(0)) dispose();
@@ -15935,7 +15937,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 						costGate.record(message.usage.cost.total);
 						this.#reportTitleUsage(usageOwner, "title", message, prompt);
 					},
-					{ probe: journalCompletion(this.sessionManager, { purpose: "thinking-probe", usageOnly: true }) },
+					{ probe: journalCompletion(this.sessionManager, { purpose: "title" })?.probe },
 				),
 			),
 		);
