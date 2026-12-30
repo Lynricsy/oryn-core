@@ -108,7 +108,7 @@ scripts/oryn/sync.sh
 
 - **Core 19.8.15 同步**：合入 nornzach 19.8.14 和官方 v19.8.15。保留 Oryn 的 RPC 应答预算、落盘通知、计划模式恢复、工具名单限制及新模型按需刷新。`get_state` 的工具清单改为按 `includeDump` 获取；旁问工具还必须出现在主会话已声明的工具里。会话租约异步查询与后台认领共用上游有序队列。网关优先使用 OpenAI 系原生结构化输出，其他协议保留 Oryn 的 Chat Completions 适配。
 
-- **Core 19.9.0 同步**：合入 nornzach 19.8.16 和官方 `v19.9.0`。普通线程在 `eval` 里使用 `media`，设置改为 `media.enabled`，审批规则使用 `media`。全局助手不能运行 `eval`，只在受限工具名单明确列出 `generate_image` 时注册专用出图工具；它与普通线程的本地图片模型共用 `media-image.ts` 的执行和用量记录，输出限定在临时目录。同步后跑 `test/tools/restricted-image.test.ts` 与 `test/tools/media-image.test.ts`。`get_context_report` 保留供 Oryn 使用，新 `get_context_breakdown` 是另一种分类口径。
+- **Core 19.9.0 同步**：合入 nornzach 19.8.16 和官方 `v19.9.0`。普通线程在 `eval` 里使用 `media`，设置改为 `media.enabled`，审批规则使用 `media`。全局助手和 Space 不开放 `eval`。仅当 `media.enabled` 开启且受限工具名单明确列出 `generate_image` 时，才注册专用出图工具。Space 使用 `--no-tools --tools todo,generate_image`，只能文生图，不接受参考图、网址或指定输出路径；同时在 `config.yml` 保留 `generate_image.enabled: false`，防止旧版 Core 开启读图。全局助手的名单还包含 `read`，可以用本地图片或内联图片编辑。两者与普通线程共用 `media-image.ts` 的用量记录，图片保存在临时目录并内联返回。同步后跑 `test/tools/restricted-image.test.ts` 与 `test/tools/media-image.test.ts`。`get_context_report` 保留供 Oryn 使用，新 `get_context_breakdown` 是另一种分类口径。
 
 ## 脚本
 

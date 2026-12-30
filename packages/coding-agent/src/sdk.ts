@@ -4604,14 +4604,15 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 			restrictToolNames && options.allowRestrictedCustomTools !== true
 				? []
 				: (options.customTools?.filter(tool => !isLegacyBuiltinToolDefinition(tool)) ?? []);
-		// 全局助手只允许显式列出的出图工具，不能为此开放 eval。
+		// 受限会话的生图不需要 eval；没有 read 的 Space 只能文生图。
 		if (
 			restrictToolNames &&
 			options.toolNames?.includes("generate_image") &&
 			cfgMediaEnabled.get(settings) &&
 			!explicitCustomTools.some(tool => tool.name === "generate_image")
 		) {
-			explicitCustomTools.push(restrictedImageTool as unknown as CustomTool);
+			const imageTool = restrictedImageTool(options.toolNames.includes("read"), settings);
+			explicitCustomTools.push(imageTool as unknown as CustomTool);
 		}
 		const explicitCustomToolNames = new Set(explicitCustomTools.map(tool => tool.name));
 		const sdkMcpTools =
