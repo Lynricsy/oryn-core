@@ -323,7 +323,6 @@ For the bash tool specifically:
 
 ## Commands
 
-- NEVER commit unless asked.
 - Commit messages carry no AI attribution trailers — no `Generated with`, `Co-Authored-By`, or similar lines.
 - Never use `tsc`/`npx tsc` — always `bun check`.
 - **Sync `node_modules` before blaming `main` for `bun check` failures.** Run `bun install --frozen-lockfile` (plain `bun install` only when editing `package.json` dependencies) in any fresh worktree, after pulling/rebasing `package.json`/`bun.lock`, and **before dismissing `oxfmt --check`, `oxlint`, or `check:types` failures on untouched files as pre-existing on `main`**. Copy-on-write worktrees (`/wt`, `omp worktree add`) clone the source checkout's `node_modules/` as-is, so stale `oxfmt`, `oxlint`, or `@types/bun` execute without `command not found` and fail on clean files; plain `git worktree add` omits `node_modules/` and `prepare` outputs altogether.
