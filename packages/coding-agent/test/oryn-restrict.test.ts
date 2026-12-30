@@ -79,6 +79,27 @@ describe("read.remoteOnly", () => {
 		await removeWithRetries(testDir);
 	});
 
+	it("follows public links without sending the next request to a private redirect target", async () => {
+		const targets: string[] = [];
+		const session = createSession(testDir, true);
+		const tools = await createTools({
+			...session,
+			fetch: async input => {
+				const url = String(input);
+				targets.push(url);
+				if (url === "http://example.org/public") return Response.redirect("http://example.org/next");
+				if (url === "http://example.org/next") return Response.redirect("http://127.0.0.1:7811/private");
+				return new Response(secret);
+			},
+		});
+		const read = tools.find(entry => entry.name === "read");
+		if (!read) throw new Error("read tool missing");
+		const result = await read.execute("redirect", { path: "http://example.org/public" });
+		expect(targets).toContain("http://example.org/next");
+		expect(targets.every(url => url.startsWith("http://example.org/"))).toBe(true);
+		expect(resultText(result)).not.toContain(secret);
+	});
+
 	it("reads public web pages", async () => {
 		const readUrl = stubReader();
 		const tool = await readTool(testDir, true);

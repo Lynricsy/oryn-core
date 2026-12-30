@@ -15,13 +15,13 @@ import { LeanSessionKit } from "../helpers/sdk-lean-session";
 
 describe("Oryn restricted image generation", () => {
 	const assistantTools = ["read", "write", "web_search", "generate_image"];
-	const spaceTools = ["todo", "generate_image"];
+	const spaceTools = ["todo", "generate_image", "web_search", "read"];
 
 	async function startSpace(kit: LeanSessionKit) {
 		const cwd = kit.dir.path();
 		await Bun.write(
 			kit.dir.join("config.yml"),
-			"media:\n  enabled: true\ngenerate_image:\n  enabled: false\nmodelRoles:\n  image: deepinfra/test-image\n",
+			"media:\n  enabled: true\ngenerate_image:\n  enabled: false\nread:\n  remoteOnly: true\nmodelRoles:\n  image: deepinfra/test-image\n",
 		);
 		const settings = await Settings.loadReadOnly({ cwd, agentDir: cwd });
 		const session = await kit.start({ restrictToolNames: true, toolNames: spaceTools, settings });
@@ -40,7 +40,7 @@ describe("Oryn restricted image generation", () => {
 		expect(toolWireSchema(tool).properties).toHaveProperty("input");
 	});
 
-	it("offers Space text-to-image without exposing references, destinations or any other tools", async () => {
+	it("keeps Space image generation text-only when read is limited to web pages", async () => {
 		await using kit = new LeanSessionKit();
 		const { session, tool } = await startSpace(kit);
 		expect(session.getActiveToolNames().toSorted()).toEqual(spaceTools.toSorted());

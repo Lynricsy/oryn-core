@@ -43,6 +43,7 @@ import { xaiModelChain } from "../web/search/providers/xai";
 import { parseXUrl } from "../web/x";
 import { cfgBrowserEnabled } from "./browser/settings";
 import { applyListLimit } from "./list-limit";
+import { cfgReadRemoteOnly, orynRemoteOnlyRefusal } from "./oryn-restrict";
 import { parseTailCount, type ResolvedExternalSearchUrl } from "./path-utils";
 import { parseLineRanges } from "./line-ranges";
 import { isReadableUrlPath } from "./details/read";
@@ -433,21 +434,31 @@ async function renderUrl(url: string, ctx: RenderContext): Promise<FetchRenderRe
 	url = repairCollapsedScheme(url);
 	if (!/^https?:\/\//i.test(url)) url = `https://${url}`;
 
+	const remoteOnly = cfgReadRemoteOnly.get(session.settings);
+	const allowBackends = !raw && !remoteOnly;
 	const output = await readUrl(url, {
 		raw,
 		// The whole visible page, not the reader's main-content guess: measured on LexBench-Web-Fetch, auto
 		// selection kept 8/30 pages' required content, full 18/30.
 		mode: raw ? undefined : "full",
 		hidden: "reachable",
-		browser: !raw && cfgBrowserEnabled.get(session.settings),
+		browser: allowBackends && cfgBrowserEnabled.get(session.settings),
 		sites: !raw,
 		apiUserAgent: USER_AGENT,
 		nowMs: Date.now(),
-		...(!raw && (await siteReaderOptions(url, ctx))),
-		...(!raw && (await remoteReaderOptions(session.settings))),
+		...(allowBackends && (await siteReaderOptions(url, ctx))),
+		...(allowBackends && (await remoteReaderOptions(session.settings))),
 		timeoutMs: timeout * 1000,
 		signal,
-		fetch: session.fetch,
+		// HttpSession 逐跳调用此传输层。重定向和站点提取器产生的新地址也必须是公网 URL。
+		fetch: remoteOnly
+			? (input, init) => {
+					const target = input instanceof Request ? input.url : String(input);
+					const refusal = orynRemoteOnlyRefusal(undefined, target);
+					if (refusal) throw new ToolError(refusal);
+					return (session.fetch ?? fetch)(input, init);
+				}
+			: session.fetch,
 		skipBody: contentType => shouldSkipBodyDownload(contentType, url, ctx.media),
 	});
 	const base: ResultBase = { url, finalUrl: output.url || url, fetchedAt, notes: output.notes };
@@ -675,6 +686,8 @@ async function renderUrlJsonQuery(url: string, ctx: RenderContext): Promise<Fetc
  * download is no archive, so the URL is fetched as written.
  */
 async function renderUrlArchiveMember(url: string, ctx: RenderContext): Promise<FetchRenderResult | null> {
+	// 归档成员的二次下载不走上面的逐跳检查。受限会话只按普通网页处理。
+	if (cfgReadRemoteOnly.get(ctx.session.settings)) return null;
 	const candidate = parseArchivePathCandidates(url).find(
 		entry => entry.subPath !== "" && isReadableUrlPath(entry.archivePath),
 	);

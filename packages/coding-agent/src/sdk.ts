@@ -340,6 +340,7 @@ import { createSpeculativeToolExecutionConfig } from "./speculation/host";
 import { closeAllConnections } from "./ssh/connection-manager";
 import { peekStencilAuth } from "./stencil/credential";
 import { knownMediaKinds, refreshMediaKinds } from "./stencil/media-roster";
+import { cfgReadRemoteOnly } from "./tools/oryn-restrict";
 import { restrictedImageTool } from "./tools/restricted-image";
 import { orynIntentDescription } from "./utils/oryn-language";
 import {
@@ -4611,7 +4612,9 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 			cfgMediaEnabled.get(settings) &&
 			!explicitCustomTools.some(tool => tool.name === "generate_image")
 		) {
-			const imageTool = restrictedImageTool(options.toolNames.includes("read"), settings);
+			// 只读网页的 read 不能用来授权读取本机参考图。
+			const allowLocalImages = options.toolNames.includes("read") && !cfgReadRemoteOnly.get(settings);
+			const imageTool = restrictedImageTool(allowLocalImages, settings);
 			explicitCustomTools.push(imageTool as unknown as CustomTool);
 		}
 		const explicitCustomToolNames = new Set(explicitCustomTools.map(tool => tool.name));
