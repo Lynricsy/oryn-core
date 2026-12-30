@@ -1,7 +1,50 @@
-import { $ } from "bun";
+import * as childProcess from "node:child_process";
 import * as fs from "node:fs";
+import * as os from "node:os";
 import * as path from "node:path";
 import { loadNative } from "./loader-state.js";
+
+/**
+ * Run a child process off the event loop, capturing its output as bytes. A
+ * non-zero exit resolves, and a signal death resolves to `128 + signal` like a
+ * shell; rejects only when the process could not be started.
+ * @param {string} command
+ * @param {string[]} args
+ * @param {{ cwd?: string; env?: Record<string, string | undefined> }} [options]
+ * @returns {Promise<{ exitCode: number; stdout: Buffer; stderr: Buffer }>}
+ */
+function runCommand(command, args, options = {}) {
+	const { promise, resolve, reject } = Promise.withResolvers();
+	const child = childProcess.spawn(command, args, {
+		cwd: options.cwd,
+		env: options.env,
+		stdio: ["ignore", "pipe", "pipe"],
+	});
+	const stdout = [];
+	const stderr = [];
+	child.stdout?.on("data", chunk => stdout.push(chunk));
+	child.stderr?.on("data", chunk => stderr.push(chunk));
+	child.once("error", reject);
+	child.once("close", (code, signal) => {
+		resolve({
+			exitCode: code ?? 128 + os.constants.signals[signal],
+			stdout: Buffer.concat(stdout),
+			stderr: Buffer.concat(stderr),
+		});
+	});
+	return promise;
+}
+
+/**
+ * Run a child process and decode its stdout as UTF-8 text.
+ * @param {string} command
+ * @param {string[]} args
+ * @param {{ cwd?: string }} [options]
+ * @returns {Promise<string>}
+ */
+async function runCommandText(command, args, options = {}) {
+	return (await runCommand(command, args, options)).stdout.toString("utf-8");
+}
 
 let native;
 function api() {
@@ -159,23 +202,9 @@ function formatHookTimeout(timeoutMs) {
 	return `${timeoutMs}ms`;
 }
 
-function concatBytes(chunks) {
-	if (chunks.length === 0) return new Uint8Array();
-	if (chunks.length === 1) return chunks[0];
-	let total = 0;
-	for (const chunk of chunks) total += chunk.byteLength;
-	const combined = new Uint8Array(total);
-	let offset = 0;
-	for (const chunk of chunks) {
-		combined.set(chunk, offset);
-		offset += chunk.byteLength;
-	}
-	return combined;
-}
-
 function appendDiagnosticStderr(stderr, message) {
-	const suffix = new TextEncoder().encode(stderr.byteLength > 0 ? `\n${message}` : message);
-	return concatBytes(stderr.byteLength > 0 ? [stderr, suffix] : [suffix]);
+	const suffix = Buffer.from(stderr.byteLength > 0 ? `\n${message}` : message, "utf-8");
+	return stderr.byteLength > 0 ? Buffer.concat([stderr, suffix]) : suffix;
 }
 
 function signalProcessGroupOrChild(child, signal) {
@@ -194,66 +223,79 @@ function signalProcessGroupOrChild(child, signal) {
 	}
 }
 
-function collectStream(stream) {
-	const chunks = [];
-	const reader = stream.getReader();
-	let done = false;
-	const reading = (async () => {
-		try {
-			for (;;) {
-				const { value, done: streamDone } = await reader.read();
-				if (streamDone) break;
-				if (value) chunks.push(value);
-			}
-		} catch {
-			// Stream closed or cancelled during forced teardown.
-		} finally {
-			done = true;
-			reader.releaseLock();
-		}
-	})();
-	return {
-		reading,
-		cancel: () => {
-			if (!done) void reader.cancel().catch(() => {});
-		},
-		bytes: () => concatBytes(chunks),
-	};
-}
-
-async function runHookProcess(argv, { cwd, env, signal, timeoutMs = DEFAULT_POST_CHECKOUT_HOOK_TIMEOUT_MS }) {
+/**
+ * Run a hook process off the event loop with bounded runtime and abort support.
+ * Rejects when the process cannot be spawned; maps an unrequested signal death
+ * to `128 + signal`, timeout to 124, and caller abort to 130.
+ */
+function runHookProcess(command, args, { cwd, env, signal, timeoutMs = DEFAULT_POST_CHECKOUT_HOOK_TIMEOUT_MS }) {
 	const effectiveTimeoutMs =
 		typeof timeoutMs === "number" && Number.isFinite(timeoutMs) && timeoutMs > 0
 			? timeoutMs
 			: DEFAULT_POST_CHECKOUT_HOOK_TIMEOUT_MS;
 
 	if (signal?.aborted) {
-		return {
+		return Promise.resolve({
 			exitCode: 130,
 			stdout: new Uint8Array(),
 			stderr: new TextEncoder().encode("aborted"),
-		};
+		});
 	}
 
-	const child = Bun.spawn(argv, {
+	const { promise, resolve, reject } = Promise.withResolvers();
+	const child = childProcess.spawn(command, args, {
 		cwd,
 		env: { ...(env ?? process.env), ...(process.platform !== "win32" ? { PWD: cwd } : {}) },
-		stdin: "ignore",
-		stdout: "pipe",
-		stderr: "pipe",
+		stdio: ["ignore", "pipe", "pipe"],
 		detached: process.platform !== "win32",
 		windowsHide: true,
 	});
 
-	const stdoutCollector = collectStream(child.stdout);
-	const stderrCollector = collectStream(child.stderr);
+	const stdout = [];
+	const stderr = [];
+	child.stdout?.on("data", chunk => stdout.push(chunk));
+	child.stderr?.on("data", chunk => stderr.push(chunk));
 
 	let termination = null;
 	let killTimer;
+	let drainTimer;
 	let exited = false;
+	let settled = false;
+
+	const cleanup = () => {
+		clearTimeout(timeoutTimer);
+		if (killTimer !== undefined) clearTimeout(killTimer);
+		if (drainTimer !== undefined) clearTimeout(drainTimer);
+		signal?.removeEventListener("abort", onAbort);
+	};
+
+	const settle = (code, exitSignal) => {
+		if (settled) return;
+		settled = true;
+		cleanup();
+		const stdoutBytes = Buffer.concat(stdout);
+		const stderrBytes = Buffer.concat(stderr);
+		if (termination !== null) {
+			const diagnostic =
+				termination === "timeout" ? `timed out after ${formatHookTimeout(effectiveTimeoutMs)}` : "aborted";
+			resolve({
+				exitCode: termination === "timeout" ? 124 : 130,
+				stdout: stdoutBytes,
+				stderr: appendDiagnosticStderr(stderrBytes, diagnostic),
+			});
+			return;
+		}
+		const signalCode =
+			exitSignal && os.constants.signals[exitSignal] !== undefined ? 128 + os.constants.signals[exitSignal] : 1;
+		resolve({
+			exitCode: code ?? signalCode,
+			stdout: stdoutBytes,
+			stderr: stderrBytes,
+		});
+	};
 
 	const terminate = reason => {
-		if (termination !== null || exited) return;
+		if (termination !== null || exited || settled) return;
 		termination = reason;
 		signalProcessGroupOrChild(child, "SIGTERM");
 		killTimer = setTimeout(() => {
@@ -268,38 +310,35 @@ async function runHookProcess(argv, { cwd, env, signal, timeoutMs = DEFAULT_POST
 	const onAbort = () => terminate("abort");
 	signal?.addEventListener("abort", onAbort, { once: true });
 
-	let exitCode;
-	try {
-		exitCode = await child.exited;
+	child.once("error", error => {
+		if (settled) return;
 		exited = true;
-	} finally {
+		settled = true;
+		cleanup();
+		reject(error);
+	});
+
+	child.once("exit", (code, exitSignal) => {
+		exited = true;
 		clearTimeout(timeoutTimer);
 		if (killTimer !== undefined) clearTimeout(killTimer);
 		signal?.removeEventListener("abort", onAbort);
-	}
+		if (termination !== null && !settled) {
+			drainTimer = setTimeout(() => {
+				child.stdout?.destroy();
+				child.stderr?.destroy();
+				settle(code, exitSignal);
+			}, HOOK_STREAM_DRAIN_AFTER_KILL_MS);
+			drainTimer.unref?.();
+		}
+	});
 
-	if (termination !== null) {
-		await Promise.race([
-			Promise.all([stdoutCollector.reading, stderrCollector.reading]),
-			Bun.sleep(HOOK_STREAM_DRAIN_AFTER_KILL_MS),
-		]);
-		stdoutCollector.cancel();
-		stderrCollector.cancel();
-		const diagnostic =
-			termination === "timeout" ? `timed out after ${formatHookTimeout(effectiveTimeoutMs)}` : "aborted";
-		return {
-			exitCode: termination === "timeout" ? 124 : 130,
-			stdout: stdoutCollector.bytes(),
-			stderr: appendDiagnosticStderr(stderrCollector.bytes(), diagnostic),
-		};
-	}
+	child.once("close", (code, exitSignal) => {
+		exited = true;
+		settle(code, exitSignal);
+	});
 
-	await Promise.all([stdoutCollector.reading, stderrCollector.reading]);
-	return {
-		exitCode: typeof exitCode === "number" ? exitCode : 1,
-		stdout: stdoutCollector.bytes(),
-		stderr: stderrCollector.bytes(),
-	};
+	return promise;
 }
 
 /**
@@ -316,7 +355,7 @@ export async function runPostCheckoutHook(worktreeRoot, head, options) {
 	}
 	const nullOid = "0".repeat(head.length);
 	if (await gitPredatesHookRun()) return runPostCheckoutHookFile(worktreeRoot, nullOid, head, options);
-	return runHookProcess(["git", "hook", "run", "--ignore-missing", "post-checkout", "--", nullOid, head, "1"], {
+	return runHookProcess("git", ["hook", "run", "--ignore-missing", "post-checkout", "--", nullOid, head, "1"], {
 		cwd: worktreeRoot,
 		signal: options?.signal,
 		timeoutMs: options?.timeoutMs,
@@ -325,7 +364,7 @@ export async function runPostCheckoutHook(worktreeRoot, head, options) {
 
 /** True when the `git` on PATH predates the `git hook run` subcommand (Git 2.36). */
 async function gitPredatesHookRun() {
-	const match = /\d+\.\d+/.exec(await $`git --version`.quiet().nothrow().text());
+	const match = /\d+\.\d+/.exec(await runCommandText("git", ["--version"]));
 	if (!match) return false;
 	const [major, minor] = match[0].split(".").map(Number);
 	return major < 2 || (major === 2 && minor < 36);
@@ -350,8 +389,12 @@ async function runPostCheckoutHookFile(worktreeRoot, nullOid, head, options) {
 			stderr: new TextEncoder().encode("aborted"),
 		};
 	}
-	const configured = (await $`git config --path --get core.hooksPath`.cwd(worktreeRoot).quiet().nothrow().text()).trim();
-	const commonDir = (await $`git rev-parse --git-common-dir`.cwd(worktreeRoot).quiet().nothrow().text()).trim();
+	const configured = (
+		await runCommandText("git", ["config", "--path", "--get", "core.hooksPath"], { cwd: worktreeRoot })
+	).trim();
+	const commonDir = (
+		await runCommandText("git", ["rev-parse", "--git-common-dir"], { cwd: worktreeRoot })
+	).trim();
 	const hooksDir = configured || path.join(commonDir || ".git", "hooks");
 	const file = path.resolve(worktreeRoot, hooksDir, "post-checkout");
 	const executable = await fs.promises.access(file, fs.constants.X_OK).then(
@@ -359,9 +402,9 @@ async function runPostCheckoutHookFile(worktreeRoot, nullOid, head, options) {
 		() => false,
 	);
 	if (!executable) return { exitCode: 0, stdout: new Uint8Array(), stderr: new Uint8Array() };
-	const execPath = (await $`git --exec-path`.quiet().nothrow().text()).trim();
+	const execPath = (await runCommandText("git", ["--exec-path"])).trim();
 	const currentPath = process.env.PATH;
-	return runHookProcess([file, nullOid, head, "1"], {
+	return runHookProcess(file, [nullOid, head, "1"], {
 		cwd: worktreeRoot,
 		env: {
 			...process.env,

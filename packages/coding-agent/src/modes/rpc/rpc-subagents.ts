@@ -451,6 +451,7 @@ export class RpcSubagentRegistry {
 			lastUpdate: Date.now(),
 			spawnedAt,
 			progress: existing?.progress,
+			compactionBoundaries: existing?.compactionBoundaries,
 		};
 		this.#rememberTranscriptSession(payload.id, sessionFile);
 		if (isTerminalLifecycleStatus(payload.status)) {
@@ -493,6 +494,7 @@ export class RpcSubagentRegistry {
 			parentSubagentId: payload.parentSubagentId ?? existing?.parentSubagentId,
 			spawnedAt: existing.spawnedAt,
 			progress,
+			compactionBoundaries: payload.compactionBoundaries,
 		});
 		if (this.#subscriptionLevel !== "off") {
 			this.#output({ type: "subagent_progress", payload });

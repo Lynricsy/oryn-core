@@ -23,7 +23,7 @@ export interface RpcChatConfig {
  */
 import type { AgentMessage, AgentToolResult, ThinkingLevel, ToolLoadMode } from "@oh-my-pi/pi-agent-core";
 import type { CompactionResult } from "@oh-my-pi/pi-agent-core/compaction";
-import type { RichText } from "@oh-my-pi/pi-wire";
+import type { ModelPresetsState, RichText } from "@oh-my-pi/pi-wire";
 import type {
 	AssistantMessage,
 	AssistantMessageEvent,
@@ -35,6 +35,7 @@ import type {
 	TextContent,
 	ThinkingContent,
 	ToolExample,
+	UsageCredits,
 	UsageModelShare,
 } from "@oh-my-pi/pi-ai";
 import type { ModelKind } from "@oh-my-pi/pi-catalog/types";
@@ -66,8 +67,10 @@ import type {
 } from "../../session/agent-session-types";
 import type { BtwHistoryRecord } from "../../session/btw-history";
 import type { WireSessionEvent } from "../../session/loop-end-wire";
+import type { ContextCategoryBreakdown } from "../../session/context-view-model";
 import type { SessionLeaseReport } from "../../session/session-storage";
 import type { CacheWarmingMode } from "../../session/cache-warmer";
+import type { CompactionBoundaries } from "../../session/context-usage";
 import type { IdleMaintenancePlan } from "../../session/idle-maintenance";
 import type { FileEntry, SessionEntry, SessionTreeNode } from "../../session/session-entries";
 import type { UsageLimitState } from "../../session/usage-limit";
@@ -365,6 +368,7 @@ export type RpcCommand =
 			sessionId: string;
 			pinned: boolean;
 	  }
+	| { id?: string; type: "get_context_breakdown" }
 	| { id?: string; type: "get_session_lease"; sessionIds: string[] }
 	| { id?: string; type: "export_html"; outputPath?: string }
 	| {
@@ -823,7 +827,18 @@ export type RpcCommand =
 	  }
 
 	// Side questions (/btw); answers stream as `btw_delta` / `btw_record` frames
-	| { id?: string; type: "btw"; question: string; recordId?: string; inject?: boolean; images?: ImageContent[] }
+	| {
+			id?: string;
+			type: "btw";
+			question: string;
+			recordId?: string;
+			inject?: boolean;
+			images?: ImageContent[];
+			/** Skip disk history persistence and `<btw>` user-prompt wrapping (headless side-channel). */
+			ephemeral?: boolean;
+			/** Optional cap on read-only tool rounds (`read`/`grep`/`glob`); `0` disables read tools. */
+			maxReadRounds?: number;
+	  }
 	| { id?: string; type: "btw_aside"; question: string; images?: ImageContent[] }
 	| { id?: string; type: "btw_cancel"; recordId?: string }
 	| { id?: string; type: "btw_inject"; recordId: string }
@@ -958,6 +973,10 @@ export interface RpcSessionState {
 	activeModelPreset?: RpcActiveModelPreset | null;
 	/** Configured default preset name for new sessions (`modelPreset`), if set. */
 	defaultModelPreset?: string | null;
+	/** Saved model presets (sorted, project-layer ones included) and the session's active preset. */
+	modelPresets: ModelPresetsState;
+	/** Where automatic compaction runs, in percent of the context window; `null` when no automatic compaction would run or the window is unknown. */
+	compactionBoundaries: CompactionBoundaries | null;
 	/** Whether a prewalk model switch is armed and waiting for the first edit/write. */
 	prewalkArmed?: boolean;
 	/** Process-global agent pause state. */
@@ -1544,6 +1563,8 @@ export interface RpcUsageReport {
 	account?: string;
 	/** Saved rate-limit resets available to redeem, when reported. */
 	resetCreditsAvailable?: number;
+	/** Purchased credit balance and spend state, when the provider reports them. */
+	credits?: UsageCredits;
 	/** Provider-reported plan metadata (e.g. Stencil `omp pass` / `Max` subscription tier). */
 	metadata?: {
 		subscriptionPlan?: string;
@@ -1610,6 +1631,17 @@ export interface RpcSettingsSchemaResult {
 	tabs: Array<{ id: string; label: string; groups: string[] }>;
 }
 
+/** Soonest expiring or expired OAuth login deadline for a provider with fixed-lifetime grants. */
+export interface RpcProviderLoginExpiry {
+	endsAtMs: number;
+	remainingMs: number;
+	daysLeft: number;
+	tokenBound: boolean;
+	stated: boolean;
+	accountLabel?: string;
+	loginId?: string;
+}
+
 /** A configured model provider and its auth/config state. */
 export interface RpcProviderInfo {
 	id: string;
@@ -1620,6 +1652,8 @@ export interface RpcProviderInfo {
 	authKind?: "oauth" | "apikey" | "env";
 	/** Account identity (email/org) for OAuth providers. */
 	account?: string;
+	/** Soonest OAuth login expiring within the warning window or already expired, when applicable. */
+	loginExpiry?: RpcProviderLoginExpiry;
 	/** True when the provider has a registered interactive credential flow. */
 	loginAvailable: boolean;
 	/** True when `set_api_key` can sign the provider in: it also reads an API key from the environment. */
@@ -2404,6 +2438,8 @@ export interface RpcSubagentSnapshot {
 	/** When the agent first started, ms since the epoch; a revival keeps the first start. */
 	spawnedAt?: number;
 	progress?: AgentProgress;
+	/** See {@link SubagentProgressPayload.compactionBoundaries}. */
+	compactionBoundaries?: CompactionBoundaries | null;
 	parentToolCallId?: string;
 	/** Registry id of the spawning subagent for nested spawns; absent at the root. */
 	parentSubagentId?: string;
@@ -3263,6 +3299,13 @@ export type RpcResponse =
 			command: "get_session_stats";
 			success: true;
 			data: SessionStats & { localDirectory?: string };
+	  }
+	| {
+			id?: string;
+			type: "response";
+			command: "get_context_breakdown";
+			success: true;
+			data: ContextCategoryBreakdown;
 	  }
 	| { id?: string; type: "response"; command: "get_session_lease"; success: true; data: SessionLeaseReport }
 	| {

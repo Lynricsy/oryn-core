@@ -619,10 +619,12 @@ function interactionStatusError(
 // Streaming
 // ---------------------------------------------------------------------------
 
-type ToolCallBlock = ToolCall & {
-	[kStreamingPartialJson]?: string;
-	[kStreamingLastParseLen]?: number;
-};
+type ToolCallBlock = ToolCall & { [kStreamingPartialJson]?: string; [kStreamingLastParseLen]?: number };
+
+function clearToolCallStreamingState(block: ToolCallBlock): void {
+	clearStreamingPartialJson(block);
+	if (Object.hasOwn(block, kStreamingLastParseLen)) block[kStreamingLastParseLen] = undefined;
+}
 
 type OpenStep =
 	| { kind: "thought"; contentIndex: number; block: ThinkingContent }
@@ -856,7 +858,7 @@ class InteractionStepFolder {
 		if (open.kind === "call") {
 			const toolCall = open.block;
 			toolCall.arguments = parseToolCallArguments(toolCall[kStreamingPartialJson]);
-			clearStreamingPartialJson(toolCall);
+			clearToolCallStreamingState(toolCall);
 			this.#stream.push({ type: "toolcall_end", contentIndex: open.contentIndex, toolCall, partial: this.#output });
 			return;
 		}
@@ -990,7 +992,7 @@ const streamGoogleInteractionsOnce = (
 			stream.end();
 		} catch (error) {
 			for (const block of output.content) {
-				if (block.type === "toolCall") clearStreamingPartialJson(block);
+				if (block.type === "toolCall") clearToolCallStreamingState(block);
 			}
 			const result = await AIError.finalize(error, {
 				api: model.api,

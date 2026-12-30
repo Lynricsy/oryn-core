@@ -114,6 +114,7 @@ import { type ArtifactManagerApi, writeArtifact } from "../session/artifacts";
 import type { AuthStorage } from "../session/auth-storage";
 import { type CostCapRefusal, CostCapError, type CostGateApi } from "../session/cost-gate";
 import { type ContinuingSubagents, INTERRUPTED_TURN_ERROR } from "../session/exit-diagnostics";
+import type { CompactionBoundaries } from "../session/context-usage";
 import { SKILL_PROMPT_MESSAGE_TYPE, usageContextTokens } from "../session/messages";
 import type { CompletionJournal } from "../session/model-usage-journal";
 import { canArmPrewalkHandoff } from "../session/prewalk";
@@ -126,11 +127,11 @@ import {
 	AUTO_THINKING,
 	assertModelFitsTaskEffortCeiling,
 	capEffortCeilingAtParent,
-	clampThinkingLevelToCeiling,
 	concreteThinkingLevel,
 	effortCeilingFor,
 	prewalkWouldBeNoop,
 	resolveTaskEffortLevel,
+	resolveThinkingLevelForModelWithinCeiling,
 	type TaskEffort,
 	type ThinkingLevelCeiling,
 } from "../thinking/levels";
@@ -2161,6 +2162,7 @@ function createSubagentRunMonitor(args: RunMonitorArgs): SubagentRunMonitor {
 	// Shallow copy of the last emitted progress: a snapshot that differs from it only in `durationMs` is dropped.
 	// Sound because every progress field is replaced, never mutated in place, and only when its value changes.
 	let lastEmittedProgress: AgentProgress | undefined;
+	let compactionBoundaries: CompactionBoundaries | null | undefined;
 
 	// Recompute progress.recentOutput from the capped tail. Deferred: text_delta
 	// appends only extend the tail and mark it dirty; the (up to 8KB) split/filter
@@ -2248,6 +2250,11 @@ function createSubagentRunMonitor(args: RunMonitorArgs): SubagentRunMonitor {
 			progress.lastIntent ?? (progress.currentTool ? `running ${progress.currentTool}` : undefined);
 		if (activityGist && activeSession) reportActivity(activityGist, activeSession, now);
 		if (!force && now - lastProgressEmitMs < PROGRESS_HEARTBEAT_MS && !progressChangedSinceEmit()) return;
+		// A switched-to model that has not answered yet is not the one `progress` describes: keep the last positions.
+		const model = activeSession?.model;
+		if (activeSession && model && formatModelStringWithRouting(model) === progress.resolvedModelIdentity) {
+			compactionBoundaries = activeSession.compactionBoundaries;
+		}
 		progress.durationMs = now - startTime;
 		lastEmittedProgress = { ...progress };
 		onProgress?.({ ...progress });
@@ -2261,6 +2268,7 @@ function createSubagentRunMonitor(args: RunMonitorArgs): SubagentRunMonitor {
 			detached: args.detached,
 			assignment,
 			progress: { ...progress },
+			compactionBoundaries,
 			sessionFile: args.sessionFile,
 		};
 		emitSubagentFrame(args.eventBus, args.subagentEventBus, TASK_SUBAGENT_PROGRESS_CHANNEL, progressPayload);
@@ -6116,9 +6124,11 @@ async function runSubprocessOnThisThread(options: ExecutorOptions): Promise<Sing
 				options.effort !== undefined && !perCallLevel
 					? resolveTaskEffortLevel(model, options.effort, modelEffortCeiling)
 					: undefined;
+			const resolveSpawnLevel = (level: ConfiguredThinkingLevel | undefined) =>
+				resolveThinkingLevelForModelWithinCeiling(model, level, modelEffortCeiling) ?? level;
 			const explicitLevel =
 				explicitThinkingLevel && resolvedThinkingLevel !== AUTO_THINKING
-					? clampThinkingLevelToCeiling(model, resolvedThinkingLevel, modelEffortCeiling)
+					? resolveSpawnLevel(resolvedThinkingLevel)
 					: resolvedThinkingLevel;
 			// `:parent` replaces the selector's own level, including one its role value names.
 			const parentLevel = inheritedParentThinkingLevel(
@@ -6143,16 +6153,18 @@ async function runSubprocessOnThisThread(options: ExecutorOptions): Promise<Sing
 						? formatModelSelectorValue(progress.resolvedModelIdentity, displayLevel)
 						: progress.resolvedModelIdentity;
 			}
-			// Precedence: a parent thinking `off` > per-call `:level` > caller `effort` > the parent's level for a
-			// `:parent` selector (Oryn) > explicit `:level` suffix on the resolved model pattern > agent-definition
-			// default (e.g. task's `auto`) > pattern-derived level. The session clamps whichever wins to
-			// `spawnEffortCeiling`.
-			const effectiveThinkingLevel =
+			// Precedence: a parent thinking `off` > per-call `:level` > caller `effort` > `:parent` > explicit `:level`
+			// suffix on the resolved model pattern > agent-definition default (e.g. task's `auto`) >
+			// pattern-derived level. Whichever concrete level wins is clamped to `spawnEffortCeiling`;
+			// `auto` keeps its provisional and per-turn picks capped inside the session.
+			const selectedThinkingLevel =
 				parentThinking === ThinkingLevel.Off
 					? ThinkingLevel.Off
 					: (effortLevel ??
 						parentLevel ??
 						(explicitThinkingLevel ? explicitLevel : (thinkingLevel ?? resolvedThinkingLevel)));
+			const effectiveThinkingLevel =
+				selectedThinkingLevel === AUTO_THINKING ? selectedThinkingLevel : resolveSpawnLevel(selectedThinkingLevel);
 			resolvedAt = performance.now();
 			const effectiveCwd = worktree ?? cwd;
 			// This launch is a fresh spawn (it passes `expectedAgentRef: null`). Before the transcript opens (opening

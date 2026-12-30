@@ -31,6 +31,7 @@ import { $env, isRecord, logger, Snowflake, setProjectDir, stringifyJsonLine, to
 import { collectWireReferences } from "../../atoms/session-refs";
 import { orderedSettings } from "../../config/all-settings";
 import { reportedModelLimits } from "../../config/model-discovery";
+import { modelPresetsState } from "../../config/model-presets";
 import { resolveRoleChain } from "../../config/model-resolver";
 import { roleCandidatePool } from "../../config/model-roles";
 import { lookup as lookupSetting } from "../../config/registry";
@@ -96,6 +97,7 @@ import {
 	PromptDroppedError,
 	SessionBusyError,
 } from "../../session/agent-session";
+import { computeSessionContextCategories } from "../../session/context-view";
 import type { AgentSessionHandle } from "../../session/agent-session-handle";
 import { agentMesh } from "../../irc/mesh";
 import { disposeLocalMcpHost } from "../../mcp/host/local";
@@ -295,6 +297,7 @@ import {
 	applyRpcFresh,
 	applyRpcGetForceTool,
 	applyRpcReloadPlugins,
+	reconnectRpcMcpServers,
 	type RpcReloadPluginsOptions,
 	applyRpcSetForceTool,
 	applyRpcSetPrewalk,
@@ -4089,9 +4092,16 @@ export async function runRpcMode(session: AgentSession, options: RpcModeOptions 
 							output: commandOutput => output({ type: "command_output", text: commandOutput }),
 							refreshCommands: emitAvailableCommandsUpdate,
 							reloadPlugins: restartExtensions =>
-								serializePluginReload(() =>
-									session.reloadSources(restartExtensions, { refreshCommands: emitAvailableCommandsUpdate }),
-								),
+								serializePluginReload(async () => {
+									if (typeof session.reloadSources === "function") {
+										return session.reloadSources(Boolean(restartExtensions), {
+											reconnectMcpServers: () => reconnectRpcMcpServers(session),
+											refreshCommands: () => emitAvailableCommandsUpdate({ useWarmFileCommands: true }),
+										});
+									}
+									await runReloadPluginsNow({ restartExtensions: Boolean(restartExtensions) });
+									return null;
+								}),
 							mcpManager: options.mcpManager,
 							reconnectMcpServer: options.mcpManager
 								? async (mcpName, selected) => {
@@ -4804,6 +4814,8 @@ export async function runRpcMode(session: AgentSession, options: RpcModeOptions 
 					pendingColdCompaction: session.getPendingColdCompaction() ?? null,
 					activeModelPreset: buildRpcActiveModelPreset(session.settings),
 					defaultModelPreset: cfgModelPreset.get(session.settings) ?? null,
+					modelPresets: modelPresetsState(session.settings),
+					compactionBoundaries: session.compactionBoundaries,
 					prewalkArmed: session.getPrewalkState() !== undefined,
 					agentsPaused: agentPauseGate.paused,
 					agentsPausedAt: agentPauseGate.pausedAt,
@@ -6006,6 +6018,18 @@ export async function runRpcMode(session: AgentSession, options: RpcModeOptions 
 				}
 			}
 
+			case "get_context_breakdown": {
+				const breakdown = computeSessionContextCategories(session);
+				if (!breakdown) {
+					return error(
+						id,
+						"get_context_breakdown",
+						"Context usage is unavailable: no model is selected or its context window is unknown",
+					);
+				}
+				return success(id, "get_context_breakdown", breakdown);
+			}
+
 			case "get_session_lease": {
 				const { sessionIds } = command;
 				if (!Array.isArray(sessionIds) || !sessionIds.every(sessionId => typeof sessionId === "string")) {
@@ -6833,6 +6857,10 @@ export async function runRpcMode(session: AgentSession, options: RpcModeOptions 
 					command.recordId,
 					typeof command.inject === "boolean" ? command.inject : cfgBtwInject.get(session.settings),
 					command.images,
+					{
+						ephemeral: command.ephemeral === true,
+						...(typeof command.maxReadRounds === "number" ? { maxReadRounds: command.maxReadRounds } : {}),
+					},
 				);
 				return success(id, "btw", { record });
 			}

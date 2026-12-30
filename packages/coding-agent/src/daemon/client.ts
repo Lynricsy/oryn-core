@@ -783,7 +783,9 @@ class DaemonConnection implements DaemonClient {
 					// The daemon keeps its pid across a re-exec and comes back on the same endpoint.
 					if (!(await liveHandover())) {
 						launchCheckedAt = Date.now();
-						if (await claimDaemonLaunch(RESPAWN_MS)) await noteLaunchedDaemon(spawnDaemon());
+						if (await claimDaemonLaunch(RESPAWN_MS)) {
+							await noteLaunchedDaemon(spawnDaemon());
+						}
 					}
 				}
 			}
