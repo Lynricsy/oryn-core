@@ -2048,6 +2048,8 @@ export function describeInflight(inflight: Map<number, InflightOp>): string {
 const PAGE_DIALOG_LOOK_INTERVAL_MS = 500;
 /** How long a run's end waits on its last look for in-page dialogs. */
 const FINAL_PAGE_DIALOG_LOOK_MS = 300;
+/** How long after a navigation is aborted one that replaces it may take to start; Chromium takes a few ms. */
+const ABORTED_NAVIGATION_SETTLE_MS = 50;
 /** How long a finished run's result waits for the title and size of a page kept busy by its own script. */
 const READY_INFO_WAIT_MS = 500;
 /** What a result keeps of its caller's time to travel back in. */
@@ -2116,6 +2118,10 @@ export class WorkerCore {
 	 * returns, while the network request and commit come later.
 	 */
 	#mainFrameNavigationRequested = false;
+	/** The latest main-frame navigation Chromium started, unless the page has asked for another since. */
+	#navigationLoaderId?: string;
+	/** When that navigation was aborted, by `performance.now()`. */
+	#navigationAbortedAt?: number;
 	/**
 	 * A back/forward cache restore brings a document back without loading it, so the frame keeps the
 	 * loader id of the document it replaced and the ids observed there would still pass as current.
@@ -2125,9 +2131,35 @@ export class WorkerCore {
 		if (event.frame.parentId === undefined) this.#mainFrameNavigationRequested = false;
 	};
 	readonly #onFrameRequestedNavigation = (event: Protocol.Page.FrameRequestedNavigationEvent): void => {
-		if (event.disposition === "currentTab" && this.#isMainFrame(event.frameId))
-			this.#mainFrameNavigationRequested = true;
+		if (event.disposition !== "currentTab" || !this.#isMainFrame(event.frameId)) return;
+		this.#mainFrameNavigationRequested = true;
+		this.#trackNavigation(undefined);
 	};
+	/** Unlike the request above, also reported for history, a typed address and a cross-site frame or popup. */
+	readonly #onFrameStartedNavigating = (event: Protocol.Page.FrameStartedNavigatingEvent): void => {
+		if (this.#isMainFrame(event.frameId)) this.#trackNavigation(event.loaderId);
+	};
+	/**
+	 * Chromium aborts a navigation that turns out to be a download, a 204 or a `mailto:`, and reports no stopped load
+	 * while the page it keeps is itself still loading. Any other failure commits an error page.
+	 */
+	readonly #onLoadingFailed = (event: Protocol.Network.LoadingFailedEvent): void => {
+		if (event.requestId === this.#navigationLoaderId && event.errorText === "net::ERR_ABORTED")
+			this.#navigationAbortedAt = performance.now();
+	};
+	#trackNavigation(loaderId: string | undefined): void {
+		this.#navigationLoaderId = loaderId;
+		this.#navigationAbortedAt = undefined;
+	}
+	/**
+	 * Whether the navigation the page requested may still bring a document. One that replaces another aborts it first,
+	 * so an abort ends the wait only once {@link ABORTED_NAVIGATION_SETTLE_MS} have passed without a newer one.
+	 */
+	#awaitsRequestedDocument(): boolean {
+		const abortedAt = this.#navigationAbortedAt;
+		if (abortedAt !== undefined && performance.now() - abortedAt >= ABORTED_NAVIGATION_SETTLE_MS) return false;
+		return this.#mainFrameNavigationRequested;
+	}
 	/** A same-document navigation, or a load that stopped without a new document (a download, a 204, a cancel). */
 	readonly #onMainFrameNavigationSettled = (event: { frameId: string }): void => {
 		if (this.#isMainFrame(event.frameId)) this.#mainFrameNavigationRequested = false;
@@ -2413,6 +2445,8 @@ export class WorkerCore {
 			const client = this.#page.mainFrame().client;
 			client.on("Page.frameNavigated", this.#onFrameNavigated);
 			client.on("Page.frameRequestedNavigation", this.#onFrameRequestedNavigation);
+			client.on("Page.frameStartedNavigating", this.#onFrameStartedNavigating);
+			client.on("Network.loadingFailed", this.#onLoadingFailed);
 			client.on("Page.navigatedWithinDocument", this.#onMainFrameNavigationSettled);
 			client.on("Page.frameStoppedLoading", this.#onMainFrameNavigationSettled);
 			client.on("Page.javascriptDialogOpening", this.#onDialogOpening);
@@ -2690,7 +2724,7 @@ export class WorkerCore {
 
 	/** Whether the main frame is on its way to another document, which has not committed. */
 	#leavesDocument(): boolean {
-		return this.#mainFrameNavigationRequested || this.#network?.hasPendingMainFrameNavigation() === true;
+		return this.#awaitsRequestedDocument() || this.#network?.hasPendingMainFrameNavigation() === true;
 	}
 
 	async #viewport(signal?: AbortSignal): Promise<ReadyInfo["viewport"]> {
@@ -3303,7 +3337,7 @@ export class WorkerCore {
 	async #awaitRequestedNavigation(signal: AbortSignal, perOpMs: number, contextLost = false): Promise<void> {
 		const settled = await waitForMainFrameDocument(
 			this.#requirePage(),
-			() => this.#mainFrameNavigationRequested,
+			() => this.#awaitsRequestedDocument(),
 			Math.min(REQUESTED_NAVIGATION_WAIT_MS, perOpMs / 2),
 			signal,
 			contextLost,

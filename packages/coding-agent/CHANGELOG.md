@@ -12,12 +12,103 @@
 
 ### Changed
 
+- 普通线程改用 `eval` 中的 `media` 生成图片和语音；Oryn 全局助手仍可用 `generate_image` 出图，无需授予代码执行权限。
 - 首次使用自定义模型时，思考能力探测最多等待 10 秒；中断或关闭会话会停止它在后台的探测。
 
 ### Fixed
 
 - 删除 GitHub Release 的常用命令即使在自动批准模式下也会先询问。助手和 Bot 在自己的电脑上删除远端分支时也会询问，工作线程清理分支照旧。
 - 模型返回的思考能力探测用量现在单独计入会话，标记为 `thinking-probe`，不混入正式回复。
+- Fixed image omission notices changing on a later request, which rewrote the cached prompt ([#23687](https://github.com/can1357/oh-my-pi/pull/23687) by [@koeria](https://github.com/koeria))
+- Fixed images dropped to fit a provider's limit coming back after a resume, fork, session switch or rewind, which rewrote the cached prompt ([#24267](https://github.com/can1357/oh-my-pi/pull/24267) by [@Xytronix](https://github.com/Xytronix))
+- Fixed `/btw`, advisors and auto-learn changing which images the main conversation sends ([#24267](https://github.com/can1357/oh-my-pi/pull/24267) by [@Xytronix](https://github.com/Xytronix))
+- Fixed large tool results sent as images being dropped, text and all, to fit an image size limit ([#24243](https://github.com/can1357/oh-my-pi/pull/24243) by [@Xytronix](https://github.com/Xytronix))
+- Images, pages and SVG figures in `/btw` and aside answers now show as pictures instead of raw `<img>`, `<iframe>` or SVG source.
+- A parent and its subagents no longer sit blocked for minutes when all of them `wait` on each other: the last one to wait is told at once who is waiting on it ([#24146](https://github.com/can1357/oh-my-pi/issues/24146), [#24224](https://github.com/can1357/oh-my-pi/pull/24224) by [@ArcueidMP](https://github.com/ArcueidMP)).
+- The setup wizard's composer step again previews each layout with its status line, including the default Status Band ([#23640](https://github.com/can1357/oh-my-pi/issues/23640), [#24171](https://github.com/can1357/oh-my-pi/pull/24171) by [@ArcueidMP](https://github.com/ArcueidMP)).
+- In `bash` on Linux, `cmd | diff - <(program)` and `cmd | while read f; do program "$f" & done` no longer skip or reorder input that a running program inherited but never read ([#23555](https://github.com/can1357/oh-my-pi/issues/23555), [#24225](https://github.com/can1357/oh-my-pi/pull/24225) by [@ArcueidMP](https://github.com/ArcueidMP)).
+## [19.9.0] - 2026-12-29
+
+### Breaking Changes
+
+- Media generation now requires eval. Replace the `generate_image` and `tts` tools with `media.image.gen`, `media.image.edit`, and `media.speech.speak`, and update approval rules to use `media`.
+- Replace `generate_image.enabled` and `speechgen.enabled` with `media.enabled`, which defaults to `true`.
+- Removed the public exports `imageGenTool`, `imageGenSchema`, `getImageGenTools`, `getImageGenToolsWithRegistry`, and `ttsTool`.
+
+### Added
+
+- RPC `get_state` and collaboration guests now show saved model presets and the active preset ([#23161](https://github.com/can1357/oh-my-pi/pull/23161) by [@mttzzz](https://github.com/mttzzz)).
+- RPC hosts can use `get_context_breakdown` to show token usage by `/context` category and read `compactionBoundaries` from `get_state` and subagent progress to show where automatic compaction is prepared and run ([#24731](https://github.com/can1357/oh-my-pi/pull/24731) by [@pasquale95](https://github.com/pasquale95), [#24733](https://github.com/can1357/oh-my-pi/pull/24733) by [@pasquale95](https://github.com/pasquale95)).
+- Eval cells support image, speech, audio, video, and 3D mesh workflows, with examples at `help://eval/media` and file outputs you can pass directly to another action. Image and speech calls use configured model roles unless you specify a `model`; `media.speech.transcribe` accepts recordings and speech files. Speech output uses the returned audio format’s file extension and goes to a temporary directory if no path is specified. Mention `@media` to direct the agent to these capabilities or enable them for the current session without changing your config.
+- Discover hosted media models and their options with `media.job.models` and `media.job.schema`. Use `media.job.run` to wait for results, or `media.job.submit` to start a job you can collect with `media.job.get` or stop with `media.job.cancel`. Hosted requests report any adjustments made to fit the model’s supported options. Tern previews audio, video, and 3D outputs inline, including results collected later.
+- Opt in to sending a summary of omp’s CPU hotspots and stalls to your own service every 12 hours. Reporting requires `dev.perfSampling`, `dev.perfPush.endpoint`, and `dev.perfPush.token`, and excludes extension, project, and eval code.
+
+### Changed
+
+- OpenAI headline-only reasoning summaries appear as one flowing paragraph in the terminal, with the current headline highlighted while the model thinks.
+- Shell activity rows are left-aligned, with timing, annotations, status, and the selection marker on the right. Effect indicators are dimmed while another step runs.
+- Pastes over `paste.autoFileThreshold` (2,000 lines by default) now open a menu with “Attach as local file” selected instead of writing to a `local://` file without confirmation.
+- Tern shows questions above the composer, like approval and secret prompts, with the answer count beside Cancel and Submit.
+- Gemini 4 models on Stencil now support up to 128k output tokens, including thinking, up from 64k.
+- The `perl` builtin runs loops, array access, subroutine calls, and method calls several times faster.
+
+### Fixed
+
+- Provider-discovered models stay available in `/model` and `^` mentions during sign-in token rotation or account switches, until a fresh model list is fetched.
+- The `perl` builtin now preserves regex match variables after matching `if` and `unless` conditions and restores them after postfix `for` loops. It also fixes `Getopt::Long` array and hash options passed via scalar references and supports `Exporter` tag helpers used by modules such as `Text::Balanced`.
+- The `perl` builtin uses system Perl for programs that call `fork` or load `threads` or `B`. If system Perl cannot be used, `fork` raises an error instead of returning `undef`.
+- Invalid credential values are no longer written to logs when their type is incorrect.
+- Running omp from Bash no longer causes session cleanup to stop shared speech, LSP, or MCP servers that other sessions may still be using.
+- Tern no longer crashes when resuming a session that skips an automatic chart while redrawing an inline image, or when compacting a conversation after an aside follow-up and another aside ([#24901](https://github.com/can1357/oh-my-pi/issues/24901), [#24926](https://github.com/can1357/oh-my-pi/issues/24926)).
+- Named Bash services on Unix can finish their `TERM` and `EXIT` handlers before the daemon’s shutdown deadline ([#24644](https://github.com/can1357/oh-my-pi/issues/24644), [#24944](https://github.com/can1357/oh-my-pi/pull/24944) by [@ArcueidMP](https://github.com/ArcueidMP)).
+- Tern preserves the beginning of subagent transcripts in long sessions compacted after a read with a Spotlight notice.
+- `/fast` and the `:fast` suffix now work for Gemini 4 Neon on Stencil with a Max pass.
+- Generating an agent in `/agents` no longer interrupts subagent messaging or prevents parked subagents from resuming. Completing a security scan now ends only the scan’s own agents, leaving the session’s parked subagents available ([#24908](https://github.com/can1357/oh-my-pi/pull/24908) by [@Xytronix](https://github.com/Xytronix)).
+- Automatic compaction shortens long tool output before removing images when Spotlight or `shake` cannot free enough context. When resuming with an expired prompt cache, idle Shake and Spotlight run and appear on the context meter only if they free at least 20% of the context ([#24869](https://github.com/can1357/oh-my-pi/pull/24869) by [@Xytronix](https://github.com/Xytronix)).
+- `/git` no longer fails or hangs on very large files or diffs and explains when a file cannot be shown. Diffs with more than 5,120 added and removed lines combined may mark more lines as changed when blocks are moved or repeated ([#24843](https://github.com/can1357/oh-my-pi/pull/24843) by [@Xytronix](https://github.com/Xytronix), [#24896](https://github.com/can1357/oh-my-pi/pull/24896) by [@Xytronix](https://github.com/Xytronix)).
+- Diffs no longer mistake an embedded `diff --git` string after a carriage return or Unicode line separator for a new file in reviews, PR diffs, `omp git`, or merged changes from isolated agents ([#24842](https://github.com/can1357/oh-my-pi/pull/24842) by [@Xytronix](https://github.com/Xytronix)).
+
+## [19.8.16] - 2026-12-29
+
+### Added
+
+- Connect StepFun China and Step Plan accounts through `/login` or their respective API-key environment variables. The `stepfun` provider now supports Step 5, DeepSeek V4.1 Flash, and video input ([#24500](https://github.com/can1357/oh-my-pi/pull/24500) by [@RND332](https://github.com/RND332)).
+- Extensions can check the session’s approval mode at any time with `ctx.getApprovalMode()` and veto final tool inputs with `tool_call_final` after rewrites and host approval. Approval handlers can inspect the input and what triggered the prompt through `tool_approval_requested`, and pass a reason to `ctx.resolveToolApproval(id, answer, { reason })`. Denial reasons are shown to the model ([#23878](https://github.com/can1357/oh-my-pi/pull/23878) by [@geibos](https://github.com/geibos), [#23883](https://github.com/can1357/oh-my-pi/pull/23883) by [@geibos](https://github.com/geibos)).
+- Terminals that support OSC 7501 program status, such as Rex, now show the agent’s current activity, what a paused run is waiting for, and each running background job or agent separately. Once support is confirmed, the window title no longer duplicates the run status ([#23712](https://github.com/can1357/oh-my-pi/pull/23712) by [@ryanskidmore](https://github.com/ryanskidmore)).
+- In Spotlight experiment sessions, `web_search` surfaces the most relevant passages from long snippets without lengthening results ([#23424](https://github.com/can1357/oh-my-pi/pull/23424) by [@will-bogusz](https://github.com/will-bogusz)).
+- `omp usage`, `/usage`, and the status line show purchased Codex credits separately from saved resets and indicate when credits are paying for requests or a cap prevents their use ([#23397](https://github.com/can1357/oh-my-pi/pull/23397) by [@will-bogusz](https://github.com/will-bogusz)).
+- After SnapCompact, `grep` and `read` can recover earlier tool inputs and outputs from `history://current/archive` on the current branch since the last `/clear`. Enable `compaction.snapcompactReminder` to remind the model after each SnapCompact ([#23419](https://github.com/can1357/oh-my-pi/pull/23419) by [@will-bogusz](https://github.com/will-bogusz)).
+
+### Changed
+
+- Clipboard paste can read Finder selections directly on macOS and no longer requires clipboard utilities on X11 or on Wayland with data-control support.
+- Reading or mentioning audio files is more efficient, and recordings rejected for length or size are no longer saved in the session ([#24630](https://github.com/can1357/oh-my-pi/pull/24630) by [@eggpeat](https://github.com/eggpeat)).
+- The `/rewind` filter keeps the selection near your starting point as you type. `/copy` and `/annotate session` now use the same navigation as `/rewind`: `←` and `→` jump between user turns, `f` filters by words, and `Tab` browses blocks within a turn. `/copy` also hides context messages, so pressing `Enter` after resuming copies the last reply.
+- On Linux and macOS, each project or `app` browser profile limits cached pages and compiled scripts to about 100 MB each without clearing logins or site data. Windows retains Chromium’s default limits ([#24581](https://github.com/can1357/oh-my-pi/pull/24581) by [@will-bogusz](https://github.com/will-bogusz)).
+
+### Fixed
+
+- Switching back to a recently used model compacts context before your next message when enough has accumulated. Resuming a long session shortly after a recap or composer prediction no longer compacts a prompt the provider still has cached ([#24502](https://github.com/can1357/oh-my-pi/pull/24502) by [@will-bogusz](https://github.com/will-bogusz)).
+- Tern updates background job cards in place instead of posting a new card for every progress update.
+- `/review pr://<N>` reviews the pull request in the checkout’s repository, and `/review` accepts `pr://` references on GitHub Enterprise hosts ([#24054](https://github.com/can1357/oh-my-pi/pull/24054) by [@pwagland](https://github.com/pwagland)).
+- Spotlight keeps tool-call secrets out of the search-ranking model even when secret masking is disabled, and preserves section headers when shortening non-test `bash` output ([#23878](https://github.com/can1357/oh-my-pi/pull/23878), [#24432](https://github.com/can1357/oh-my-pi/pull/24432) by [@will-bogusz](https://github.com/will-bogusz)).
+- An extension that suspends itself during `tool_call` no longer causes the next extension’s veto to be skipped. Extension asides can also start a turn in an idle session again after you interrupt the agent with `Enter` to send a queued message ([#23878](https://github.com/can1357/oh-my-pi/pull/23878), [#24597](https://github.com/can1357/oh-my-pi/issues/24597)).
+- Automatic compaction no longer repeats requests at every step when it can’t reach the configured limit. It reports the failure and tries again at the end of the turn while `shake` continues trimming. It also moves on when `smolscan` would free too little context and retries temporary Spotlight or `@smol` failures once.
+- Fixed intermittent timeouts when reading multiple PDF pages with Chromium as the fallback renderer.
+- Chromium downloads and `mailto:` links no longer delay the next browser call while the current page is loading. Click and `tab.check()` timeouts for hidden checkboxes and radio buttons now suggest a label selector when one uniquely identifies the label ([#24662](https://github.com/can1357/oh-my-pi/pull/24662) by [@will-bogusz](https://github.com/will-bogusz), [#21724](https://github.com/can1357/oh-my-pi/pull/21724) by [@will-bogusz](https://github.com/will-bogusz)).
+- On macOS and Windows, omp preserves `PYTHONPATH`, `NODE_OPTIONS`, and `BUN_OPTIONS` set before startup or exported in a `bash` call. With the shell minimizer enabled, changes to omp-provided variables such as `CI` and `PAGER` now apply to the rest of the command ([#24844](https://github.com/can1357/oh-my-pi/pull/24844) by [@alphastorm](https://github.com/alphastorm), [#24846](https://github.com/can1357/oh-my-pi/pull/24846) by [@alphastorm](https://github.com/alphastorm)).
+- The Codex cache indicator, its tooltip, and `/session` show actual cache usage for the last reply instead of predicting the next request’s cache hit ([#23211](https://github.com/can1357/oh-my-pi/pull/23211) by [@will-bogusz](https://github.com/will-bogusz)).
+- Text-only retry models are no longer skipped when they can fit the text of a compacted session archive but not its images ([#24363](https://github.com/can1357/oh-my-pi/pull/24363) by [@will-bogusz](https://github.com/will-bogusz)).
+- Session ownership is reported as unknown rather than available when the daemon stalls while registering an offline claim ([#24659](https://github.com/can1357/oh-my-pi/pull/24659) by [@eggpeat](https://github.com/eggpeat)).
+- Rejected edits that overlap an earlier operation in the same call now show a single explanation ([#24534](https://github.com/can1357/oh-my-pi/pull/24534) by [@eggpeat](https://github.com/eggpeat)).
+- `read` returns the requested bioRxiv or medRxiv preprint revision with version-specific article and PDF links. If the revision doesn’t exist, it returns the latest version and explains why ([#24528](https://github.com/can1357/oh-my-pi/pull/24528) by [@gudkovWay](https://github.com/gudkovWay)).
+- In eval, Python tasks that outlive their cells can still write files with `write()`. If they attempt a tool call, the error now explains why it failed ([#24845](https://github.com/can1357/oh-my-pi/pull/24845) by [@alphastorm](https://github.com/alphastorm)).
+- Starting `/live` mid-chat no longer fails when truncating an earlier message would split an emoji or icon ([#24515](https://github.com/can1357/oh-my-pi/pull/24515) by [@camjac251](https://github.com/camjac251)).
+- `tab.waitForText` matches case-insensitively on non-native Tern tabs unless `exact` is set ([#24482](https://github.com/can1357/oh-my-pi/pull/24482) by [@eggpeat](https://github.com/eggpeat)).
+- `help://read` and its topics work in `omp read` and through `read`, `grep`, and `bash` when a `read` override delegates without providing its own documentation ([#24436](https://github.com/can1357/oh-my-pi/pull/24436) by [@DragonFSKY](https://github.com/DragonFSKY)).
+- Hindsight warns when a loaded mental model failed its last refresh, explains how to refresh it, and flags it in `/memory mm list` ([#24407](https://github.com/can1357/oh-my-pi/pull/24407) by [@rgeraskin](https://github.com/rgeraskin)).
+- Fixed a Linux startup hang when an `ldd` wrapper took over terminal input during the update check ([#24605](https://github.com/can1357/oh-my-pi/issues/24605)).
+- Manual subagent effort changes can exceed `task.capEffortAtParent` and `task.maxEffort` and persist when a subagent is revived. Automatic and agent-initiated changes still respect those caps using the child model’s effort aliases. Model selectors, `/effort`, and model mentions now apply and display the actual tier each alias represents.
 
 ## [19.8.15] - 2026-12-27
 
@@ -8679,4 +8770,4 @@ Older entries are archived in [packages/coding-agent/CHANGELOG.md@90c6a7ac2531](
 Older entries are archived in [packages/coding-agent/CHANGELOG.md@a9d7650434f5](https://github.com/can1357/oh-my-pi/blob/a9d7650434f582146e5007983ec96c8a520c35be/packages/coding-agent/CHANGELOG.md).
 Older entries are archived in [packages/coding-agent/CHANGELOG.md@3df74c1c914b](https://github.com/can1357/oh-my-pi/blob/3df74c1c914b6aef6b31625e800d34d2bf07ca7d/packages/coding-agent/CHANGELOG.md).
 Older entries are archived in [packages/coding-agent/CHANGELOG.md@b3ffba5ac9eb](https://github.com/can1357/oh-my-pi/blob/b3ffba5ac9ebaf7f7ac98e713e3e11ba8275fd95/packages/coding-agent/CHANGELOG.md).
-Older entries are archived in [packages/coding-agent/CHANGELOG.md@f7fed99e52fb](https://github.com/can1357/oh-my-pi/blob/f7fed99e52fbb940cd8f0ea1543ed966e6448afc/packages/coding-agent/CHANGELOG.md).
+Older entries are archived in [packages/coding-agent/CHANGELOG.md@1a1dbd9559c6](https://github.com/can1357/oh-my-pi/blob/1a1dbd9559c606b8d509c0c9a6e5c67885b64cae/packages/coding-agent/CHANGELOG.md).

@@ -340,4 +340,27 @@ describe("RPC /btw", () => {
 		const entry = historyEntry(String(at(state, "data", "sessionFile")), String(at(started, "data", "record", "id")));
 		expect(await Bun.file(entry).json()).toMatchObject({ status: "cancelled", answer: "Thinking" });
 	}, 30_000);
+
+	test("ephemeral btw turns complete with real BtwHistoryRecord shape without writing btw-history on disk", async () => {
+		const { rpc, deltas, settled } = await start();
+		const started = await rpc.btw("return json only", undefined, false, { ephemeral: true, maxReadRounds: 2 });
+		expect(started.id.length).toBeGreaterThan(0);
+		expect(started.status).toBe("running");
+
+		const doneRecord = await settled(started.id);
+		expect(doneRecord.status).toBe("complete");
+		expect(doneRecord.answer.length).toBeGreaterThan(0);
+		expect(deltas).toEqual([]);
+
+		// Ephemeral turns must reject follow-up recordId requests cleanly.
+		const followUpErr = await rejectionOf(rpc.btw("follow up", started.id, false, { ephemeral: true }));
+		expect(followUpErr).toBeInstanceOf(RpcCommandError);
+
+		expect(await rpc.getBtwHistory()).toEqual([]);
+
+		const state = await rpc.getState();
+		if (state.sessionFile) {
+			expect(await Bun.file(historyEntry(state.sessionFile, started.id)).exists()).toBe(false);
+		}
+	}, 30_000);
 });

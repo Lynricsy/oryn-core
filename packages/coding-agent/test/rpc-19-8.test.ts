@@ -451,6 +451,163 @@ describe("RPC 19.8.1 helpers", () => {
 		expect(providers.find(p => p.id === "openrouter")?.modelCount).toBe(2);
 	});
 
+	test("buildRpcProvidersResult attaches earliest expiring or expired OAuth loginExpiry within 3-day window", () => {
+		const HOUR = 3_600_000;
+		const DAY = 24 * HOUR;
+		const now = 1_800_000_000_000;
+
+		const makeSession = (credentials: unknown[]) => ({
+			sessionId: "sess-login-expiry",
+			settings: Settings.isolated(),
+			getAvailableModels: () => [],
+			modelRegistry: {
+				getProviderBaseUrl: () => undefined,
+				authStorage: {
+					credentials: { list: () => credentials },
+					keys: { source: (p: string) => (p === "anthropic" ? "oauth" : undefined) },
+					oauth: { identity: (p: string) => (p === "anthropic" ? { email: "soon@example.test" } : undefined) },
+				},
+			},
+		});
+
+		// Picks soonest within 3-day window, ignores >3-day accounts and non-grant-ttl providers.
+		const { providers: warningProviders } = buildRpcProvidersResult(
+			makeSession([
+				{
+					id: 1,
+					provider: "anthropic",
+					disabledCause: null,
+					credential: {
+						type: "oauth",
+						email: "later@example.test",
+						refreshExpires: now + 5 * DAY,
+					},
+				},
+				{
+					id: 2,
+					provider: "anthropic",
+					disabledCause: null,
+					credential: {
+						type: "oauth",
+						email: "two-days@example.test",
+						refreshExpires: now + 2 * DAY,
+						scope: "user:inference user:profile user:file_upload",
+					},
+				},
+				{
+					id: 3,
+					provider: "anthropic",
+					disabledCause: null,
+					credential: {
+						type: "oauth",
+						email: "year@example.test",
+						authorizedAt: now - 364 * DAY,
+						expires: now + 5 * HOUR,
+						scope: "user:profile user:inference",
+					},
+				},
+				{
+					id: 4,
+					provider: "openai-codex",
+					disabledCause: null,
+					credential: {
+						type: "oauth",
+						email: "codex@example.test",
+						refreshExpires: now + HOUR,
+					},
+				},
+			]) as never,
+			[],
+			now,
+		);
+		const anthropic = warningProviders.find(p => p.id === "anthropic");
+		expect(anthropic?.loginExpiry).toEqual({
+			endsAtMs: now + 5 * HOUR,
+			remainingMs: 5 * HOUR,
+			daysLeft: 1,
+			tokenBound: true,
+			stated: false,
+			accountLabel: "year@example.test",
+			loginId: "anthropic-long-lived",
+		});
+		expect(warningProviders.find(p => p.id === "openai-codex")?.loginExpiry).toBeUndefined();
+
+		// Expired login reports negative remainingMs and daysLeft === 0, beating future deadlines.
+		const { providers: expiredProviders } = buildRpcProvidersResult(
+			makeSession([
+				{
+					id: 1,
+					provider: "anthropic",
+					disabledCause: null,
+					credential: {
+						type: "oauth",
+						email: "active@example.test",
+						refreshExpires: now + DAY,
+					},
+				},
+				{
+					id: 2,
+					provider: "anthropic",
+					disabledCause: null,
+					credential: {
+						type: "oauth",
+						email: "expired@example.test",
+						refreshExpires: now - 2 * HOUR,
+					},
+				},
+			]) as never,
+			[],
+			now,
+		);
+		expect(expiredProviders.find(p => p.id === "anthropic")?.loginExpiry).toEqual({
+			endsAtMs: now - 2 * HOUR,
+			remainingMs: -2 * HOUR,
+			daysLeft: 0,
+			tokenBound: false,
+			stated: true,
+			accountLabel: "expired@example.test",
+			loginId: "anthropic",
+		});
+
+		// Accounts >3 days out omit loginExpiry, and broken/missing credential stores never throw.
+		const { providers: quietProviders } = buildRpcProvidersResult(
+			makeSession([
+				{
+					id: 1,
+					provider: "anthropic",
+					disabledCause: null,
+					credential: {
+						type: "oauth",
+						email: "fresh@example.test",
+						refreshExpires: now + 10 * DAY,
+					},
+				},
+			]) as never,
+			[],
+			now,
+		);
+		expect(quietProviders.find(p => p.id === "anthropic")?.loginExpiry).toBeUndefined();
+
+		const brokenSession = {
+			sessionId: "sess-broken-auth",
+			settings: Settings.isolated(),
+			getAvailableModels: () => [],
+			modelRegistry: {
+				getProviderBaseUrl: () => undefined,
+				authStorage: {
+					credentials: {
+						list: () => {
+							throw new Error("no credential metadata");
+						},
+					},
+					keys: { source: () => undefined },
+					oauth: { identity: () => undefined },
+				},
+			},
+		};
+		expect(() => buildRpcProvidersResult(brokenSession as never, [], now)).not.toThrow();
+	});
+
 	test("sanitizeRpcAudios validates audio attachments and strips untrusted sourcePath", () => {
 		expect(sanitizeRpcAudios(undefined)).toBeUndefined();
 		expect(sanitizeRpcAudios([])).toBeUndefined();

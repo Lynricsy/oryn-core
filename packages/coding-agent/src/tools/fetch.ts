@@ -29,6 +29,7 @@ import { resolveGitlabApiToken } from "../utils/gitlab";
 import { redactUrlForLog } from "../utils/redact-url";
 import { isAudioPath } from "../utils/audio-preview";
 import { isVideoPath } from "../utils/video-preview";
+import { MEDIA_EXTENSION_BY_MIME } from "../utils/media-mime";
 import { CONVERTIBLE_EXTENSIONS } from "../utils/markit";
 import { configuredFirecrawlBaseUrl, findFirecrawlApiKey } from "../web/firecrawl";
 import { findParallelApiKey } from "../web/parallel";
@@ -42,6 +43,7 @@ import { xaiModelChain } from "../web/search/providers/xai";
 import { parseXUrl } from "../web/x";
 import { cfgBrowserEnabled } from "./browser/settings";
 import { applyListLimit } from "./list-limit";
+import { cfgReadRemoteOnly, orynRemoteOnlyRefusal } from "./oryn-restrict";
 import { parseTailCount, type ResolvedExternalSearchUrl } from "./path-utils";
 import { parseLineRanges } from "./line-ranges";
 import { isReadableUrlPath } from "./details/read";
@@ -88,22 +90,6 @@ const IMAGE_MIME_BY_EXTENSION = new Map([
 ]);
 /** MIME types that say nothing about the body, so its extension decides. */
 const GENERIC_MIMES = new Set(["", "application/octet-stream", "binary/octet-stream", "unknown"]);
-const MEDIA_EXTENSION_BY_MIME = new Map([
-	["video/mp4", ".mp4"],
-	["video/webm", ".webm"],
-	["video/quicktime", ".mov"],
-	["video/x-matroska", ".mkv"],
-	["audio/mpeg", ".mp3"],
-	["audio/mp3", ".mp3"],
-	["audio/wav", ".wav"],
-	["audio/x-wav", ".wav"],
-	["audio/mp4", ".m4a"],
-	["audio/x-m4a", ".m4a"],
-	["audio/ogg", ".ogg"],
-	["audio/flac", ".flac"],
-	["audio/x-flac", ".flac"],
-	["audio/aac", ".aac"],
-]);
 const INLINE_IMAGE_MIMES = new Set(IMAGE_MIME_BY_EXTENSION.values());
 const MAX_INLINE_IMAGE_SOURCE_BYTES = 20 * 1024 * 1024;
 const MAX_INLINE_IMAGE_OUTPUT_BYTES = 300 * 1024;
@@ -448,21 +434,31 @@ async function renderUrl(url: string, ctx: RenderContext): Promise<FetchRenderRe
 	url = repairCollapsedScheme(url);
 	if (!/^https?:\/\//i.test(url)) url = `https://${url}`;
 
+	const remoteOnly = cfgReadRemoteOnly.get(session.settings);
+	const allowBackends = !raw && !remoteOnly;
 	const output = await readUrl(url, {
 		raw,
 		// The whole visible page, not the reader's main-content guess: measured on LexBench-Web-Fetch, auto
 		// selection kept 8/30 pages' required content, full 18/30.
 		mode: raw ? undefined : "full",
 		hidden: "reachable",
-		browser: !raw && cfgBrowserEnabled.get(session.settings),
+		browser: allowBackends && cfgBrowserEnabled.get(session.settings),
 		sites: !raw,
 		apiUserAgent: USER_AGENT,
 		nowMs: Date.now(),
-		...(!raw && (await siteReaderOptions(url, ctx))),
-		...(!raw && (await remoteReaderOptions(session.settings))),
+		...(allowBackends && (await siteReaderOptions(url, ctx))),
+		...(allowBackends && (await remoteReaderOptions(session.settings))),
 		timeoutMs: timeout * 1000,
 		signal,
-		fetch: session.fetch,
+		// HttpSession 逐跳调用此传输层。重定向和站点提取器产生的新地址也必须是公网 URL。
+		fetch: remoteOnly
+			? (input, init) => {
+					const target = input instanceof Request ? input.url : String(input);
+					const refusal = orynRemoteOnlyRefusal(undefined, target);
+					if (refusal) throw new ToolError(refusal);
+					return (session.fetch ?? fetch)(input, init);
+				}
+			: session.fetch,
 		skipBody: contentType => shouldSkipBodyDownload(contentType, url, ctx.media),
 	});
 	const base: ResultBase = { url, finalUrl: output.url || url, fetchedAt, notes: output.notes };
@@ -690,6 +686,8 @@ async function renderUrlJsonQuery(url: string, ctx: RenderContext): Promise<Fetc
  * download is no archive, so the URL is fetched as written.
  */
 async function renderUrlArchiveMember(url: string, ctx: RenderContext): Promise<FetchRenderResult | null> {
+	// 归档成员的二次下载不走上面的逐跳检查。受限会话只按普通网页处理。
+	if (cfgReadRemoteOnly.get(ctx.session.settings)) return null;
 	const candidate = parseArchivePathCandidates(url).find(
 		entry => entry.subPath !== "" && isReadableUrlPath(entry.archivePath),
 	);

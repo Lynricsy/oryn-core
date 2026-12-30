@@ -156,6 +156,10 @@ export function runBtwTurn(
 		 */
 		replay?: readonly Message[];
 		conversationKey: string;
+		/** Send `question` verbatim without the `<btw>` user-question wrapper. */
+		rawPrompt?: boolean;
+		/** Optional cap on read-only tool rounds (`0` disables read tools for this side turn). */
+		maxReadRounds?: number;
 		onTextDelta: (delta: string) => void;
 		signal: AbortSignal;
 	},
@@ -163,20 +167,29 @@ export function runBtwTurn(
 	const model = session.model;
 	if (!model) throw new Error("No active model available for /btw.");
 	const history = args.replay ? [...args.replay] : btwHistoryMessages(model, args.history ?? [], args);
+	const tern: "actions" | "look" = args.ternActions ? "actions" : "look";
+	const readTools =
+		typeof args.maxReadRounds === "number" && Number.isFinite(args.maxReadRounds)
+			? args.maxReadRounds <= 0
+				? undefined
+				: { names: BTW_READ_TOOLS, tern, maxRounds: Math.floor(args.maxReadRounds) }
+			: { names: BTW_READ_TOOLS, tern };
 	return session.runEphemeralTurn({
-		promptText: prompt.render(btwUserPrompt, {
-			question: args.question,
-			inject: args.inject,
-			working: args.working,
-			ternActions: args.ternActions,
-		}),
+		promptText: args.rawPrompt
+			? args.question
+			: prompt.render(btwUserPrompt, {
+					question: args.question,
+					inject: args.inject,
+					working: args.working,
+					ternActions: args.ternActions,
+				}),
 		promptImages: args.images,
 		history,
 		conversationKey: args.conversationKey,
 		// /btw answers are read in full and saved to history: keep the
 		// repeated-line collapse, but not the 4 KiB cap meant for one-liners.
 		replyMaxBytes: Number.POSITIVE_INFINITY,
-		readTools: { names: BTW_READ_TOOLS, tern: args.ternActions ? "actions" : "look" },
+		...(readTools ? { readTools } : {}),
 		purpose: "btw",
 		onTextDelta: args.onTextDelta,
 		signal: args.signal,

@@ -258,20 +258,58 @@ describe("RpcPlanApprovalController", () => {
 });
 
 describe("applyRpcReloadPlugins", () => {
-	it("returns post-reload counts and hands the rebuilt command list to the frame callback", async () => {
+	it("delegates to session.reloadSources(true, ...) once, returns counts, and refreshes commands", async () => {
 		// The MCP branch mirrors applyRpcMcpAction's tested steps; pin it off so
 		// the contract here is the reload pipeline, not the process-global manager.
 		vi.spyOn(MCPManager, "owned").mockReturnValue(undefined);
+		const reloadSourcesSpy = vi.spyOn(session, "reloadSources");
+		const refreshSkillsAndCommandsSpy = vi.spyOn(session, "refreshSkillsAndCommands");
 		let refreshed: RpcAvailableSlashCommand[] | undefined;
 		const result = await applyRpcReloadPlugins(session, { plan: true, loop: true, goal: true }, commands => {
 			refreshed = commands;
 		});
+		expect(reloadSourcesSpy).toHaveBeenCalledTimes(1);
+		expect(reloadSourcesSpy.mock.calls[0]?.[0]).toBe(true);
+		// Single reload pass: refreshSkillsAndCommands must not be duplicated.
+		expect(refreshSkillsAndCommandsSpy).toHaveBeenCalledTimes(1);
 		expect(typeof result.plugins).toBe("number");
 		expect(typeof result.skills).toBe("number");
 		expect(result.skills).toBe(session.skills.length);
 		if (!refreshed) throw new Error("expected onCommandsRefreshed to fire");
 		expect(result.commands).toBe(refreshed.length);
 		// The palette list always carries the builtins, even in an empty cwd.
+		expect(result.commands).toBeGreaterThan(0);
+	});
+
+	it("passes restartExtensions=false to session.reloadSources when requested", async () => {
+		vi.spyOn(MCPManager, "owned").mockReturnValue(undefined);
+		const reloadSourcesSpy = vi.spyOn(session, "reloadSources");
+		await applyRpcReloadPlugins(session, undefined, undefined, { restartExtensions: false });
+		expect(reloadSourcesSpy).toHaveBeenCalledTimes(1);
+		expect(reloadSourcesSpy.mock.calls[0]?.[0]).toBe(false);
+	});
+
+	it("falls back cleanly when a mock session omits reloadSources", async () => {
+		vi.spyOn(MCPManager, "owned").mockReturnValue(undefined);
+		const refreshSkills = vi.fn(async () => {});
+		const setSlashCommands = vi.fn();
+		const mockSession = {
+			sessionManager: session.sessionManager,
+			settings: session.settings,
+			effectiveExtensionRoots: session.effectiveExtensionRoots,
+			skills: [],
+			customCommands: [],
+			isSpotlightCompactionAvailable: () => false,
+			refreshSkills,
+			setSlashCommands,
+		} as unknown as AgentSession;
+		let refreshed: RpcAvailableSlashCommand[] | undefined;
+		const result = await applyRpcReloadPlugins(mockSession, undefined, commands => {
+			refreshed = commands;
+		});
+		expect(refreshSkills).toHaveBeenCalledTimes(1);
+		expect(setSlashCommands).toHaveBeenCalled();
+		expect(refreshed?.length).toBe(result.commands);
 		expect(result.commands).toBeGreaterThan(0);
 	});
 
@@ -292,12 +330,17 @@ describe("applyRpcReloadPlugins", () => {
 			getTools: () => [],
 		};
 		vi.spyOn(MCPManager, "owned").mockReturnValue(fakeManager as unknown as MCPManager);
+		const reloadSourcesSpy = vi.spyOn(session, "reloadSources");
+		const refreshSkillsAndCommandsSpy = vi.spyOn(session, "refreshSkillsAndCommands");
 		const pendingSpy = vi.spyOn(session, "setPendingMCPDiscovery");
 
 		try {
 			// Must return without waiting for discoverAndConnect to settle.
 			const result = await applyRpcReloadPlugins(session, undefined, undefined, { asyncMcpReload: true });
 			expect(result.commands).toBeGreaterThan(0);
+			expect(reloadSourcesSpy).toHaveBeenCalledTimes(1);
+			expect(reloadSourcesSpy.mock.calls[0]?.[0]).toBe(true);
+			expect(refreshSkillsAndCommandsSpy).toHaveBeenCalledTimes(1);
 			await disconnectStarted.promise;
 			expect(setCwd).toHaveBeenCalledWith(session.sessionManager.getCwd());
 			expect(disconnectAll).toHaveBeenCalledTimes(1);

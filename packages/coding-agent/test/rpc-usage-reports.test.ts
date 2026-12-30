@@ -169,3 +169,36 @@ describe("buildRpcUsageResult shared-quota collapsing", () => {
 		expect(reports[0]?.limits.map(row => row.id)).toEqual(["weekly", "opus"]);
 	});
 });
+
+describe("buildRpcUsageResult purchased credits forwarding", () => {
+	test("forwards provider UsageReport.credits and omits it when absent", async () => {
+		const codexCredits = {
+			balance: "42.50",
+			unit: "credits" as const,
+			hasCredits: true,
+			unlimited: false,
+			overageLimitReached: false,
+			spendCapReached: false,
+			includedUsageAllowed: false,
+			funding: "credits" as const,
+		};
+		const session = sessionWith(
+			[
+				{
+					provider: "openai-codex",
+					fetchedAt: 1,
+					limits: [limit("5h")],
+					credits: codexCredits,
+					metadata: { email: "codex@example.com" },
+				},
+				report("plain@example.com", [limit("weekly")]),
+			],
+			"plain@example.com",
+		);
+
+		const { reports } = await buildRpcUsageResult(session);
+
+		expect(reports[0]?.credits).toEqual(codexCredits);
+		expect(reports[1]?.credits).toBeUndefined();
+	});
+});

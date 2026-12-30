@@ -26,7 +26,7 @@ import {
 import { cfgMcpEnableProjectConfig } from "../../mcp/settings";
 import { cfgBrowserEnabled } from "../../tools/browser/settings";
 import { clearPluginRootsAndCaches, resolveActiveProjectRegistryPath } from "../../discovery/helpers";
-import { loadSlashCommands } from "../../extensibility/slash-commands";
+import { type FileSlashCommand, loadSlashCommands } from "../../extensibility/slash-commands";
 import { MCPManager } from "../../mcp";
 import type { AgentSession } from "../../session/agent-session";
 import { refreshAgentDiscovery } from "../../task";
@@ -124,6 +124,49 @@ export interface RpcReloadPluginsOptions {
 	 * blocking the caller until every MCP server disconnects and reconnects.
 	 */
 	asyncMcpReload?: boolean;
+	/**
+	 * Restart extension instances and custom tools via `session.reloadSources(true, ...)`.
+	 * Defaults to `true` so `reload` and `reload_plugins` hot-reload extensions and custom tools.
+	 */
+	restartExtensions?: boolean;
+}
+
+/**
+ * Reconnect MCP servers and rebind session MCP tools (TUI MCPCommandController.reloadServers parity).
+ * Skipped when MCP never initialized (`MCPManager.owned()` is undefined).
+ */
+export async function reconnectRpcMcpServers(session: AgentSession, asyncMcpReload = false): Promise<void> {
+	// TUI MCPCommandController.reloadServers parity: full rediscovery with the
+	// same settings-derived filters as startup, serialized with every other
+	// shared-manager mutation. Skipped entirely when MCP never initialized
+	// (mirrors the TUI controller's `if (!ctx.mcpManager) return`).
+	const manager = MCPManager.owned();
+	if (!manager) return;
+	const reloadMcp = () =>
+		serializeMcpReload(async () => {
+			if (session.isDisposed) return;
+			manager.setCwd?.(session.sessionManager.getCwd());
+			await manager.disconnectAll();
+			// Clear prompt commands before rediscovery so removed servers cannot
+			// leave stale entries; new prompts repopulate via the manager callback.
+			session.setMCPPromptCommands([]);
+			await manager.discoverAndConnect({
+				enableProjectConfig: cfgMcpEnableProjectConfig.get(session.settings),
+				filterExa: true,
+				filterBrowser: cfgBrowserEnabled.get(session.settings),
+			});
+			await session.refreshMCPTools(manager.getTools());
+		});
+	if (asyncMcpReload) {
+		const pending = reloadMcp().catch(error => {
+			logger.error("MCP reload after cwd change failed", {
+				error: error instanceof Error ? error.message : String(error),
+			});
+		});
+		session.setPendingMCPDiscovery(pending);
+	} else {
+		await reloadMcp();
+	}
 }
 
 export async function applyRpcReloadPlugins(
@@ -132,51 +175,41 @@ export async function applyRpcReloadPlugins(
 	onCommandsRefreshed?: (commands: RpcAvailableSlashCommand[]) => void,
 	options?: RpcReloadPluginsOptions,
 ): Promise<RpcReloadPluginsResult> {
-	const cwd = session.sessionManager.getCwd();
-	const projectPath = await resolveActiveProjectRegistryPath(cwd);
-	clearPluginRootsAndCaches(projectPath ? [projectPath] : undefined);
-	await refreshAgentDiscovery(cwd, session.effectiveExtensionRoots);
-	resetCapabilities();
-	await session.refreshSkills();
-	const loadedSlashCommands = await loadSlashCommands({ cwd, extensionRoots: session.effectiveExtensionRoots });
-	session.setSlashCommands(loadedSlashCommands);
+	const restartExtensions = options?.restartExtensions ?? true;
+	const asyncMcpReload = options?.asyncMcpReload === true;
+	let loadedSlashCommands: FileSlashCommand[] | undefined;
 
-	// TUI MCPCommandController.reloadServers parity: full rediscovery with the
-	// same settings-derived filters as startup, serialized with every other
-	// shared-manager mutation. Skipped entirely when MCP never initialized
-	// (mirrors the TUI controller's `if (!ctx.mcpManager) return`).
-	const manager = MCPManager.owned();
-	if (manager) {
-		const reloadMcp = () =>
-			serializeMcpReload(async () => {
-				if (session.isDisposed) return;
-				manager.setCwd?.(session.sessionManager.getCwd());
-				await manager.disconnectAll();
-				// Clear prompt commands before rediscovery so removed servers cannot
-				// leave stale entries; new prompts repopulate via the manager callback.
-				session.setMCPPromptCommands([]);
-				await manager.discoverAndConnect({
-					enableProjectConfig: cfgMcpEnableProjectConfig.get(session.settings),
-					filterExa: true,
-					filterBrowser: cfgBrowserEnabled.get(session.settings),
-				});
-				await session.refreshMCPTools(manager.getTools());
-			});
-		if (options?.asyncMcpReload) {
-			const pending = reloadMcp().catch(error => {
-				logger.error("MCP reload after cwd change failed", {
-					error: error instanceof Error ? error.message : String(error),
-				});
-			});
-			session.setPendingMCPDiscovery(pending);
-		} else {
-			await reloadMcp();
+	if (typeof session.reloadSources === "function") {
+		if (restartExtensions && session.hasPendingDeferredExtensions) {
+			await session.loadDeferredExtensions?.();
 		}
+		await session.reloadSources(restartExtensions, {
+			reconnectMcpServers: () => reconnectRpcMcpServers(session, asyncMcpReload),
+		});
+		if (Array.isArray(session.slashCommands)) {
+			loadedSlashCommands = [...session.slashCommands];
+		}
+	} else {
+		// Graceful fallback for mock sessions in unit tests that omit `reloadSources`.
+		const cwd = session.sessionManager.getCwd();
+		const projectPath = await resolveActiveProjectRegistryPath(cwd);
+		clearPluginRootsAndCaches(projectPath ? [projectPath] : undefined);
+		await refreshAgentDiscovery(cwd, session.effectiveExtensionRoots);
+		resetCapabilities();
+		await session.refreshSkills();
+		loadedSlashCommands = await loadSlashCommands({ cwd, extensionRoots: session.effectiveExtensionRoots });
+		session.setSlashCommands(loadedSlashCommands);
+		await reconnectRpcMcpServers(session, asyncMcpReload);
 	}
 
-	const commands = await buildAvailableSlashCommands(session, hostFeatures, async () => loadedSlashCommands, {
-		includeTuiOnlyBuiltins: true,
-	});
+	const commands = await buildAvailableSlashCommands(
+		session,
+		hostFeatures,
+		loadedSlashCommands ? async () => loadedSlashCommands : undefined,
+		{
+			includeTuiOnlyBuiltins: true,
+		},
+	);
 	onCommandsRefreshed?.(commands);
 	const { plugins } = await buildRpcPluginsResult(session);
 	return { plugins: plugins.length, skills: session.skills.length, commands: commands.length };

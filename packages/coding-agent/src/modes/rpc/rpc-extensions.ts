@@ -7,10 +7,13 @@ import { type Model, resolveUsedFraction, type UsageReport } from "@oh-my-pi/pi-
 import { dedupeUsageReports } from "@oh-my-pi/pi-ai/auth/usage-report";
 import { listProvidersWithEnvKey } from "@oh-my-pi/pi-ai/env-api-key";
 import { getOAuthProviders, isLoginListed } from "@oh-my-pi/pi-ai/oauth";
-import { authPolicyFor, providerDisplayName, providerLogo } from "@oh-my-pi/pi-catalog/compat/auth";
+import { authPolicyFor, loginIdForScope, providerDisplayName, providerLogo } from "@oh-my-pi/pi-catalog/compat/auth";
 import { SETTING_TABS, type SettingTab, TAB_GROUPS } from "../../config/settings-defs";
 import { liveDeviceSettingOptions } from "../../live/devices";
+import { loginDeadline } from "../../session/login-expiry";
+import { noticeAccountLabel } from "../../session/reset-expiry";
 import { collapseSharedUsageReports } from "../../session/usage-display";
+import type { UsageAccountIdentity } from "../../slash-commands/helpers/usage-accounts";
 
 const TAB_LABELS: Record<SettingTab, string> = {
 	appearance: "Appearance",
@@ -31,6 +34,7 @@ import type { Settings } from "../../config/settings";
 import type { AgentSession } from "../../session/agent-session";
 import type {
 	RpcProviderInfo,
+	RpcProviderLoginExpiry,
 	RpcSettingEntry,
 	RpcSettingsSchemaResult,
 	RpcUsageLimit,
@@ -80,6 +84,7 @@ function mapUsageReport(report: UsageReport, accountLabel?: string): RpcUsageRep
 			(metadata?.accountId as string | undefined) ??
 			(metadata?.orgName as string | undefined),
 		resetCreditsAvailable: report.resetCredits?.availableCount,
+		...(report.credits ? { credits: report.credits } : {}),
 		...(subscriptionPlan ? { metadata: { subscriptionPlan } } : {}),
 	};
 }
@@ -206,10 +211,42 @@ export function buildRpcSettingsSchema(settings: Settings): RpcSettingsSchemaRes
 // Providers
 // ============================================================================
 
+const LOGIN_EXPIRY_DAY_MS = 24 * 3_600_000;
+const LOGIN_EXPIRY_WARN_DAYS = 3;
+
+function resolveProviderLoginExpiry(
+	accounts: readonly UsageAccountIdentity[] | undefined,
+	nowMs: number,
+): RpcProviderLoginExpiry | undefined {
+	if (!accounts || accounts.length === 0) return undefined;
+	let earliest: RpcProviderLoginExpiry | undefined;
+	for (const account of accounts) {
+		const deadline = loginDeadline(account);
+		if (!deadline) continue;
+		const remainingMs = deadline.endsAtMs - nowMs;
+		const daysLeft = remainingMs <= 0 ? 0 : Math.ceil(remainingMs / LOGIN_EXPIRY_DAY_MS);
+		if (remainingMs > 0 && daysLeft > LOGIN_EXPIRY_WARN_DAYS) continue;
+		if (earliest && deadline.endsAtMs >= earliest.endsAtMs) continue;
+		const accountLabel = noticeAccountLabel(account);
+		const loginId = loginIdForScope(account.provider, account.scope);
+		earliest = {
+			endsAtMs: deadline.endsAtMs,
+			remainingMs,
+			daysLeft,
+			tokenBound: deadline.tokenBound,
+			stated: deadline.stated,
+			...(accountLabel ? { accountLabel } : {}),
+			...(loginId ? { loginId } : {}),
+		};
+	}
+	return earliest;
+}
+
 /** Enumerate configured providers with auth state and model counts. */
 export function buildRpcProvidersResult(
 	session: AgentSession,
 	precomputedModels?: readonly Model[],
+	nowMs = Date.now(),
 ): { providers: RpcProviderInfo[] } {
 	const authStorage = session.modelRegistry.authStorage;
 	const loginProviders = getOAuthProviders().filter(provider => isLoginListed(provider, authStorage.credentials));
@@ -229,11 +266,30 @@ export function buildRpcProvidersResult(
 
 	// Collect all provider ids: those with models + registered login flows + those with auth.
 	const providerIds = new Set<string>([...modelCountByProvider.keys(), ...loginIds]);
+	const oauthAccountsByProvider = new Map<string, UsageAccountIdentity[]>();
 
 	// Also include providers that have stored credentials but no models yet.
 	try {
 		for (const cred of authStorage.credentials.list()) {
 			providerIds.add(cred.provider);
+			if (cred.disabledCause || cred.credential?.type !== "oauth") continue;
+			const oauth = cred.credential;
+			const list = oauthAccountsByProvider.get(cred.provider) ?? [];
+			list.push({
+				provider: cred.provider,
+				type: "oauth",
+				email: oauth.email,
+				accountId: oauth.accountId,
+				projectId: oauth.projectId,
+				enterpriseUrl: oauth.enterpriseUrl,
+				orgId: oauth.orgId,
+				orgName: oauth.orgName,
+				authorizedAt: oauth.authorizedAt,
+				refreshExpires: oauth.refreshExpires,
+				expires: oauth.expires,
+				scope: oauth.scope,
+			});
+			oauthAccountsByProvider.set(cred.provider, list);
 		}
 	} catch {
 		// listStoredCredentials may not be available on all store implementations.
@@ -257,6 +313,13 @@ export function buildRpcProvidersResult(
 			else authKind = "apikey";
 		}
 
+		let loginExpiry: RpcProviderLoginExpiry | undefined;
+		try {
+			loginExpiry = resolveProviderLoginExpiry(oauthAccountsByProvider.get(credentialId), nowMs);
+		} catch {
+			// Login expiry metadata is best-effort; never fail provider listing.
+		}
+
 		const logo = providerLogo(id) ?? (credentialId !== id ? providerLogo(credentialId) : undefined);
 		const planMaxInFlight =
 			authPolicyFor(id)?.maxInFlight ?? (credentialId !== id ? authPolicyFor(credentialId)?.maxInFlight : undefined);
@@ -266,6 +329,7 @@ export function buildRpcProvidersResult(
 			authenticated,
 			authKind,
 			account: identity?.email ?? identity?.accountId,
+			...(loginExpiry ? { loginExpiry } : {}),
 			loginAvailable,
 			apiKeyLogin,
 			disabled: disabledProviders.has(id) || disabledProviders.has(credentialId),

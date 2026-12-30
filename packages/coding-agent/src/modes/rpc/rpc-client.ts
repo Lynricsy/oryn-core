@@ -18,6 +18,7 @@ import type { AgentSessionEvent, SessionStats } from "../../session/agent-sessio
 import type { CacheWarmingMode } from "../../session/cache-warmer";
 import type { WireSessionEvent } from "../../session/loop-end-wire";
 import type { SessionEntry, SessionTreeNode } from "../../session/session-entries";
+import type { ContextCategoryBreakdown } from "../../session/context-view-model";
 import type { SessionLeaseReport } from "../../session/session-storage";
 import { MAX_RPC_FRAME_BYTES, MAX_RPC_REASSEMBLED_BYTES, RpcFrameDecoder, type RpcProtocolVersion } from "./rpc-frame";
 import type { RpcGoalOp, RpcGoalResult } from "./rpc-goal";
@@ -930,6 +931,8 @@ export class RpcClient {
 			slowModeEnabled: state.slowModeEnabled === true,
 			advisorEnabled: state.advisorEnabled === true,
 			advisors: state.advisors ?? [],
+			modelPresets: state.modelPresets ?? { names: [], active: null },
+			compactionBoundaries: state.compactionBoundaries ?? null,
 			goal: state.goal ?? null,
 			tokensPerSecond:
 				typeof state.tokensPerSecond === "number" && Number.isFinite(state.tokensPerSecond)
@@ -1285,6 +1288,15 @@ export class RpcClient {
 	}
 
 	/**
+	 * What fills the context window, by the categories of the `/context` panel.
+	 * Rejects when no model is selected or its context window is unknown.
+	 */
+	async getContextBreakdown(): Promise<ContextCategoryBreakdown> {
+		const response = await this.#send({ type: "get_context_breakdown" });
+		return this.#getData(response);
+	}
+
+	/**
 	 * Which of `sessionIds` a running process (this one included) owns, probed
 	 * without taking ownership. Ids in neither list are free.
 	 */
@@ -1298,12 +1310,19 @@ export class RpcClient {
 	 * running record; the answer streams via {@link onBtwDelta} and {@link onBtwRecord}.
 	 * With `inject`, the turn drafts a steering prompt for the main session in an `<inject>` block.
 	 */
-	async btw(question: string, recordId?: string, inject?: boolean): Promise<RpcBtwHistoryRecord> {
+	async btw(
+		question: string,
+		recordId?: string,
+		inject?: boolean,
+		options?: { ephemeral?: boolean; maxReadRounds?: number },
+	): Promise<RpcBtwHistoryRecord> {
 		const response = await this.#send({
 			type: "btw",
 			question,
 			...(recordId === undefined ? {} : { recordId }),
 			...(inject === undefined ? {} : { inject }),
+			...(options?.ephemeral === true ? { ephemeral: true } : {}),
+			...(options?.maxReadRounds === undefined ? {} : { maxReadRounds: options.maxReadRounds }),
 		});
 		return this.#getData<{ record: RpcBtwHistoryRecord }>(response).record;
 	}

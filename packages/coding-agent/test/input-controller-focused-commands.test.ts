@@ -130,6 +130,7 @@ describe("focused subagent view slash commands", () => {
 
 		expect(t.view.prompt).toHaveBeenCalledWith("check the result", {
 			streamingBehavior: "followUp",
+			throwOnDrop: true,
 			images: undefined,
 			richText: ["check the result"],
 		});
@@ -184,7 +185,12 @@ describe("focused subagent view slash commands", () => {
 	it("sets the focused agent's thinking level with /effort, leaving the main session alone", async () => {
 		const t = createFocused(
 			{
-				model: { provider: "anthropic", id: "claude-sonnet", reasoning: true },
+				model: {
+					provider: "anthropic",
+					id: "claude-sonnet",
+					reasoning: true,
+					thinking: { efforts: ["low", "medium", "high"] },
+				},
 				getAvailableEffortSelectors: () => ["off", "auto", "low", "medium", "high"],
 				setThinkingLevel: vi.fn(),
 			},
