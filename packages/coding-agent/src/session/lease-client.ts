@@ -19,14 +19,12 @@ export type LeaseReply = { result: boolean | boolean[] | null | undefined } | { 
 export type LeaseWorkerInput =
 	| { type: "init"; replies: MessagePort; state: Int32Array; dir: string; tcp?: string }
 	| ({ type: "request"; posted: boolean } & LeaseRequest)
-
 	| { type: "ack"; id: string; error?: string }
 	| { type: "close" };
 export type LeaseWorkerEvent =
 	| { type: "control"; id: string; control: MoveControl }
 	/** A posted request's reply is on the reply port. */
 	| { type: "replied" }
-
 	| { type: "lost"; error: string }
 	/** The answer to `close`: no socket is left open. */
 	| { type: "closed" };

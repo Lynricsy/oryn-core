@@ -130,6 +130,7 @@ describe("focused subagent view slash commands", () => {
 
 		expect(t.view.prompt).toHaveBeenCalledWith("check the result", {
 			streamingBehavior: "followUp",
+			throwOnDrop: true,
 			images: undefined,
 			richText: ["check the result"],
 		});

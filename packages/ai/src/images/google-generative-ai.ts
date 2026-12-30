@@ -1,15 +1,8 @@
 import type { Model } from "@oh-my-pi/pi-catalog/types";
 import { withAuth } from "../auth-retry";
 import * as AIError from "../error";
-import {
-	emptyUsage,
-	errorMessage,
-	ImageApiError,
-	imageBaseUrl,
-	modelHeaders,
-	validateImageInput,
-	withImageTokens,
-} from "./shared";
+import { modelHeaders } from "../utils/media-request";
+import { emptyUsage, errorMessage, ImageApiError, imageBaseUrl, validateImageInput, withImageTokens } from "./shared";
 import type { GeneratedImage, ImageGenerationOptions, ImageGenerationRequest, ImageGenerationResult } from "./types";
 
 interface GeminiPart {

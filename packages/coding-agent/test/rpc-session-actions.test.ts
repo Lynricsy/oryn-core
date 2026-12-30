@@ -304,7 +304,7 @@ describe("applyRpcReloadPlugins", () => {
 			setSlashCommands,
 		} as unknown as AgentSession;
 		let refreshed: RpcAvailableSlashCommand[] | undefined;
-		const result = await applyRpcReloadPlugins(mockSession, commands => {
+		const result = await applyRpcReloadPlugins(mockSession, undefined, commands => {
 			refreshed = commands;
 		});
 		expect(refreshSkills).toHaveBeenCalledTimes(1);

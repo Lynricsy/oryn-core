@@ -2,6 +2,8 @@
 
 ## [Unreleased]
 
+## [19.9.0] - 2026-12-29
+
 ### Added
 
 - 调用方可以通过 `onThinkingProbeUsage` 接收每次思考能力探测的实际用量。
@@ -10,6 +12,9 @@
 
 - 思考能力探测最多阻塞正式请求 10 秒；后台有结果仍会缓存，整批无结论时同进程 10 分钟内不重复探测。
 - Added support for serving-priority service tiers on Stencil models that expose them
+- Added support for serving-priority tiers on Stencil models that offer them.
+- `/usage` now shows the omp pass media budget as a separate 30-day limit. When that budget runs out, image and speech requests switch to another Stencil login if available or report when the budget resets. Chat remains available on the original login.
+- Speech results identify the actual audio container when it differs from the requested one.
 
 ## [19.8.16] - 2026-12-29
 

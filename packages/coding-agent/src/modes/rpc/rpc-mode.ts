@@ -891,6 +891,7 @@ const BACKGROUND_COMMANDS: ReadonlySet<string> = new Set<RpcCommand["type"]>([
 	"get_available_models",
 	"get_command_arg_completions",
 	"get_config_warnings",
+	"get_context_breakdown",
 	"get_context_report",
 	"get_git_changes",
 	"get_git_diff",
@@ -5882,7 +5883,7 @@ export async function runRpcMode(session: AgentSession, options: RpcModeOptions 
 					let counts: RpcReloadPluginsResult = { plugins: 0, skills: 0, commands: 0 };
 					const { head, errors } = await session.reloadAll(async () => {
 						const extensions = await session.extensionRunner?.reloadExtensions();
-						counts = await runReloadPluginsNow();
+						counts = await runReloadPluginsNow({ restartExtensions: false });
 						return extensions;
 					}, keep);
 					if (errors.length) throw new Error(errors.map(error => error.error).join("\n"));
