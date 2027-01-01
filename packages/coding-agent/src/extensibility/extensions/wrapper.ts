@@ -28,6 +28,7 @@ import {
 } from "../../tools/approval";
 import { getApprovalGrants } from "../../tools/approval-cache";
 import { withToolApprovalScope } from "../../tools/approval-scope";
+import { workspaceDeletion } from "../../tools/workspace-deletion";
 import { defaultLoadModeForToolName } from "../../tools/essential-tools";
 import { withFileMutationSession } from "../../tools/file-write-fallback";
 import { cfgJudgmentAttemptTimeoutMs } from "../../config/model-settings";
@@ -479,6 +480,43 @@ export class ExtensionToolWrapper<TParameters extends TSchema = TSchema, TDetail
 			cancelPreflight();
 			throw denyError(resolved, this.tool.name);
 		}
+		// 在扩展改写参数、工具和用户的拒绝策略生效后才检查。电脑执行器的 bash 不属于 Runner。
+		let deletion: string | undefined;
+		if (
+			toolName === "computer_bash" ||
+			((toolName === "bash" || toolName === "terminal") && process.env.ORYN_RUNNER === "1")
+		) {
+			try {
+				deletion = await workspaceDeletion(
+					this.tool,
+					resolvedArgs,
+					approvalCwd,
+					signal,
+					path =>
+						resolveApproval(
+							{
+								name: toolName === "computer_bash" ? "computer_read" : "read",
+								approval: "read",
+								approvalCacheTargets: () => [path],
+							},
+							{ path },
+							approvalMode,
+							userPolicies,
+							undefined,
+							restrictions,
+						).policy === "allow",
+				);
+			} catch (error) {
+				cancelPreflight();
+				throw error;
+			}
+			if (deletion) {
+				resolved.policy = "prompt";
+				resolved.source = "tool";
+				resolved.override = true;
+				resolved.reason = "Critical pattern detected";
+			}
+		}
 		const pendingSafetyChecks = computerSafetyChecks(context);
 		// Only a prompt `always-ask-cached` itself raised can be remembered by target; provider safety
 		// checks are per-call, so they never offer a grant of any kind.
@@ -497,7 +535,10 @@ export class ExtensionToolWrapper<TParameters extends TSchema = TSchema, TDetail
 				: undefined;
 		const sessionApproved = sessionScope !== undefined && this.runner.hasSessionApproval(sessionScope.key);
 		const approvalCheck = {
-			required: pendingSafetyChecks.length > 0 || (resolved.policy === "prompt" && !acpBypass && !sessionApproved),
+			required:
+				!!deletion ||
+				pendingSafetyChecks.length > 0 ||
+				(resolved.policy === "prompt" && !acpBypass && !sessionApproved),
 			reason:
 				resolved.reason === undefined ? undefined : (secrets?.sanitizeText(resolved.reason) ?? resolved.reason),
 		};
@@ -573,7 +614,7 @@ export class ExtensionToolWrapper<TParameters extends TSchema = TSchema, TDetail
 			// Cached grants (folder and persistent choices), restricted folders and provider safety checks have
 			// no ACP permission options; they keep the session UI path.
 			const acpApprovals =
-				approvalMode !== "always-ask-cached" && resolved.source !== "restriction" && !safetyChecks
+				!deletion && approvalMode !== "always-ask-cached" && resolved.source !== "restriction" && !safetyChecks
 					? this.runner.acpToolApprovals
 					: undefined;
 			const hasUI = this.runner.hasUI() || acpApprovals !== undefined;
@@ -592,12 +633,15 @@ export class ExtensionToolWrapper<TParameters extends TSchema = TSchema, TDetail
 							return buildApprovalPrompt(this.tool, privateApproval ? observableArgs : resolvedArgs, {
 								reason: approvalCheck.reason,
 								sanitizeText: secrets?.sanitizeText,
-								appendix: safetyChecks
-									? [
-											"Provider safety checks:",
-											...safetyCheckLines(pendingSafetyChecks, secrets?.sanitizeText),
-										]
-									: [],
+								appendix: [
+									...(deletion ? [deletion] : []),
+									...(safetyChecks
+										? [
+												"Provider safety checks:",
+												...safetyCheckLines(pendingSafetyChecks, secrets?.sanitizeText),
+											]
+										: []),
+								],
 								sessionSubject: sessionScope?.subject,
 								grants: cacheTargets,
 							});
@@ -619,7 +663,7 @@ export class ExtensionToolWrapper<TParameters extends TSchema = TSchema, TDetail
 								masked: privateApproval,
 								safetyChecks,
 							},
-							answerable: extensionAnswerable(resolved, { hasUI, safetyChecks }),
+							answerable: !deletion && extensionAnswerable(resolved, { hasUI, safetyChecks }),
 							...(brokerSignal ? { signal: brokerSignal } : {}),
 							...(secrets && { sanitizeText: secrets.sanitizeText }),
 							checkApproved: checkApprovalContext,
@@ -661,6 +705,10 @@ export class ExtensionToolWrapper<TParameters extends TSchema = TSchema, TDetail
 			// ordinary tier approval, no setting, yolo mode or extension may bypass this gate.
 			if (!hasUI) {
 				cancelPreflight();
+				if (deletion)
+					throw new Error(
+						"Deletion not executed: no owner approval UI. Do not retry; ask the parent to request approval.",
+					);
 				if (safetyChecks) {
 					throw new Error(
 						`Tool "${this.tool.name}" has pending provider safety checks but no interactive UI is available.`,
@@ -685,6 +733,10 @@ export class ExtensionToolWrapper<TParameters extends TSchema = TSchema, TDetail
 			const { answer, by, reason } = outcome;
 			if (answer === "deny") {
 				cancelPreflight();
+				if (deletion)
+					throw new Error(
+						`Deletion not approved. Nothing was executed. Do not retry with another command or tool.${reason ? `\nReason: ${reason}` : ""}`,
+					);
 				throw new Error(
 					`Tool call denied by ${by === "extension" ? "extension" : "user"}: ${this.tool.name}${reason ? `\nReason: ${reason}` : ""}`,
 				);

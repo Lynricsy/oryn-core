@@ -36,7 +36,7 @@ class CliRpc {
 	#waiters: Array<{ match: (frame: Frame) => boolean; resolve: (frame: Frame) => void }> = [];
 	#nextId = 0;
 
-	constructor(root: string, overlay?: string) {
+	constructor(root: string, overlay?: string, runner = false) {
 		const home = path.join(root, "home");
 		this.#child = Bun.spawn(
 			[
@@ -55,6 +55,7 @@ class CliRpc {
 				env: {
 					PATH: process.env.PATH,
 					HOME: home,
+					...(runner && { ORYN_RUNNER: "1", ORYN_RUNNER_WORKDIR: path.join(root, "work"), ORYN_LANGUAGE: "en" }),
 					USERPROFILE: home,
 					TMPDIR: process.env.TMPDIR ?? os.tmpdir(),
 					NO_COLOR: "1",
@@ -103,11 +104,15 @@ class CliRpc {
 	/** 发出命令，返回等待其应答的 promise（不等待，便于并发）。 */
 	send(command: Record<string, unknown>, timeoutMs?: number): Promise<Frame> {
 		const id = `t${this.#nextId++}`;
+		this.post({ ...command, id });
+		return this.waitFor(frame => frame.type === "response" && frame.id === id, timeoutMs);
+	}
+
+	post(command: Record<string, unknown>): void {
 		const stdin = this.#child.stdin;
 		if (!stdin || typeof stdin === "number") throw new Error("expected piped stdin");
-		stdin.write(`${JSON.stringify({ ...command, id })}\n`);
+		stdin.write(`${JSON.stringify(command)}\n`);
 		void stdin.flush();
-		return this.waitFor(frame => frame.type === "response" && frame.id === id, timeoutMs);
 	}
 
 	async call(callId: string, toolName: string, args: Record<string, unknown>): Promise<ToolResult> {
@@ -230,6 +235,136 @@ describe("oryn tool exec over RPC without a model", () => {
 			}
 		},
 		45_000,
+	);
+
+	test.skipIf(process.platform === "win32")(
+		"Runner 放手跑也等主人，拒绝不执行；普通 orb 照旧执行",
+		async () => {
+			const runner = new CliRpc(root, undefined, true);
+			const marker = path.join(root, "home", "workspace", "repo", "marker");
+			const args = { command: "cd ~/workspace && rm -rf repo" };
+			await Bun.write(marker, "keep");
+			try {
+				await runner.waitFor(frame => frame.type === "ready");
+				const pending = runner.call("runner-delete", "bash", args);
+				const card = await runner.waitFor(
+					frame => frame.type === "extension_ui_request" && frame.approval === true,
+				);
+				expect(card.title).toContain("Critical pattern detected");
+				expect(card.title).toContain("Runner");
+				expect(card.title).toContain("no backup");
+				expect(card.title).toContain(path.dirname(marker));
+				expect(await Bun.file(marker).text()).toBe("keep");
+				runner.post({ type: "extension_ui_response", id: card.id, value: "Deny" });
+				expect(text(await pending)).toContain("Do not retry");
+				expect(await Bun.file(marker).text()).toBe("keep");
+				expect(
+					(await runner.send({ type: "terminal_configure", agentTools: true, interactiveCommands: true })).success,
+				).toBe(true);
+				const terminal = runner.call("term-delete", "terminal", {
+					action: "run",
+					cwd: path.dirname(marker),
+					command: "rm -rf *",
+				});
+				const second = await runner.waitFor(frame => frame.approval === true && frame.id !== card.id);
+				expect(second.title).toContain(path.dirname(marker));
+				runner.post({ type: "extension_ui_response", id: second.id, value: "Deny" });
+				expect((await terminal).isError).toBe(true);
+				expect(await Bun.file(marker).text()).toBe("keep");
+				await rpc.call("orb-delete", "bash", args);
+				expect(await Bun.file(marker).exists()).toBe(false);
+			} finally {
+				await runner.stop();
+			}
+		},
+		45_000,
+	);
+
+	test.skipIf(process.platform === "win32")(
+		"会话允许后删工作根仍需逐次批准，取消不执行",
+		async () => {
+			const config = path.join(root, "approval.yml");
+			await Bun.write(config, "tools: { approvalMode: always-ask }\n");
+			const runner = new CliRpc(root, config, true);
+			try {
+				await runner.waitFor(frame => frame.type === "ready");
+				const first = runner.call("grant", "bash", { command: "echo allowed" });
+				const grant = await runner.waitFor(frame => frame.approval === true);
+				expect(grant.options).toContain("Approve bash for this session");
+				runner.post({ type: "extension_ui_response", id: grant.id, value: "Approve bash for this session" });
+				expect(text(await first)).toContain("allowed");
+				const marker = path.join(work, "sentinel");
+				await Bun.write(marker, "keep");
+				const pending = runner.call("cancel-delete", "bash", { command: "rm -rf ./*" });
+				const card = await runner.waitFor(frame => frame.approval === true && frame.id !== grant.id);
+				expect(card.options).not.toContain("Approve bash for this session");
+				expect(card.title).toContain(work);
+				await runner.send({ type: "oryn_tool_cancel", callId: "cancel-delete" });
+				expect((await pending).isError).toBe(true);
+				expect(await Bun.file(marker).text()).toBe("keep");
+			} finally {
+				await runner.stop();
+			}
+		},
+		45_000,
+	);
+
+	test.skipIf(process.platform === "win32")(
+		"电脑只查直属目录，收到批准才转发原命令，检查失败也要问",
+		async () => {
+			const overlay = path.join(root, "home", ".oryn", "core", "computer.yml");
+			await Bun.write(overlay, "astGrep: { enabled: true }\n");
+			const computer = new CliRpc(root, overlay);
+			const host = new CliRpc(root);
+			try {
+				await computer.waitFor(frame => frame.type === "ready");
+				await host.waitFor(frame => frame.type === "ready");
+				const defs = await computer.send({ type: "oryn_tool_defs", names: ["bash", "read"] });
+				if (!Array.isArray(defs.data?.tools)) throw new Error("Missing computer definitions");
+				const tools = defs.data.tools.map(tool => ({
+					...tool,
+					label: `computer_${tool.name} · shared`,
+					name: `computer_${tool.name}`,
+				}));
+				expect((await host.send({ type: "set_host_tools", tools })).success).toBe(true);
+				const marker = path.join(root, "home", "workspace", "my app", ".git");
+				await Bun.write(marker, "gitdir: elsewhere");
+				const args = { command: 'rm -rf ~/workspace/"my app"' };
+				const pending = host.call("delete-app", "computer_bash", args);
+				const check = await host.waitFor(frame => frame.type === "host_tool_call");
+				expect(check.toolName).toBe("computer_read");
+				expect(check.arguments).toEqual({ orynWorkspaceRepos: ["my app"] });
+				const result = await computer.call("probe", "read", check.arguments as Record<string, unknown>);
+				host.post({ type: "host_tool_result", id: check.id, result });
+				const card = await host.waitFor(frame => frame.approval === true);
+				expect(card.title).toContain("Critical pattern detected");
+				expect(card.title).toContain("共享电脑");
+				expect(card.title).toContain("/home/user/workspace/my app");
+				expect(card.title).not.toContain("没能确认");
+				expect(host.frames.filter(({ frame }) => frame.type === "host_tool_call")).toHaveLength(1);
+				host.post({ type: "extension_ui_response", id: card.id, value: "Approve" });
+				const run = await host.waitFor(
+					frame => frame.type === "host_tool_call" && frame.toolName === "computer_bash",
+				);
+				expect(run.arguments).toMatchObject(args);
+				host.post({ type: "host_tool_result", id: run.id, result: await computer.call("run", "bash", args) });
+				expect((await pending).isError).toBeUndefined();
+				expect(await Bun.file(marker).exists()).toBe(false);
+
+				const failed = host.call("probe-error", "computer_bash", args);
+				const next = await host.waitFor(frame => frame.toolName === "computer_read" && frame.id !== check.id);
+				host.post({ type: "host_tool_result", id: next.id, isError: true, result: { content: [] } });
+				const unknown = await host.waitFor(frame => frame.approval === true && frame.id !== card.id);
+				expect(unknown.title).toContain("没能确认这是不是仓库");
+				host.post({ type: "extension_ui_response", id: unknown.id, value: "Deny" });
+				expect((await failed).isError).toBe(true);
+				expect(host.frames.filter(({ frame }) => frame.toolName === "computer_bash")).toHaveLength(1);
+			} finally {
+				await host.stop();
+				await computer.stop();
+			}
+		},
+		60_000,
 	);
 
 	test("a running bash streams throttled oryn_tool_update frames", async () => {
