@@ -1,4 +1,4 @@
-import * as fs from "node:fs/promises";
+import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
 import { analyzeBashApproval, type ApprovalSimpleCommand } from "@oh-my-pi/pi-natives";
@@ -11,15 +11,27 @@ interface Scope {
 	cwd: string;
 	root?: string;
 	commandCwd?: string;
+	local?: boolean;
 }
 
 // 只消费原生解析器给出的简单命令、参数与通配位置，不把命令正文或脚本当成参数。
-function simpleCommands(command: string): (ApprovalSimpleCommand | undefined)[] {
+function simpleCommands(command: string): { simple?: ApprovalSimpleCommand; continuesOnFailure?: boolean }[] {
 	const analysis = analyzeBashApproval(command, "bash");
 	if (!analysis.valid) return [];
-	if (analysis.single) return [analysis.single];
-	if (analysis.andChain) return analysis.andChain.map(clause => clause.simple);
-	return extractFlatShellCommandSegments(command).map(segment => analyzeBashApproval(segment.text, "bash").single);
+	if (analysis.single) return [{ simple: analysis.single }];
+	if (analysis.andChain) return analysis.andChain;
+	return extractFlatShellCommandSegments(command).map(segment => ({
+		simple: analyzeBashApproval(segment.text, "bash").single,
+		continuesOnFailure: segment.continuesOnFailure,
+	}));
+}
+
+function canEnter(dir: string): boolean {
+	try {
+		return fs.statSync(dir, { throwIfNoEntry: false })?.isDirectory() === true;
+	} catch {
+		return false;
+	}
 }
 
 function operand(
@@ -77,7 +89,7 @@ export function deletionTargets(command: string, scope: Scope): { known: string[
 	const workspace = path.join(scope.home, "workspace");
 	const linked = path.join(workspace, "linked");
 	let cwd: string | undefined = scope.commandCwd ?? scope.cwd;
-	for (const simple of simpleCommands(command)) {
+	for (const { simple, continuesOnFailure } of simpleCommands(command)) {
 		if (!simple) {
 			cwd = undefined;
 			continue;
@@ -88,12 +100,14 @@ export function deletionTargets(command: string, scope: Scope): { known: string[
 		const name = commandBasename(argv[start]);
 		if (name === "cd" || name === "pushd") {
 			const index = argv[start + 1] === "--" ? start + 2 : start + 1;
-			cwd =
+			const next: string | undefined =
 				index === argv.length && name === "cd"
 					? scope.home
 					: argv[index] === "-"
 						? undefined
 						: operand(simple, index, scope.home, cwd);
+			// && 失败会短路。分号和换行仍执行后句；电脑的目录不在本机，不能拿宿主目录代替。
+			if (!scope.local || !continuesOnFailure || !next || canEnter(next)) cwd = next;
 			continue;
 		}
 		if (name !== "rm") continue;
@@ -153,11 +167,11 @@ export async function inspectWorkspaceRepos(
 		const marker = path.join(dir, ".git");
 		if (!allowed(marker)) throw new Error("Workspace inspection not allowed");
 		try {
-			if (!(await fs.lstat(dir)).isDirectory()) {
+			if (!(await fs.promises.lstat(dir)).isDirectory()) {
 				results.push(false);
 				continue;
 			}
-			const stat = await fs.lstat(marker);
+			const stat = await fs.promises.lstat(marker);
 			results.push(stat.isDirectory() || stat.isFile());
 		} catch (err) {
 			if (!isEnoent(err)) throw err;
@@ -198,7 +212,7 @@ export async function workspaceDeletion(
 	}
 	const { known, inspect } = deletionTargets(
 		args.command,
-		computer ? { home, cwd: home } : { home, cwd, commandCwd, root: process.env.ORYN_RUNNER_WORKDIR },
+		computer ? { home, cwd: home } : { home, cwd, commandCwd, root: process.env.ORYN_RUNNER_WORKDIR, local: true },
 	);
 	let uncertain = false;
 	if (inspect.length) {

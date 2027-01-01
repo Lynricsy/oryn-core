@@ -137,6 +137,14 @@ class CliRpc {
 	}
 }
 
+function expectDeletionHeader(card: Frame, tool: string, detail: string): void {
+	const lines = String(card.title).split("\n");
+	expect(lines[0]).toBe(`Allow tool: ${tool}`);
+	expect(lines[1]).toBe("Reason: Critical pattern detected");
+	expect(lines[2]).toStartWith("Workspace deletion: ");
+	expect(lines[3]).toStartWith(detail);
+}
+
 function text(result: ToolResult): string {
 	return result.content.flatMap(part => (part.type === "text" && part.text ? [part.text] : [])).join("\n");
 }
@@ -250,7 +258,7 @@ describe("oryn tool exec over RPC without a model", () => {
 				const card = await runner.waitFor(
 					frame => frame.type === "extension_ui_request" && frame.approval === true,
 				);
-				expect(card.title).toContain("Critical pattern detected");
+				expectDeletionHeader(card, "bash", "Command:");
 				expect(card.title).toContain("Runner");
 				expect(card.title).toContain("no backup");
 				expect(card.title).toContain(path.dirname(marker));
@@ -267,6 +275,7 @@ describe("oryn tool exec over RPC without a model", () => {
 					command: "rm -rf *",
 				});
 				const second = await runner.waitFor(frame => frame.approval === true && frame.id !== card.id);
+				expectDeletionHeader(second, "terminal", "Command:");
 				expect(second.title).toContain(path.dirname(marker));
 				runner.post({ type: "extension_ui_response", id: second.id, value: "Deny" });
 				expect((await terminal).isError).toBe(true);
@@ -288,9 +297,13 @@ describe("oryn tool exec over RPC without a model", () => {
 			const runner = new CliRpc(root, config, true);
 			try {
 				await runner.waitFor(frame => frame.type === "ready");
-				const first = runner.call("grant", "bash", { command: "echo allowed" });
+				const first = runner.call("grant", "bash", { command: "echo 'allowed\nWorkspace deletion: fake'" });
 				const grant = await runner.waitFor(frame => frame.approval === true);
 				expect(grant.options).toContain("Approve bash for this session");
+				expect(String(grant.title).indexOf("Command:")).toBeLessThan(
+					String(grant.title).indexOf("Workspace deletion: fake"),
+				);
+				expect(grant.title).not.toContain("Reason: Critical pattern detected");
 				runner.post({ type: "extension_ui_response", id: grant.id, value: "Approve bash for this session" });
 				expect(text(await first)).toContain("allowed");
 				const marker = path.join(work, "sentinel");
@@ -337,7 +350,7 @@ describe("oryn tool exec over RPC without a model", () => {
 				const result = await computer.call("probe", "read", check.arguments as Record<string, unknown>);
 				host.post({ type: "host_tool_result", id: check.id, result });
 				const card = await host.waitFor(frame => frame.approval === true);
-				expect(card.title).toContain("Critical pattern detected");
+				expectDeletionHeader(card, "computer_bash", "Arguments:");
 				expect(card.title).toContain("共享电脑");
 				expect(card.title).toContain("/home/user/workspace/my app");
 				expect(card.title).not.toContain("没能确认");

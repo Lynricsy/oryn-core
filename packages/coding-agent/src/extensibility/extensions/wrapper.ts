@@ -633,15 +633,13 @@ export class ExtensionToolWrapper<TParameters extends TSchema = TSchema, TDetail
 							return buildApprovalPrompt(this.tool, privateApproval ? observableArgs : resolvedArgs, {
 								reason: approvalCheck.reason,
 								sanitizeText: secrets?.sanitizeText,
-								appendix: [
-									...(deletion ? [deletion] : []),
-									...(safetyChecks
-										? [
-												"Provider safety checks:",
-												...safetyCheckLines(pendingSafetyChecks, secrets?.sanitizeText),
-											]
-										: []),
-								],
+								workspaceDeletion: deletion,
+								appendix: safetyChecks
+									? [
+											"Provider safety checks:",
+											...safetyCheckLines(pendingSafetyChecks, secrets?.sanitizeText),
+										]
+									: [],
 								sessionSubject: sessionScope?.subject,
 								grants: cacheTargets,
 							});

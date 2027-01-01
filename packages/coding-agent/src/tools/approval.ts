@@ -952,6 +952,7 @@ export async function buildApprovalPrompt(
 	args: unknown,
 	options: {
 		reason?: string;
+		workspaceDeletion?: string;
 		appendix?: readonly string[];
 		sessionSubject?: string;
 		grants?: boolean;
@@ -960,6 +961,10 @@ export async function buildApprovalPrompt(
 ): Promise<ExtensionApprovalPrompt> {
 	const { reason, appendix = [], sessionSubject, sanitizeText = (text: string) => text } = options;
 	const header = approvalHeader(tool, reason);
+	// Oryn 只解析固定头部；路径或机器名中的换行不得另起一行冒充命令或其他字段。
+	if (options.workspaceDeletion) {
+		header.push(`Workspace deletion: ${options.workspaceDeletion.replace(/[\r\n\u0085\u2028\u2029]+/gu, " ")}`);
+	}
 	const details = approvalDetails(tool, args);
 	const session = sessionSubject === undefined ? undefined : `Approve ${sessionSubject} for this session`;
 	const folder = options.grants ? approvalFolderCandidate(tool, args) : undefined;

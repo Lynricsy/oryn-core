@@ -28,7 +28,6 @@ describe("整目录删除审批", () => {
 		["rm -R -- ~/workspace/linked/*", "workspace/linked"],
 		['sudo -u user rm --recursive "$PWD"/*', "workspace/repo"],
 		["env X=yes rm -rf dist ~/worksp\\ace/repo", "workspace/repo"],
-		["cd web; rm -rf ..", "workspace/repo"],
 		[`rm -rf \${HOME}/workspace/repo/*`, "workspace/repo"],
 	] as const) {
 		test(command, () => {
@@ -115,6 +114,25 @@ describe("整目录删除审批", () => {
 		expect(calls).toBe(0);
 		expect(await check("rm -rf ~/workspace/plain")).toBeUndefined();
 		expect(calls).toBe(1);
+	});
+
+	test("Runner 切目录失败后分号与换行仍在工作根执行，&& 不执行；成功进入子目录不打断", async () => {
+		const root = await fs.mkdtemp(path.join(os.tmpdir(), "runner-cd-"));
+		try {
+			await fs.mkdir(path.join(root, "web"));
+			const check = (command: string) =>
+				workspaceDeletion({ name: "bash" }, { command }, root, undefined, () => true);
+			for (const join of ["; ", "\n"]) {
+				expect(await check(`cd build${join}rm -rf *`)).toContain(root);
+				expect(await check(`cd web${join}rm -rf *`)).toBeUndefined();
+				expect(await check(`cd web${join}rm -rf ..`)).toContain(root);
+			}
+			expect(await check("cd build && rm -rf *")).toBeUndefined();
+			expect(await check("cd web && cd missing; rm -rf *")).toBeUndefined();
+			expect(await check("cd web; cd missing && rm -rf ..")).toBeUndefined();
+		} finally {
+			await fs.rm(root, { recursive: true, force: true });
+		}
 	});
 
 	test("Runner 实际工作根即使位于临时目录，仍保护它、工作树及所有上级", () => {
