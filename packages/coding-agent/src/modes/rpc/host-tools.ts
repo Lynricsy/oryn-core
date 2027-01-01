@@ -1,9 +1,10 @@
 import type { AgentTool, AgentToolResult, AgentToolUpdateCallback, ToolLoadMode } from "@oh-my-pi/pi-agent-core";
 import type { Static, TSchema } from "@oh-my-pi/pi-ai";
-import { Snowflake } from "@oh-my-pi/pi-utils";
+import { isRecord, Snowflake } from "@oh-my-pi/pi-utils";
 import { type HostRequestHandlers, registerHostRequest } from "./host-request";
 import { applyToolProxy } from "../../extensibility/tool-proxy";
 import { computerBashApproval } from "../../tools/bash";
+import { probeComputerRepos } from "../../tools/workspace-deletion";
 import { defaultLoadModeForToolName } from "../../tools/essential-tools";
 import type {
 	RpcHostToolCallRequest,
@@ -61,6 +62,10 @@ class RpcHostToolAdapter<TParams extends TSchema = TSchema, TTheme extends Theme
 		this.loadMode = defaultLoadModeForToolName(definition.name, definition.loadMode);
 	}
 
+	[probeComputerRepos](names: string[], signal: AbortSignal): Promise<boolean[]> {
+		return this.#bridge.inspectRepos(names, signal);
+	}
+
 	execute(
 		toolCallId: string,
 		params: Static<TParams>,
@@ -86,8 +91,32 @@ export class RpcHostToolBridge {
 		this.#output = output;
 	}
 
+	#computerRead?: RpcHostToolDefinition;
+
 	setTools(tools: RpcHostToolDefinition[]): AgentTool[] {
+		this.#computerRead = tools.find(tool => tool.name === "computer_read");
 		return tools.map(tool => new RpcHostToolAdapter(tool, this));
+	}
+
+	// 沿用电脑的只读工具通道。独立调用编号，不占实际删除的去重键，不把路径拼入命令。
+	async inspectRepos(names: string[], signal: AbortSignal): Promise<boolean[]> {
+		if (!this.#computerRead) throw new Error("Computer read unavailable");
+		const result = await this.requestExecution(
+			this.#computerRead,
+			Snowflake.next() as string,
+			{ orynWorkspaceRepos: names },
+			signal,
+		);
+		const flags = isRecord(result.details) && result.details.repositories;
+		if (
+			result.isError ||
+			!Array.isArray(flags) ||
+			flags.length !== names.length ||
+			!flags.every(flag => typeof flag === "boolean")
+		) {
+			throw new Error("Computer did not confirm repository status");
+		}
+		return flags;
 	}
 
 	handleResult(frame: RpcHostToolResult): boolean {

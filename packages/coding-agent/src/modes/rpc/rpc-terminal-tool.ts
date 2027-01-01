@@ -11,6 +11,7 @@ import type { AgentTool, AgentToolResult, ToolApproval, ToolApprovalDecision } f
 import { ToolError } from "../../tools/tool-errors";
 import terminalDescription from "../../prompts/tools/terminal.md" with { type: "text" };
 import { truncateForPrompt } from "../../tools/approval";
+import { localTerminalDirectory } from "../../tools/workspace-deletion";
 import {
 	type BackgroundCommandRequest,
 	type RpcTerminalHost,
@@ -163,6 +164,11 @@ export class TerminalTool implements AgentTool<typeof terminalSchema, TerminalTo
 	readonly strict = true;
 	readonly loadMode = "essential";
 	readonly #sessions = new Map<string, ShellSession>();
+
+	[localTerminalDirectory](id: string): string | undefined {
+		const terminal = this.host.get(id);
+		return terminal && !terminal.host ? terminal.cwd : undefined;
+	}
 
 	readonly approval = (args: unknown): ToolApprovalDecision => {
 		const params = args as Partial<TerminalParams>;

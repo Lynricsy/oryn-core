@@ -208,6 +208,8 @@ interface FlatShellCommandSegment {
 	 * `&&` start an independent command and leave this false.
 	 */
 	pipedStdin: boolean;
+	/** 分号或换行：即使当前命令失败也继续执行下一句。 */
+	continuesOnFailure: boolean;
 }
 
 /**
@@ -232,7 +234,12 @@ export function extractFlatShellCommandSegments(command: string): FlatShellComma
 	const pushSegment = (end: number): boolean => {
 		const segment = command.slice(segmentStart, end).trim();
 		if (segment.length === 0) return false;
-		segments.push({ text: segment, pipedStdin: currentPiped });
+		const separator = command[end];
+		segments.push({
+			text: segment,
+			pipedStdin: currentPiped,
+			continuesOnFailure: separator === ";" || separator === "\n" || separator === "#",
+		});
 		return true;
 	};
 

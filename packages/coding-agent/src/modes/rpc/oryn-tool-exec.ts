@@ -13,6 +13,7 @@
  * 三个命令都不排在串行命令队列后面（见 `rpc-mode.ts` 的 `BACKGROUND_COMMANDS`），因此多个调用可以并发，
  * 取消也能越过正在运行的调用。
  */
+import * as os from "node:os";
 import {
 	type AgentTool,
 	type AgentToolContext,
@@ -24,6 +25,8 @@ import { isRecord } from "@oh-my-pi/pi-utils";
 import { INTENT_FIELD } from "@oh-my-pi/pi-wire";
 import type { AgentSession } from "../../session/agent-session";
 import { computerBashCommand } from "../../tools/bash";
+import { approvalRestrictions, resolveApproval, resolveApprovalFromContext } from "../../tools/approval";
+import { inspectWorkspaceRepos } from "../../tools/workspace-deletion";
 import { schemaDeclaresIntentField } from "../../utils/tool-schema";
 
 /**
@@ -137,6 +140,33 @@ export class OrynToolExecutor {
 		if (typeof toolName !== "string" || !toolName) throw new Error("oryn_tool_call requires a non-empty toolName");
 		if (this.#inflight.has(callId)) throw new Error(`oryn_tool_call: callId ${callId} is already running`);
 		const tool = this.#resolve(toolName);
+		// 只在电脑执行器处理内部元数据请求。未启用或需另行批准的 read 不探测，由主会话按未知处理。
+		if (
+			this.computerExecutor &&
+			tool.name === "read" &&
+			isRecord(command.arguments) &&
+			"orynWorkspaceRepos" in command.arguments
+		) {
+			const names = command.arguments.orynWorkspaceRepos;
+			if (
+				!this.#session.getEnabledToolNames().includes("read") ||
+				!Array.isArray(names) ||
+				!names.every(name => typeof name === "string")
+			) {
+				throw new Error("Invalid workspace inspection");
+			}
+			const { settings } = this.#session;
+			const { approvalMode, userPolicies } = resolveApprovalFromContext({ settings });
+			const home = os.homedir();
+			const restrictions = approvalRestrictions(settings, home);
+			const repositories = await inspectWorkspaceRepos(
+				home,
+				names,
+				path =>
+					resolveApproval(tool, { path }, approvalMode, userPolicies, undefined, restrictions).policy === "allow",
+			);
+			return { result: { content: [], details: { repositories } } };
+		}
 		const args = this.#validate(tool, callId, command.arguments ?? {});
 
 		const controller = new AbortController();
