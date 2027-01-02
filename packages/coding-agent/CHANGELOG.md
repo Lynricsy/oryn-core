@@ -19,6 +19,7 @@
 
 ### Fixed
 
+- 子任务恢复后立即关闭会话时，在原有退出时限内等最新结果写完，避免读到上一轮结果。
 - 删除 GitHub Release 的常用命令即使在自动批准模式下也会先询问。助手和 Bot 在自己的电脑上删除远端分支时也会询问，工作线程清理分支照旧。
 - 模型返回的思考能力探测用量现在单独计入会话，标记为 `thinking-probe`，不混入正式回复。
 - Fixed image omission notices changing on a later request, which rewrote the cached prompt ([#23687](https://github.com/can1357/oh-my-pi/pull/23687) by [@koeria](https://github.com/koeria))
