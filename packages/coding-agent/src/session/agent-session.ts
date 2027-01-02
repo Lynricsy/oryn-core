@@ -896,6 +896,8 @@ const AGENT_START_POLICY_MAX_ATTEMPTS = 3;
 export const MCP_DISCOVERY_TURN_WAIT_MS = 1500;
 /** Marks work running inside the deferred extension load so it never waits on itself. */
 const deferredExtensionLoadScope = new AsyncLocalStorage<true>();
+// 只标记当前观察者，不让异步上下文持有整个会话。
+const reportingTurn = new AsyncLocalStorage<Promise<void>>();
 /**
  * One session transition in its session's tree of transitions. Transitions it starts itself queue
  * on its `childTail`; it hands its parent's queue on once it and every one in `nested` settled.
@@ -2835,7 +2837,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		observation.closed = true;
 		if (this.#openTurnObservation === observation) this.#openTurnObservation = undefined;
 		try {
-			await observation.finish(observation.turnError);
+			await reportingTurn.run(observation.settled.promise, observation.finish, observation.turnError);
 		} catch (error) {
 			logger.warn("Turn observer failed to finish", { error: String(error) });
 		}
@@ -9693,7 +9695,10 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 					await this.agent.waitForIdle();
 					await this.#drainInFlightEventHandlers();
 					// 恢复后的子任务可能已空闲，但回合观察者还在发布结果文件。
-					await this.waitForTurnObservations();
+					// 不等发起关闭的观察者自己；其他卡住的回调仍受本次退出时限约束。
+					for (const turn of this.#unsettledTurnObservations) {
+						if (turn !== reportingTurn.getStore()) await turn;
+					}
 				})(),
 				options.drainTimeoutMs ?? POST_PROMPT_DRAIN_TIMEOUT_MS,
 				"Timed out waiting for the active agent run to settle during dispose",

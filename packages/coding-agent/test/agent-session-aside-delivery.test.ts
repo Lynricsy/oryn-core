@@ -23,7 +23,7 @@ import type { ToolSession } from "@oh-my-pi/pi-coding-agent/tools";
 import { WaitTool } from "@oh-my-pi/pi-coding-agent/tools/wait";
 import { EventBus } from "@oh-my-pi/pi-coding-agent/utils/event-bus";
 import * as imageLoading from "@oh-my-pi/pi-coding-agent/utils/image-loading";
-import { TempDir, untilAborted } from "@oh-my-pi/pi-utils";
+import { logger, TempDir, untilAborted } from "@oh-my-pi/pi-utils";
 
 const slowCall: MockHandler = { content: [{ type: "toolCall", name: "slow", arguments: {} }] };
 
@@ -942,6 +942,41 @@ describe("AgentSession aside delivery", () => {
 		artifactWritten.resolve();
 		await observed;
 		expect(events).toEqual(["idle", "reported", "observed"]);
+	});
+
+	it("keeps disposal bounded when a turn observer stalls", async () => {
+		const { session } = createSession({ config: { agentId: "SubAgent" } });
+		const reporting = Promise.withResolvers<void>();
+		const release = Promise.withResolvers<void>();
+		session.setIrcWakeTurnObserver(() => () => {
+			reporting.resolve();
+			return release.promise;
+		});
+		await session.prompt("report");
+		await reporting.promise;
+		const warn = spyOn(logger, "warn");
+		try {
+			await session.dispose({ drainTimeoutMs: 20 });
+			expect(session.agent.state.messages).toHaveLength(0);
+			expect(warn).toHaveBeenCalledWith("Active agent run still settling at dispose deadline", expect.anything());
+		} finally {
+			release.resolve();
+			await session.waitForTurnObservations();
+		}
+	});
+
+	it("lets the reporting observer close its own session without hitting the drain deadline", async () => {
+		const { session } = createSession({ config: { agentId: "SubAgent" } });
+		const warn = spyOn(logger, "warn");
+		let closed = false;
+		session.setIrcWakeTurnObserver(() => async () => {
+			await session.dispose({ drainTimeoutMs: 100 });
+			closed = true;
+		});
+		await session.prompt("report");
+		await session.waitForTurnObservations();
+		expect(closed).toBe(true);
+		expect(warn).not.toHaveBeenCalledWith("Active agent run still settling at dispose deadline", expect.anything());
 	});
 
 	/** A session whose first model call blocks until `release`, with `^openai/gpt-test` taggable. */
