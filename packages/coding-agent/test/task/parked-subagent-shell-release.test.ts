@@ -7,6 +7,7 @@
 import { expect, it, vi } from "bun:test";
 import { createMockModel } from "@oh-my-pi/pi-ai/providers/mock";
 import { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
+import * as touch from "@oh-my-pi/pi-coding-agent/daemon/touch-client";
 import { AgentLifecycleManager } from "@oh-my-pi/pi-coding-agent/registry/agent-lifecycle";
 import { runSubprocess } from "@oh-my-pi/pi-coding-agent/task/executor";
 import { createInMemoryAuthStorage } from "../helpers/agent-session-setup";
@@ -21,6 +22,8 @@ const workspace = useMockWorkspace("omp-parked-shell-", MOCK_API_SOURCE);
 it("releases a parked subagent's persistent shell so a revive starts a fresh one", async () => {
 	const cwd = workspace.join("home", "work");
 	const artifactsDir = workspace.join("artifacts");
+	// 只测真实持久 shell，不让文件跟踪守护进程在临时 HOME 下建缓存。
+	vi.spyOn(touch, "openDaemonTouch").mockResolvedValue(undefined);
 
 	let checked: string | undefined;
 	const authStorage = createInMemoryAuthStorage();
@@ -42,7 +45,8 @@ it("releases a parked subagent's persistent shell so a revive starts a fresh one
 				return { content: [{ type: "toolCall", name: "bash", arguments: { command } }] };
 			}
 			if (checkIndex >= 0) checked = JSON.stringify(bashResults[0].content);
-			return { content: [{ type: "toolCall", name: "yield", arguments: { type: "result", data: "done" } }] };
+			const data = checkIndex >= 0 ? "revived" : "done";
+			return { content: [{ type: "toolCall", name: "yield", arguments: { type: "result", data } }] };
 		},
 	});
 	const catalogAvailable = modelRegistry.getAvailable.bind(modelRegistry);
@@ -75,6 +79,10 @@ it("releases a parked subagent's persistent shell so a revive starts a fresh one
 		await revived.prompt(CHECK_PROMPT);
 		expect(checked).toContain("mark-unset");
 		expect(checked).not.toContain("kept");
+
+		// 释放后就能读到新回合的结果，不能留下上一轮的文件。
+		await AgentLifecycleManager.global().release(AGENT_ID);
+		expect(await Bun.file(workspace.join("artifacts", `${AGENT_ID}.json`)).json()).toBe("revived");
 	} finally {
 		mock.reset();
 		authStorage.close();

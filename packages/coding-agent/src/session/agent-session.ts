@@ -9692,6 +9692,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				(async () => {
 					await this.agent.waitForIdle();
 					await this.#drainInFlightEventHandlers();
+					// 恢复后的子任务可能已空闲，但回合观察者还在发布结果文件。
+					await this.waitForTurnObservations();
 				})(),
 				options.drainTimeoutMs ?? POST_PROMPT_DRAIN_TIMEOUT_MS,
 				"Timed out waiting for the active agent run to settle during dispose",
