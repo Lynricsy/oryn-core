@@ -260,7 +260,7 @@ func TestCommandEncoding(t *testing.T) {
 	}
 
 	transport.data = nil
-	if err := commands.Abort(ctx); err != nil {
+	if err := commands.Abort(ctx, AbortCommand{}); err != nil {
 		t.Fatal(err)
 	}
 	if got := transport.frame(t); got != `{"id":"req_1","type":"abort"}` {
