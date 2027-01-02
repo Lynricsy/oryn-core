@@ -18145,12 +18145,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		return this.#recovery.hasAbortedToolCallTail(this.#prunedTerminalFailure);
 	}
 
-	/** Retry the last failed assistant turn when the session is idle. */
-	retry(): Promise<boolean> {
-		return this.#retry();
-	}
-
-	async #retry(options?: { replayTools?: boolean }): Promise<boolean> {
+	/** 空闲时重试上次失败的回合。传入 `replayTools: false` 时保留工具结果，只重试模型请求。 */
+	async retry(options?: { replayTools?: boolean }): Promise<boolean> {
 		const didRetry = await this.#recovery.retry(this.#prunedTerminalFailure, options);
 		// A manual retry is the user resuming the run they interrupted, so it lifts the
 		// interrupt's auto-resume suppression the same way a typed prompt does.
@@ -18202,7 +18198,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				timestamp: Date.now(),
 			});
 		}
-		const restored = await this.#retry({ replayTools: ids.length === 0 && !lastBatchStarted(branch) });
+		const restored = await this.retry({ replayTools: ids.length === 0 && !lastBatchStarted(branch) });
 		if (restored && this.#asyncJobManager) {
 			restoreTerminatedBashJobs(branch, this.#asyncJobManager, this.getAgentId());
 		}

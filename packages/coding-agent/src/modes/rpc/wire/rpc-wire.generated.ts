@@ -671,6 +671,8 @@ export interface SessionState {
 	sessionFile?: string;
 	sessionName?: string;
 	autoCompactionEnabled?: boolean;
+	/** Only true confirms that this process honors `replayTools: false` on `retry`. */
+	supportsRetryWithoutToolReplay?: boolean;
 	fastModeEnabled?: boolean;
 	fastModeActive?: boolean;
 	/** `/fast ultra` (the OpenAI `ultrafast` tier) applies to the active model. */
@@ -2628,6 +2630,15 @@ export interface SetAutoRetryParams {
 	enabled: boolean;
 }
 
+export interface RetryParams {
+	/** Set false to keep all tool results instead of replaying a failed batch. */
+	replayTools?: boolean;
+}
+
+export interface RetryResult {
+	retried: boolean;
+}
+
 export interface BashParams {
 	command: string;
 	excludeFromContext?: boolean;
@@ -2879,6 +2890,7 @@ export interface RpcWireCommands {
 	set_cache_warming: { params: SetCacheWarmingParams; result: SetCacheWarmingResult };
 	set_auto_retry: { params: SetAutoRetryParams; result: undefined };
 	abort_retry: { params: undefined; result: undefined };
+	retry: { params: RetryParams; result: RetryResult };
 	bash: { params: BashParams; result: BashResult };
 	abort_bash: { params: undefined; result: undefined };
 	get_session_stats: { params: undefined; result: SessionStats };

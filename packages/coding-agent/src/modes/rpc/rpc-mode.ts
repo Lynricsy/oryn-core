@@ -4757,6 +4757,7 @@ export async function runRpcMode(session: AgentSession, options: RpcModeOptions 
 					sessionName: session.sessionName,
 					autoCompactionEnabled: session.autoCompactionEnabled,
 					autoRetryEnabled: session.autoRetryEnabled,
+					supportsRetryWithoutToolReplay: true,
 					queuedMessageCount: session.queuedMessageCount,
 					hasPendingAsyncWork: session.wakeSources !== undefined,
 					// A scheduled goal continuation will start a turn: not settled. A "not settled"
@@ -5829,7 +5830,10 @@ export async function runRpcMode(session: AgentSession, options: RpcModeOptions 
 			// from abort_retry (cancels a scheduled auto-retry) and from the GUI's
 			// client-side re-send (this knows what "failed turn" means).
 			case "retry": {
-				const didRetry = await session.retry();
+				if (command.replayTools !== undefined && typeof command.replayTools !== "boolean") {
+					return error(id, "retry", "replayTools must be a boolean");
+				}
+				const didRetry = await session.retry(command);
 				return success(id, "retry", { retried: didRetry });
 			}
 

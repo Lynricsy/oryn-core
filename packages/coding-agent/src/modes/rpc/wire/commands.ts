@@ -544,6 +544,15 @@ export const rpcCommands: readonly RpcCommandSpec[] = [
 	{ name: "set_auto_retry", doc: "Enable or disable auto-retry.", params: { enabled: "boolean" } },
 	{ name: "abort_retry", doc: "Abort a pending auto-retry." },
 	{
+		name: "retry",
+		doc: "Retry the last failed turn. Before disabling tool replay, require get_state.supportsRetryWithoutToolReplay to be true.",
+		params: {
+			"replayTools?": doc("boolean", "Set false to keep all tool results instead of replaying a failed batch."),
+		},
+		result: { retried: "boolean" },
+		unwrap: "retried",
+	},
+	{
 		name: "bash",
 		doc: "Run a shell command. Before excluding output, require ready.supportsBashExcludeFromContext to be true.",
 		params: { command: "string", "excludeFromContext?": "boolean" },

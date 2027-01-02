@@ -191,6 +191,10 @@ export const stateDefs = {
 		sessionId: "string",
 		"sessionName?": "string",
 		autoCompactionEnabled: absentAs("boolean", false),
+		"supportsRetryWithoutToolReplay?": doc(
+			"boolean",
+			"Only true confirms that this process honors `replayTools: false` on `retry`.",
+		),
 		fastModeEnabled: absentAs("boolean", false),
 		fastModeActive: absentAs("boolean", false),
 		ultrafastSupported: absentAs(

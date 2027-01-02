@@ -634,7 +634,7 @@ export type RpcCommand =
 
 	// Turn recovery (TUI /retry parity): retry the last failed assistant turn.
 	// Separate from abort_retry (which cancels a scheduled auto-retry).
-	| { id?: string; type: "retry" }
+	| { id?: string; type: "retry"; replayTools?: boolean }
 
 	// In-place context reset (TUI /clear parity): drops the conversation
 	// context, keeps the session id + transcript file. Refused with code "busy"
@@ -892,6 +892,8 @@ export interface RpcSessionState {
 	sessionName?: string;
 	autoCompactionEnabled: boolean;
 	autoRetryEnabled: boolean;
+	/** 只有当前进程明确返回 true，才能依赖 `retry` 的 `replayTools: false`。 */
+	supportsRetryWithoutToolReplay?: boolean;
 	fastModeEnabled: boolean;
 	fastModeActive: boolean;
 	/** 当前模型能开启 `/fast ultra`（OpenAI `ultrafast` 档位）。 */

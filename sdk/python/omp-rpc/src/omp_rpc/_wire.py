@@ -850,6 +850,8 @@ class SessionState:
     session_file: str | None = None
     session_name: str | None = None
     auto_compaction_enabled: bool = False
+    supports_retry_without_tool_replay: bool | None = None
+    """Only true confirms that this process honors `replayTools: false` on `retry`."""
     fast_mode_enabled: bool = False
     fast_mode_active: bool = False
     ultrafast_supported: bool = False
@@ -2949,6 +2951,7 @@ def parse_session_state(value: object, path: str = "SessionState") -> SessionSta
         session_file=optional(payload, "sessionFile", decode_str, path),
         session_name=optional(payload, "sessionName", decode_str, path),
         auto_compaction_enabled=defaulted(payload, "autoCompactionEnabled", decode_bool, path, False),
+        supports_retry_without_tool_replay=optional(payload, "supportsRetryWithoutToolReplay", decode_bool, path),
         fast_mode_enabled=defaulted(payload, "fastModeEnabled", decode_bool, path, False),
         fast_mode_active=defaulted(payload, "fastModeActive", decode_bool, path, False),
         ultrafast_supported=defaulted(payload, "ultrafastSupported", decode_bool, path, False),
@@ -5326,6 +5329,13 @@ class WireClient:
         """Abort a pending auto-retry."""
         params: dict[str, object] = {}
         self._command("abort_retry", params)
+
+    def retry(self, replay_tools: bool | None = None) -> bool:
+        """Retry the last failed turn. Before disabling tool replay, require get_state.supportsRetryWithoutToolReplay to be true."""
+        params: dict[str, object] = {}
+        if replay_tools is not None:
+            params["replayTools"] = replay_tools
+        return required(expect_object(self._command("retry", params), "retry"), "retried", decode_bool, "retry")
 
     def bash(self, command: str, *, exclude_from_context: bool | None = None) -> BashResult:
         """Run a shell command. Before excluding output, require ready.supportsBashExcludeFromContext to be true."""

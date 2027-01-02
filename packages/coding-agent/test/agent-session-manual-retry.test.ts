@@ -275,6 +275,55 @@ describe("AgentSession manual retry", () => {
 		expect(lastAgentMessage(session).content).toContainEqual({ type: "text", text: "done after replay" });
 	});
 
+	it.each([
+		{ batch: "one failed tool", failures: [true] },
+		{ batch: "parallel failures", failures: [true, true, true] },
+		{ batch: "a partial failure", failures: [false, true] },
+		{ batch: "successful tools", failures: [false, false] },
+		{ batch: "no tools", failures: [] },
+	])("retries the model after $batch without repeating tools or losing results", async ({ failures }) => {
+		const executed: string[] = [];
+		const tools = failures.map((isError, index) =>
+			bareTool(`probe_${index}`, async id => {
+				executed.push(id);
+				return { isError, content: [{ type: "text", text: `${isError ? "failed" : "ok"}:${id}` }] };
+			}),
+		);
+		const calls = tools.map(({ name }, index) => ({
+			type: "toolCall" as const,
+			id: `call_${index}`,
+			name,
+			arguments: {},
+		}));
+		const responses: MockResponse[] = [{ throw: "manual retry test failure" }, { content: ["recovered"] }];
+		if (calls.length) responses.unshift({ content: calls });
+		const mock = createMockModel({ responses });
+		const session = startSession(mock, { tools });
+		await prompt(session, "run the probes");
+
+		const ids = calls.map(call => call.id);
+		expect(executed.toSorted()).toEqual(ids);
+		expect(lastAgentMessage(session).stopReason).toBe("error");
+		await expect(session.retry({ replayTools: false })).resolves.toBe(true);
+		await session.waitForIdle();
+
+		expect(executed.toSorted()).toEqual(ids);
+		expect(mock.calls).toHaveLength(responses.length);
+		const request = mock.calls[responses.length - 1].context.messages;
+		expect(request.filter(message => message.role === "assistant").map(message => message.content)).toEqual(
+			calls.length ? [calls] : [],
+		);
+		expect(request.filter(message => message.role === "toolResult")).toMatchObject(
+			calls.map(({ id, name }, index) => ({
+				toolCallId: id,
+				toolName: name,
+				isError: failures[index],
+				content: [{ type: "text", text: `${failures[index] ? "failed" : "ok"}:${id}` }],
+			})),
+		);
+		expect(lastAgentMessage(session).content).toEqual([{ type: "text", text: "recovered" }]);
+	});
+
 	const probeCall = (id: string, value: string): MockResponse => ({
 		content: [{ type: "toolCall", id, name: "probe", arguments: { value } }],
 	});

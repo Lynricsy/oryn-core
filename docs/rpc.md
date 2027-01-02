@@ -347,6 +347,18 @@ The TypeScript client exposes `setCacheWarming(mode): Promise<CacheWarmingMode>`
 
 - `{ id?, type: "set_auto_retry", enabled: boolean }`
 - `{ id?, type: "abort_retry" }`
+- `{ id?, type: "retry", replayTools?: boolean }`
+
+`retry` returns `{ retried: boolean }`: `true` means the retry was scheduled,
+`false` means the session was busy or had no failed or aborted turn to retry.
+Omitting `replayTools` or setting it to `true` keeps the manual `/retry`
+behavior: Core may rerun the last batch of tool calls if every call failed.
+
+For a model-only retry, first check that **the current process** returned
+`data.supportsRetryWithoutToolReplay === true` in its `get_state` response.
+Only then send `replayTools: false`. Older processes may ignore the option
+and rerun tools. With replay disabled, the model receives the original tool
+calls and results, including errors. The model can still request new calls.
 
 ### Bash
 
