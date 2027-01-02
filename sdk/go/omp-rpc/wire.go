@@ -3244,8 +3244,10 @@ type SessionState struct {
 	SessionFile           *string  `json:"sessionFile,omitempty"`
 	SessionName           *string  `json:"sessionName,omitempty"`
 	AutoCompactionEnabled bool     `json:"autoCompactionEnabled"`
-	FastModeEnabled       bool     `json:"fastModeEnabled"`
-	FastModeActive        bool     `json:"fastModeActive"`
+	// Only true confirms that this process honors `replayTools: false` on `retry`.
+	SupportsRetryWithoutToolReplay *bool `json:"supportsRetryWithoutToolReplay,omitempty"`
+	FastModeEnabled                bool  `json:"fastModeEnabled"`
+	FastModeActive                 bool  `json:"fastModeActive"`
 	// `/fast ultra` (the OpenAI `ultrafast` tier) applies to the active model.
 	UltrafastSupported bool `json:"ultrafastSupported"`
 	// `/fast ultra` is on for the active model.
@@ -3326,6 +3328,7 @@ func (v *SessionState) decodeFrom(raw map[string]json.RawMessage) error {
 	d.optional("sessionFile", &out.SessionFile)
 	d.optional("sessionName", &out.SessionName)
 	d.defaulted("autoCompactionEnabled", &out.AutoCompactionEnabled, `false`)
+	d.optional("supportsRetryWithoutToolReplay", &out.SupportsRetryWithoutToolReplay)
 	d.defaulted("fastModeEnabled", &out.FastModeEnabled, `false`)
 	d.defaulted("fastModeActive", &out.FastModeActive, `false`)
 	d.defaulted("ultrafastSupported", &out.UltrafastSupported, `false`)
@@ -10361,6 +10364,25 @@ func (v *SetCacheWarmingResult) decodeFrom(raw map[string]json.RawMessage) error
 	return nil
 }
 
+type RetryResult struct {
+	Retried bool `json:"retried"`
+}
+
+func (v *RetryResult) UnmarshalJSON(data []byte) error {
+	return decodeWith(data, "RetryResult", v.decodeFrom)
+}
+
+func (v *RetryResult) decodeFrom(raw map[string]json.RawMessage) error {
+	var out RetryResult
+	d := fieldDecoder{raw: raw, owner: "RetryResult"}
+	d.required("retried", &out.Retried)
+	if d.err != nil {
+		return d.err
+	}
+	*v = out
+	return nil
+}
+
 type EnsureLocalDirectoryResult struct {
 	Directory string `json:"directory"`
 }
@@ -11574,6 +11596,19 @@ func (c Commands) SetAutoRetry(ctx context.Context, p SetAutoRetryCommand) error
 // AbortRetry sends "abort_retry": Abort a pending auto-retry.
 func (c Commands) AbortRetry(ctx context.Context) error {
 	return c.call(ctx, "abort_retry", nil, 0, nil)
+}
+
+// RetryCommand holds the parameters of "retry".
+type RetryCommand struct {
+	// Set false to keep all tool results instead of replaying a failed batch.
+	ReplayTools *bool `json:"replayTools,omitempty"`
+}
+
+// Retry sends "retry": Retry the last failed turn. Before disabling tool replay, require get_state.supportsRetryWithoutToolReplay to be true.
+func (c Commands) Retry(ctx context.Context, p RetryCommand) (bool, error) {
+	var out RetryResult
+	err := c.call(ctx, "retry", p, 0, &out)
+	return out.Retried, err
 }
 
 // BashCommand holds the parameters of "bash".

@@ -806,6 +806,17 @@
 				"clientOmit": []
 			},
 			{
+				"name": "retry",
+				"doc": "Retry the last failed turn. Before disabling tool replay, require get_state.supportsRetryWithoutToolReplay to be true.",
+				"params": "RetryParams",
+				"result": "RetryResult",
+				"nullable": false,
+				"unwrap": "retried",
+				"timeoutMs": null,
+				"completion": null,
+				"clientOmit": []
+			},
+			{
 				"name": "bash",
 				"doc": "Run a shell command. Before excluding output, require ready.supportsBashExcludeFromContext to be true.",
 				"params": "BashParams",
@@ -3532,6 +3543,10 @@
 				"autoCompactionEnabled": {
 					"type": "boolean",
 					"default": false
+				},
+				"supportsRetryWithoutToolReplay": {
+					"type": "boolean",
+					"description": "Only true confirms that this process honors `replayTools: false` on `retry`."
 				},
 				"fastModeEnabled": {
 					"type": "boolean",
@@ -9791,6 +9806,26 @@
 			},
 			"required": [
 				"enabled"
+			]
+		},
+		"RetryParams": {
+			"type": "object",
+			"properties": {
+				"replayTools": {
+					"type": "boolean",
+					"description": "Set false to keep all tool results instead of replaying a failed batch."
+				}
+			}
+		},
+		"RetryResult": {
+			"type": "object",
+			"properties": {
+				"retried": {
+					"type": "boolean"
+				}
+			},
+			"required": [
+				"retried"
 			]
 		},
 		"BashParams": {

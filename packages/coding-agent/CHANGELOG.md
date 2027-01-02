@@ -8,6 +8,7 @@
 
 ### Added
 
+- RPC 客户端在 `get_state` 确认 `supportsRetryWithoutToolReplay: true` 后，可用 `retry` 的 `replayTools: false` 保留原工具结果，只重试模型请求。
 - Oryn Runner 和助手、Bot 的电脑在删除整个工作区或工作区仓库前逐次询问，即使已开启自动批准。
 - Advisor failures keep the existing notice and save a hidden session record instead of showing a second card. Text-only reviews are recorded silently. Neither record enters the primary model's context.
 

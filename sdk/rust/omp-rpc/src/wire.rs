@@ -3776,6 +3776,9 @@ pub struct SessionState {
 	pub session_name: Option<String>,
 	#[serde(rename = "autoCompactionEnabled", default = "default_session_state_auto_compaction_enabled")]
 	pub auto_compaction_enabled: bool,
+	/// Only true confirms that this process honors `replayTools: false` on `retry`.
+	#[serde(rename = "supportsRetryWithoutToolReplay", default, skip_serializing_if = "Option::is_none")]
+	pub supports_retry_without_tool_replay: Option<bool>,
 	#[serde(rename = "fastModeEnabled", default = "default_session_state_fast_mode_enabled")]
 	pub fast_mode_enabled: bool,
 	#[serde(rename = "fastModeActive", default = "default_session_state_fast_mode_active")]
@@ -7314,6 +7317,18 @@ pub struct SetAutoRetryParams {
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct RetryParams {
+	/// Set false to keep all tool results instead of replaying a failed batch.
+	#[serde(rename = "replayTools", default, skip_serializing_if = "Option::is_none")]
+	pub replay_tools: Option<bool>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct RetryResult {
+	pub retried: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct BashParams {
 	pub command: String,
 	#[serde(rename = "excludeFromContext", default, skip_serializing_if = "Option::is_none")]
@@ -9767,6 +9782,24 @@ impl Command for AbortRetryCommand {
 	fn decode(data: Option<Value>) -> Result<Self::Output, serde_json::Error> {
 		let _ = data;
 		Ok(())
+	}
+}
+
+/// Retry the last failed turn. Before disabling tool replay, require get_state.supportsRetryWithoutToolReplay to be true.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
+pub struct RetryCommand {
+	/// Set false to keep all tool results instead of replaying a failed batch.
+	#[serde(rename = "replayTools", default, skip_serializing_if = "Option::is_none")]
+	pub replay_tools: Option<bool>,
+}
+
+impl Command for RetryCommand {
+	const NAME: &'static str = "retry";
+	const TIMEOUT_MS: Option<u64> = None;
+	type Output = bool;
+
+	fn decode(data: Option<Value>) -> Result<Self::Output, serde_json::Error> {
+		serde_json::from_value::<RetryResult>(data.unwrap_or_else(|| Value::Object(Map::new()))).map(|result| result.retried)
 	}
 }
 

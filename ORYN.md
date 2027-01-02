@@ -111,6 +111,8 @@ scripts/oryn/sync.sh
 
 - **Core 19.9.0 同步**：合入 nornzach 19.8.16 和官方 `v19.9.0`。普通线程在 `eval` 里使用 `media`，设置改为 `media.enabled`，审批规则使用 `media`。全局助手和 Space 不开放 `eval`。仅当 `media.enabled` 开启且受限工具名单明确列出 `generate_image` 时，才注册专用出图工具。Space 在 `todo,generate_image` 之外可获 `web_search,read`（`read.remoteOnly: true`）。只读网页不等于读取本机文件的权限，Space 仍只能文生图，不接受参考图、网址或指定输出路径；同时在 `config.yml` 保留 `generate_image.enabled: false`，防止旧版 Core 开启读图。全局助手的名单还包含 `read`，可以用本地图片或内联图片编辑。两者与普通线程共用 `media-image.ts` 的用量记录，图片保存在临时目录并内联返回。同步后跑 `test/tools/restricted-image.test.ts` 与 `test/tools/media-image.test.ts`。`get_context_report` 保留供 Oryn 使用，新 `get_context_breakdown` 是另一种分类口径。
 
+- **RPC 重试不重放工具**：`rpc-mode.ts` 的 `get_state` 返回 `supportsRetryWithoutToolReplay: true`。只有当前进程明确声明支持时，客户端才可用 `retry` 的 `replayTools: false`，否则旧进程可能忽略参数并重复执行工具。`AgentSession.retry` 透传此选项给已有的回合恢复逻辑，保留原工具结果（含失败）供模型续答；省略参数仍按手动 `/retry` 处理。同步时保留 `rpc-types.ts`、`wire/commands.ts` 和 `wire/state.ts` 的声明，重新生成绑定，跑 `test/agent-session-manual-retry.test.ts` 和 RPC 冒烟。
+
 ## 脚本
 
 | 文件 | 用途 |
